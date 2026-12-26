@@ -24,7 +24,7 @@ The [README](../../README.md) documents commands, settings, and formats. Update 
 
 ## Produce data
 
-- Write each run to a new folder in `recorded_data/` or outside the repo.
+- Give each new run its own folder. Use the [temporary workspace](../../AGENTS.md#protect-the-workspace) for local prototyping, validation, and testing. For other runs, including CI and production, use `recorded_data/` or a folder outside the repo.
 - Give every `scripts/launch_follower.py` run a new `--data_output_filename`. Reusing a name in the same folder erases the earlier recording.
 - Set `--output-root` for `scripts/eval/evaluate.py`. Its default and the README examples write to `results/`.
 - Change files in `results/` or `media/` only when the task requires it. They are published examples.
