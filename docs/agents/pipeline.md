@@ -6,7 +6,7 @@ The [README](../../README.md) documents commands, settings, and formats. Update 
 
 - Preserve task IDs, asset and camera names, action order, units, and the HDF5 and LeRobot formats. Recorded data and trained policies depend on them.
 - A change for one robot or task must not alter others. Verify this for shared code.
-- Keep all three [compute modes](isaac-sim.md#choose-a-compute-mode) working. If a feature cannot support one, raise a clear error and document it in the README.
+- Keep both [compute modes](isaac-sim.md#choose-a-compute-mode) working. If a feature cannot support one, raise a clear error and document it in the README.
 - Never special-case a named robot, task, or asset in shared code.
 
 ## Change settings, tasks, and robots
