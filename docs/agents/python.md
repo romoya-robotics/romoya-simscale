@@ -11,6 +11,8 @@
 ## Checks
 
 From the repo root, run these checks before each commit that changes code, tests, or dependencies.
+If neither the checkout nor `origin/main` has `tests/`, report the root tests as "not run" and run all other checks.
+Treat a deleted suite or zero discovered tests as a failure.
 
 ```bash
 uvx ruff@0.17.8 check --select E9,F --ignore F401,F403,F541,F811 .
@@ -20,8 +22,7 @@ uv lock --check --project packages/robot_control
 uv run --locked python -m unittest discover -s tests
 ```
 
-- CI repeats the lockfile checks and the tests on every PR.
-- Existing code violates the four ignored Ruff rules. Do not add new violations.
+- Rerun Ruff on changed Python files without `--ignore`. Compare with `origin/main` and fix any new violations.
 - Do not reformat code you are not changing.
 
 ## Code

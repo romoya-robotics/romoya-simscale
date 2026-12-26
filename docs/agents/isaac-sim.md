@@ -14,7 +14,7 @@ SimScale supports two modes. Both need an NVIDIA GPU.
 | Hybrid | CPU | GPU | `--device cpu` |
 | GPU | GPU | GPU | `--device cuda:0` |
 
-- Set the device on every run, because defaults differ by stage and task. In `scripts/eval/evaluate.py`, use `--devices cpu` or `--devices 0`.
+- Set `--device` explicitly on commands that accept it. In `scripts/eval/evaluate.py`, use `--devices cpu` or `--devices 0`.
 - Before using GPU mode, check the README and task YAML for cases that need CPU physics.
 
 ## Run the simulator
@@ -28,11 +28,14 @@ If the default OVRTX renderer crashes, retry with `--camera_renderer isaac_rtx` 
 
 ## Scale out
 
-- Simulate many trajectories in one process. Use `--num_envs` for generation, `--num-envs` for evaluation, and `--batch_size` for state replay with `--state_render_only`. Raise the number until throughput stops improving or memory runs low.
-- For evaluation on several GPUs, list them in `--devices`, such as `--devices 0,1`.
-- For generation or replay on several GPUs, start one process per GPU. Set `CUDA_VISIBLE_DEVICES` to that GPU's index, even in hybrid mode. Keep `--device` at `cpu` or `cuda:0`. Use `nvidia-smi` to confirm that each process uses only its own GPU.
-- Give each process its own output folder. Space generation seeds by at least the trajectory target of one process, because resuming adds the finished episode count to the seed.
-- Verify each output separately. Then add up the valid episodes.
+Increase `--num_envs` for generation, `--num-envs` for evaluation, or `--batch_size` for state replay with `--state_render_only`. Stop when throughput plateaus or memory runs low.
+
+For multi-GPU evaluation, list GPU IDs in `--devices`, for example `--devices 0,1`.
+
+For multi-GPU generation or replay, run one process per GPU with its own `--output_root`. Set `CUDA_VISIBLE_DEVICES` to that GPU's index, even in hybrid mode. Use `--device cpu` or `--device cuda:0`. Confirm GPU assignments with `nvidia-smi`.
+
+- For generation, split the total across processes with `--generation_num_trials`. Space seeds by at least the largest share because resuming adds the completed episode count to the seed. Verify each output and the total number of successful episodes.
+- For replay, use `--episode_ids` to assign each requested episode to one process. Verify that each episode ran exactly once. Check `meta/replay_sources.jsonl` for batched replay and the logs otherwise.
 
 ## Write simulator code
 
