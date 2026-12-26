@@ -34,7 +34,7 @@ For multi-GPU evaluation, list GPU IDs in `--devices`, for example `--devices 0,
 
 For multi-GPU generation or replay, run one process per GPU with its own `--output_root`. Set `CUDA_VISIBLE_DEVICES` to that GPU's index, even in hybrid mode. Use `--device cpu` or `--device cuda:0`. Confirm GPU assignments with `nvidia-smi`.
 
-- For generation, split the total across processes with `--generation_num_trials`. Space seeds by at least the largest share because resuming adds the completed episode count to the seed. Verify each output and the total number of successful episodes.
+- For generation, set each process's share of the total with `--generation_num_trials`. Space seeds by at least the largest share. To prevent wraparound on resume, require `0 <= seed <= 2**31 - share` for each process. Verify each output and the total number of successful episodes.
 - For replay, use `--episode_ids` to assign each requested episode to one process. Verify that each episode ran exactly once. Check `meta/replay_sources.jsonl` for batched replay and the logs otherwise.
 
 ## Write simulator code
