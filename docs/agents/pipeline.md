@@ -18,7 +18,7 @@ The [README](../../README.md) documents commands, settings, and formats. Update 
 
 ## Prepare assets
 
-- Export USD files in meters. Never guess units or axes.
+- Import only USD files that use meters and Z up. Never guess the units or axes of a file.
 - Keep each asset and its dependencies in one instance folder. Name the main USD file after that folder.
 - After changing an asset's geometry, run `scripts/precompute_asset_sizes.py` to update `asset_size.json`.
 
