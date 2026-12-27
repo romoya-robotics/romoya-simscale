@@ -5,8 +5,13 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).parents[1] / "scripts" / "check_comments.py"
-OLD_CODE = "speed = 1  # Old reason.\n"
+OLD_CODE = "speed = 1  # Old\n"
+EDIT = "speed = 2  # Old\n"
+COPY = "mass = 4  # Old\n"
 OLD_CONFIG = "# Old heading.\nname: pot\n"
+PIN = "actions/checkout@3d3c42e"
+WORKFLOW = ".github/workflows/build.yml"
+YAMLLINT = "# yamllint disable-line rule:line-length"
 
 
 def git(repo: Path, *args: str) -> None:
@@ -16,22 +21,17 @@ def git(repo: Path, *args: str) -> None:
 
 def run_check(repo: Path) -> subprocess.CompletedProcess[str]:
     git(repo, "add", "--all")
+    cmd = [sys.executable, str(SCRIPT), "HEAD"]
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "HEAD"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
+        cmd, cwd=repo, capture_output=True, text=True, check=False
     )
 
 
 def check(repo: Path, *errors: str) -> None:
     result = run_check(repo)
     assert result.returncode == int(bool(errors)), result.stderr
-    expected = (
-        [*errors, "Remove these comments. See AGENTS.md."] if errors else []
-    )
-    assert result.stderr.splitlines() == expected
+    footer = ["Remove these comments. See AGENTS.md."] if errors else []
+    assert result.stderr.splitlines() == [*errors, *footer]
 
 
 @pytest.fixture
@@ -45,47 +45,83 @@ def repo(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize(
-    ("name", "text", "line"),
+    ("name", "text", "expected"),
     [
-        ("old.py", OLD_CODE + "# New reason.\nmass = 2\n", 2),
-        ("new.py", "mass = 2  # New reason.\n", 1),
-        ("new.toml", 'a = "x"\n# New reason.\n', 2),
-        ("old.yaml", OLD_CONFIG + "size: 2  # New reason.\n", 3),
-        ("new.toml", 'a = """\n# text\n"""" # New reason.\n', 3),
-        ("new.yml", 'x: "a\u2028b" # New reason.', 1),
-        ("new.yml", 'x: "a\u0085b"\ny: 1 # New reason.\n', 2),
-        ("new.yml", 'x: "a\u2029b" # New reason.\n', 1),
-        ("new.yml", "url: a#b  # New reason.\n", 1),
-        ("new.yml", "a: 1\nb: don't  # New reason.\n", 2),
-        ("new.toml", 'a = "x\\"y"# New reason.\n', 1),
+        (
+            WORKFLOW,
+            f"env:\n  tool: &ref {PIN} # v7\njobs:\n  x:\n    uses: *ref\n",
+            "2: # v7",
+        ),
+        (WORKFLOW, f"env:\n  uses: {PIN} # v7\n", "2: # v7"),
+        ("old.py", OLD_CODE + "# New\nmass = 2\n", "2: # New"),
+        ("new.py", "mass = 2  # New\n", "1: # New"),
+        ("new.toml", 'a = "x"\n# New\n', "2: # New"),
+        ("old.yaml", OLD_CONFIG + "size: 2  # New\n", "3: # New"),
+        ("new.toml", 'a = """\n# text\n"""" # New\n', "3: # New"),
+        ("new.yml", 'x: "a\u2028b" # New', "1: # New"),
+        ("new.yml", 'x: "a\u0085b"\ny: 1 # New\n', "2: # New"),
+        ("new.yml", 'x: "a\u2029b" # New\n', "1: # New"),
+        ("new.yml", "url: a#b  # New\n", "1: # New"),
+        ("new.yml", "a: 1\nb: don't  # New\n", "2: # New"),
+        ("new.toml", 'a = "x\\"y"# New\n', "1: # New"),
+        ("old.py", "speed = 3  # Old\n", ""),
+        ("new.py", '"""Explain # this."""\n\ncolor = "# red"\n', ""),
+        ("new.py", "#!/usr/bin/env python3\nimport os  # noqa: F401\n", ""),
+        ("new.py", "a = b  # type: ignore[name-defined]\n", ""),
+        ("new.toml", "a = \"# x\"\nb = '# y'\n", ""),
+        ("new.toml", 'a = """\n# Title\n"""\n', ""),
+        ("new.yml", "text: |\n  # Title\n  body\n", ""),
+        (WORKFLOW, f"- uses: {PIN} # v7.0.1\n", ""),
+        ("action.yml", f"- uses: {PIN} # v7.0.1\n", ""),
+        ("new.py", "#!/usr/bin/python3.12 -u\n", ""),
+        ("new.py", "#!/usr/bin/env -S python3 -u\n", ""),
+        ("new.py", "# -*- coding: utf-8 -*-\nimport sys  # noqa:F401\n", ""),
+        ("new.py", "# pyright: reportUnusedImport=false\n", ""),
+        ("new.yml", f'x: "a\u2028b" {YAMLLINT}', ""),
+        ("new.yml", "---\na: 1\n---\nb: 2\n", ""),
+        ("new.yml", "name: !custom a\n", ""),
+        ("new.yml", f"x: 1  {YAMLLINT}\n", ""),
+        ("new.py", "import os  # isort: skip\n", ""),
+        ("new.py", "x = 1  # type: ignore[attr-defined, name-defined]\n", ""),
+        ("new.md", "# Title\n", ""),
+        ("new.py", "# ruff: noqa: E402\n", ""),
+        (WORKFLOW, f'jobs:\n  x:\n    steps:\n    - uses: "{PIN}" # v7', ""),
+        ("action.yml", f"runs:\n  steps:\n    - uses: '{PIN}' # v7\n", ""),
+        (
+            "text.yml",
+            "text: >- # Heading\n  # Data\n---\nname: !custom a # End\n",
+            "1: # Heading\n4: # End",
+        ),
+        (
+            "notes.yml",
+            "a: |\u2028  # literal\nb: 1 # first\u0085c: 2 # second\n",
+            "2: # first\n2: # second",
+        ),
     ],
 )
-def test_reports_a_new_comment(
-    repo: Path, name: str, text: str, line: int
-) -> None:
+def test_files(repo: Path, name: str, text: str, expected: str) -> None:
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
     (repo / name).write_text(text)
-    check(repo, f"{name}:{line}: # New reason.")
+    check(repo, *(f"{name}:{error}" for error in expected.splitlines()))
 
 
-@pytest.mark.parametrize(
-    "original", [OLD_CODE + "mass = 2\n", "speed = 2  # Old reason.\n"]
-)
+@pytest.mark.parametrize("original", [OLD_CODE + "mass = 2\n", EDIT])
 def test_reports_the_copy_in_a_new_file(repo: Path, original: str) -> None:
     (repo / "copy.py").write_text(OLD_CODE)
     (repo / "old.py").write_text(original)
-    check(repo, "copy.py:1: # Old reason.")
+    check(repo, "copy.py:1: # Old")
 
 
 def test_reports_copies_on_both_sides_of_a_rename(repo: Path) -> None:
     (repo / "old.py").rename(repo / "middle.py")
     for name in ("a.py", "z.py"):
-        (repo / name).write_text("mass = 9  # Old reason.\n")
-    check(repo, "a.py:1: # Old reason.", "z.py:1: # Old reason.")
+        (repo / name).write_text(COPY)
+    check(repo, "a.py:1: # Old", "z.py:1: # Old")
 
 
 def test_rename_rechecks_action_version_notes(repo: Path) -> None:
     path = repo / "action.yml"
-    path.write_text("- uses: actions/checkout@3d3c42e # v7.0.1\n")
+    path.write_text(f"- uses: {PIN} # v7.0.1\n")
     check(repo)
     git(repo, "commit", "-qm", "Action metadata")
     path.rename(repo / "config.yml")
@@ -105,53 +141,28 @@ def test_reads_declared_python_encoding(repo: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "text"),
     [
-        ("broken.toml", b"a = # New reason.\n"),
+        ("broken.toml", b"a = # New\n"),
         ("broken.yml", b"x: [1, 2\n"),
         ("broken.py", b"x = '\xff'\n"),
     ],
 )
-def test_names_unreadable_file(repo: Path, name: str, text: bytes) -> None:
-    (repo / name).write_bytes(text)
+def test_malformed_revisions(repo: Path, name: str, text: bytes) -> None:
+    path = repo / name
+    path.write_bytes(text)
     result = run_check(repo)
     assert result.returncode == 1
     assert f"Cannot parse {name}" in result.stderr
-
-
-@pytest.mark.parametrize(
-    ("name", "text"),
-    [
-        ("old.py", "speed = 3  # Old reason.\n"),
-        ("new.py", '"""Explain # this."""\n\ncolor = "# red"\n'),
-        ("new.py", "#!/usr/bin/env python3\nimport os  # noqa: F401\n"),
-        ("new.py", "a = b  # type: ignore[name-defined]\n"),
-        ("new.toml", "a = \"# x\"\nb = '# y'\n"),
-        ("new.toml", 'a = """\n# Title\n"""\n'),
-        ("new.yml", "text: |\n  # Title\n  body\n"),
-        (
-            ".github/workflows/build.yml",
-            "- uses: actions/checkout@3d3c42e # v7.0.1\n",
-        ),
-        ("action.yml", "- uses: actions/checkout@3d3c42e # v7.0.1\n"),
-        ("new.py", "#!/usr/bin/python3.12 -u\n"),
-        ("new.py", "#!/usr/bin/env -S python3 -u\n"),
-        ("new.py", "# -*- coding: utf-8 -*-\nimport sys  # noqa:F401\n"),
-        ("new.py", "# pyright: reportUnusedImport=false\n"),
-        (
-            "new.yml",
-            'title: "a\u2028b" # yamllint disable-line rule:line-length',
-        ),
-        ("new.yml", "---\na: 1\n---\nb: 2\n"),
-        ("new.yml", "name: !custom a\n"),
-        ("new.yml", "x: 1  # yamllint disable-line rule:line-length\n"),
-        ("new.py", "import os  # isort: skip\n"),
-        ("new.py", "x = 1  # type: ignore[attr-defined, name-defined]\n"),
-        ("new.md", "# Title\n"),
-    ],
-)
-def test_accepts_no_new_comments(repo: Path, name: str, text: str) -> None:
-    (repo / name).parent.mkdir(parents=True, exist_ok=True)
-    (repo / name).write_text(text)
-    check(repo)
+    git(repo, "commit", "-qm", "Malformed baseline")
+    path.write_bytes(b"# Added\n")
+    result = run_check(repo)
+    assert result.returncode == 1
+    assert f"{name}:1: # Added" in result.stderr
+    path.write_bytes(b"value = 1\n")
+    repaired = run_check(repo)
+    assert repaired.returncode == 0
+    assert f"Cannot parse base {name}" in repaired.stderr
+    path.unlink()
+    assert run_check(repo).returncode == 0
 
 
 def test_accepts_a_moved_or_deleted_comment(repo: Path) -> None:
@@ -163,49 +174,25 @@ def test_accepts_a_moved_or_deleted_comment(repo: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "before", "after", "line"),
     [
-        ("note.py", '"""\n# Title\n"""\n', "# Title\n", 1),
-        ("note.toml", 's = """\n# Title\n"""\n', "# Title\n", 1),
-        ("note.yml", "s: |\n  # Title\n", "s: null\n  # Title\n", 2),
+        ("note.py", '"""\n# Old\n"""\n', "# Old\n", 1),
+        ("note.toml", 's = """\n# Old\n"""\n', "# Old\n", 1),
+        ("note.yml", "s: |\n  # Old\n", "s: null\n  # Old\n", 2),
+        ("note.py", "x=1\n" + OLD_CODE, OLD_CODE + "x=1\n" + OLD_CODE, 1),
+        ("note.py", OLD_CODE, "mass = 1  # Old\n" + OLD_CODE, 1),
+        ("note.py", OLD_CODE + "steps = 3\n", EDIT + "steps = 3\n" + COPY, 3),
+        ("note.py", OLD_CODE, EDIT + COPY, 2),
+        ("note.py", OLD_CODE, COPY + EDIT, 1),
+        ("note.py", '# Old\ns = """\n# Old\n"""\n', "# Old\n# Old\n", 2),
     ],
 )
-def test_reports_text_that_becomes_a_comment(
+def test_reports_new_copies(
     repo: Path, name: str, before: str, after: str, line: int
 ) -> None:
     (repo / name).write_text(before)
     git(repo, "add", name)
-    git(repo, "commit", "-qm", "String value")
+    git(repo, "commit", "-qm", "Before edit")
     (repo / name).write_text(after)
-    check(repo, f"{name}:{line}: # Title")
-
-
-@pytest.mark.parametrize(
-    ("original", "edited", "copy_line"),
-    [
-        ("mass = 1\n" + OLD_CODE, OLD_CODE + "mass = 1\n" + OLD_CODE, 1),
-        (OLD_CODE, "mass = 1  # Old reason.\n" + OLD_CODE, 1),
-        (
-            OLD_CODE + "steps = 3\n",
-            "speed = 2  # Old reason.\nsteps = 3\nmass = 4  # Old reason.\n",
-            3,
-        ),
-        (OLD_CODE, "speed = 2  # Old reason.\nmass = 4  # Old reason.\n", 2),
-        (OLD_CODE, "mass = 4  # Old reason.\nspeed = 2  # Old reason.\n", 1),
-        (
-            '# Old reason.\ns = """\n# Old reason.\n"""\n',
-            "# Old reason.\n# Old reason.\n",
-            2,
-        ),
-    ],
-)
-def test_reports_only_the_new_copy(
-    repo: Path, original: str, edited: str, copy_line: int
-) -> None:
-    path = repo / "old.py"
-    if original != OLD_CODE:
-        path.write_text(original)
-        git(repo, "commit", "-qam", "Add context")
-    path.write_text(edited)
-    check(repo, f"old.py:{copy_line}: # Old reason.")
+    check(repo, f"{name}:{line}: # Old")
 
 
 @pytest.mark.parametrize(
@@ -213,6 +200,7 @@ def test_reports_only_the_new_copy(
     [
         ("new.py", "import os  # noqa: F401 because the app starts first\n"),
         ("new.py", "import os  # noqa: F401  # The app starts first.\n"),
+        ("new.py", "import sys  # ruff: noqa: E402\n"),
         ("new.py", "speed = 1  #! Keep this small.\n"),
         ("new.py", "speed = 1  # v1.2.3\n"),
         ("new.py", "speed = 1  # pragma: this is prose\n"),
@@ -233,17 +221,3 @@ def test_rejects_fake_directives(repo: Path, name: str, text: str) -> None:
     (repo / name).write_text(text)
     comment = text[text.index("#") :].rstrip()
     check(repo, f"{name}:1: {comment}")
-
-
-def test_reports_yaml_header_but_not_scalar_content(repo: Path) -> None:
-    (repo / "text.yml").write_text(
-        "text: >- # Heading\n  # Data\n---\nname: !custom a # End\n"
-    )
-    check(repo, "text.yml:1: # Heading", "text.yml:4: # End")
-
-
-def test_yaml_separators_preserve_git_lines(repo: Path) -> None:
-    (repo / "notes.yml").write_text(
-        "a: |\u2028  # literal\nb: 1 # first\u0085c: 2 # second\n"
-    )
-    check(repo, "notes.yml:2: # first", "notes.yml:2: # second")
