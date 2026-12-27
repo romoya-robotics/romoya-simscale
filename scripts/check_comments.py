@@ -2,18 +2,20 @@
 
 import argparse
 import io
+import os
 import re
 import subprocess
 import sys
-import tokenize
 import tomllib
 from collections import Counter
 from collections.abc import Iterable
 from difflib import SequenceMatcher
 from pathlib import Path
+from tokenize import COMMENT, TokenError, detect_encoding, generate_tokens
 from typing import Protocol
 
 import yaml
+from yaml import YAMLError
 from yaml.tokens import ScalarToken, Token
 
 CHECKED_FILES = ("*.py", "*.toml", "*.yaml", "*.yml")
@@ -21,7 +23,9 @@ SHEBANG = re.compile(
     r"#![ \t]*/(?:[\w.+-]+/)*(?:env (?:-S )?)?"
     r"python(?:\d+(?:\.\d+)*)?(?: -[a-zA-Z0-9]+)*"
 )
-ENCODING = re.compile(r"# (?:-\*- )?coding[:=] *utf-?8(?: -\*-)?", re.I)
+ENCODING = re.compile(
+    r"#\s*(?:-\*- )?coding[:=][ \t]*[\w.-]+(?: -\*-)?\s*", re.ASCII
+)
 PYRIGHT_SETTING = re.compile(
     r"# pyright: (basic|strict|standard"
     r"|report[A-Z]\w*=(true|false|error|warning|information|none))"
@@ -49,25 +53,23 @@ TOML_TOKEN = re.compile(
 )
 
 
-def git(*args: str) -> str:
+def git(*args: str) -> bytes:
     """Return the output of a Git command."""
-    return subprocess.run(
-        ["git", *args], check=True, stdout=subprocess.PIPE, encoding="utf-8"
-    ).stdout
+    return subprocess.check_output(["git", *args])
 
 
-def python_comments(text: str) -> dict[int, str]:
+def python_comments(text: str, cookie_line: int) -> dict[int, str]:
     """Map line numbers to the comments in Python code."""
     comments: dict[int, str] = {}
-    for token in tokenize.generate_tokens(io.StringIO(text).readline):
-        if token.type != tokenize.COMMENT:
+    for token in generate_tokens(io.StringIO(text).readline):
+        if token.type != COMMENT:
             continue
         line, column = token.start
         value = token.string
         if token.start == (1, 0) and SHEBANG.fullmatch(value):
             continue
         if not token.line[:column].strip():
-            if line <= 2 and ENCODING.fullmatch(value):
+            if line == cookie_line and ENCODING.fullmatch(value):
                 continue
             if PYRIGHT_SETTING.fullmatch(value):
                 continue
@@ -134,15 +136,18 @@ def yaml_comments(
     return comments
 
 
-def find_comments(path: str, text: str) -> dict[int, str]:
-    """Map line numbers to the comments that no tool reads."""
+def find_comments(path: str, data: bytes) -> tuple[str, dict[int, str]]:
+    """Decode source and map line numbers to comments that no tool reads."""
     try:
         if path.endswith(".py"):
-            return python_comments(text)
+            encoding, lines = detect_encoding(io.BytesIO(data).readline)
+            text = io.TextIOWrapper(io.BytesIO(data), encoding=encoding).read()
+            return text, python_comments(text, len(lines))
+        text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
         if path.endswith(".toml"):
-            return toml_comments(text)
-        return yaml_comments(path, text)
-    except (SyntaxError, ValueError, tokenize.TokenError, yaml.YAMLError) as e:
+            return text, toml_comments(text)
+        return text, yaml_comments(path, text)
+    except (SyntaxError, ValueError, LookupError, TokenError, YAMLError) as e:
         sys.exit(f"Cannot parse {path}: {e}")
 
 
@@ -151,11 +156,7 @@ def git_locations(
 ) -> Iterable[tuple[str, int, str]]:
     """Map multiple YAML lines to one Git line when separators are Unicode."""
     physical = None
-    if (
-        comments
-        and path.endswith((".yaml", ".yml"))
-        and YAML_SEPARATOR.search(text)
-    ):
+    if path.endswith((".yaml", ".yml")) and YAML_SEPARATOR.search(text):
         physical = [
             number
             for number, line in enumerate(text.split("\n"), 1)
@@ -166,27 +167,29 @@ def git_locations(
 
 
 def comment_changes(
-    path: str, before: str, after: str
-) -> tuple[Counter[str], dict[int, str]]:
+    old_path: str, before: bytes, path: str, after: bytes
+) -> tuple[Counter[str], Iterable[tuple[str, int, str]]]:
     """Return removed comment counts and the locations of extra copies."""
-    old = find_comments(path, before)
-    new = find_comments(path, after)
+    left_text, old = find_comments(old_path, before)
+    right_text, new = find_comments(path, after)
     previous = Counter(old.values())
     current = Counter(new.values())
     removed = previous - current
     extra = current - previous
     if not extra:
-        return removed, {}
+        return removed, ()
     candidates = {i: c for i, c in new.items() if c in extra}
     originals = {i: c for i, c in old.items() if c in extra}
     if not originals:
-        return removed, candidates
+        return removed, git_locations(path, right_text, candidates)
 
-    if path.endswith((".yaml", ".yml")):
-        before = YAML_SEPARATOR.sub("\n", before)
-        after = YAML_SEPARATOR.sub("\n", after)
-    left = before.split("\n")
-    right = after.split("\n")
+    def lines(name: str, text: str) -> list[str]:
+        if name.endswith((".yaml", ".yml")):
+            text = YAML_SEPARATOR.sub("\n", text)
+        return text.split("\n")
+
+    left = lines(old_path, left_text)
+    right = lines(path, right_text)
     blocks = SequenceMatcher(None, left, right).get_matching_blocks()
     for a, b, size in blocks:
         for i in range(a + 1, a + size + 1):
@@ -207,25 +210,28 @@ def comment_changes(
             if value == comment
         )
         del candidates[retained]
-    return removed, candidates
+    return removed, git_locations(path, right_text, candidates)
 
 
 def main() -> None:
     """Compare the checkout with the commit where it left the base."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="branch or commit to compare with")
-    base = git("merge-base", parser.parse_args().base, "HEAD").strip()
-    options = ("--name-status", "--no-renames", "-z")
-    diff = git("diff", *options, base, "--", *CHECKED_FILES).split("\0")[:-1]
+    base = git("merge-base", parser.parse_args().base, "HEAD").decode().strip()
+    options = ("--name-status", "--find-renames", "-z")
+    diff = git("diff", *options, base, "--", *CHECKED_FILES)
+    fields = iter(os.fsdecode(diff).split("\0")[:-1])
 
     moved: Counter[str] = Counter()
     added: list[tuple[str, int, str]] = []
-    for status, path in zip(diff[::2], diff[1::2], strict=True):
-        before = "" if status == "A" else git("show", f"{base}:{path}")
-        after = "" if status == "D" else Path(path).read_text(encoding="utf-8")
-        removed, extra = comment_changes(path, before, after)
+    for status in fields:
+        old_path = next(fields)
+        path = next(fields) if status.startswith("R") else old_path
+        before = b"" if status == "A" else git("show", f"{base}:{old_path}")
+        after = b"" if status == "D" else Path(path).read_bytes()
+        removed, extra = comment_changes(old_path, before, path, after)
         moved.update(removed)
-        added.extend(git_locations(path, after, extra))
+        added.extend(extra)
 
     errors: list[str] = []
     for path, line, comment in added:

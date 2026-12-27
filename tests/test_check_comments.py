@@ -83,6 +83,15 @@ def test_reports_copies_on_both_sides_of_a_rename(repo: Path) -> None:
     check(repo, "a.py:1: # Old reason.", "z.py:1: # Old reason.")
 
 
+def test_rename_rechecks_action_version_notes(repo: Path) -> None:
+    path = repo / "action.yml"
+    path.write_text("- uses: actions/checkout@3d3c42e # v7.0.1\n")
+    check(repo)
+    git(repo, "commit", "-qm", "Action metadata")
+    path.rename(repo / "config.yml")
+    check(repo, "config.yml:1: # v7.0.1")
+
+
 def test_reads_declared_python_encoding(repo: Path) -> None:
     path = repo / "legacy.py"
     source = b"# coding: latin-1\nname = 'caf\xe9'\n"
