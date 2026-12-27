@@ -324,6 +324,8 @@ The YAM leader polls both arms at 50 Hz by default. Use `--hz` to change the pol
 
 State replay renders each pose and writes a LeRobot dataset. The example keeps every frame, preserves recorded actions and proprioception, and produces new top and wrist camera videos. Use a fresh output directory for each export.
 
+With `--state_render_only --camera_renderer isaac_rtx --device cuda:0`, replay uses Isaac Lab’s transform conversion to keep camera views aligned with recorded poses between physics steps. Physics stays on the GPU.
+
 To watch the replay on a machine with a display, omit `--headless`. Keep `--enable_cameras` to record the camera views.
 
 ```bash
@@ -815,7 +817,7 @@ rendering: {render_width: 320, render_height: 240, image_downsample_factor: 1}
 
 `--render_profile` accepts `original`, `balanced` (default), and `quality` for OVRTX, Newton Warp, and Newton OptiX. Each backend implements its own lighting and sampling settings. For higher-quality OVRTX images, use `--enable_cameras --render_profile quality`.
 
-OVRTX 0.7 uses one lens per tiled render product. With `--ovrtx_product_layout auto` (the default) or `combined`, only views with matching lens and output settings share a product. Different calibrations use separate products, even across environments of the same sensor. Use `--ovrtx_product_layout separate` to keep each sensor's views apart from other sensors. More products can increase GPU memory use and reduce throughput.
+OVRTX 0.7 uses one pinhole calibration per tiled render product. With `--ovrtx_product_layout auto` (the default) or `combined`, only views with matching lens and output settings share a product. Different calibrations use separate products, even across environments of the same sensor. Use `--ovrtx_product_layout separate` to keep each sensor's views apart from other sensors. More products can increase GPU memory use and reduce throughput.
 
 In Python, pass `camera_renderer` and `render_profile` to `create_task_environment()`. Omitted values inherit the session settings. For a custom Isaac Lab scene, use `CameraSettings(render_profile="quality").make_renderer_cfg()` from `simscale.rendering` as the sensor's `renderer_cfg`.
 
