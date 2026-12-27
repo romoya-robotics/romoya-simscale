@@ -436,6 +436,13 @@ def make_task_env(cfg_class: type[YamBimanualEnvCfg], env_class: type['YamBimanu
         # Image observations need render products from the start, even when the
         # replay script attaches its recorder after building the environment.
         replay_camera_rendering = enable_camera_rendering or bool({'rgb', 'depth', 'background_mask'}.intersection(observation_modalities))
+        if (
+            kwargs.pop("state_render_only", False)
+            and replay_camera_rendering
+            and renderer_cfg.renderer_type == "isaac_rtx"
+            and torch.device(cfg.sim.device).type == "cuda"
+        ):
+            cfg.sim.use_fabric = False
         cfg.configure_for_replay(
             observation_modalities,
             enable_camera_rendering=replay_camera_rendering,
