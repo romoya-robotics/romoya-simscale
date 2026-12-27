@@ -99,6 +99,7 @@ def repo(tmp_path: Path) -> Path:
         ("new.py", "import os  # noqa: F401  # fmt: skip\n", ""),
         ("new.py", "import os  # fmt: skip  # noqa: F401\n", ""),
         ("new.py", "x = 1  # noqa  # fmt: skip  # why\n", None),
+        ("new.py", "import os  # noqa: F401  # fmt: off\n", None),
         ("new.py", "x = 1  # noqa  # ruff: noqa\n", None),
         ("new.py", "# encoding: utf-8 because we need it\n", None),
         ("new.py", "import os  # noqa: F401 because it starts first\n", None),

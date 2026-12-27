@@ -25,7 +25,9 @@ SHEBANG = re.compile(
     r"python(?:\d+(?:\.\d+)*)?(?: -[a-zA-Z0-9]+)*"
 )
 ENCODING = re.compile(
-    r"#\s*(?:-\*- )?coding[:=][ \t]*[\w.-]+(?: -\*-)?\s*", re.ASCII
+    r"#\s*(?:(?:-\*- )?(?:en)?coding[:=][ \t]*[\w.-]+(?: -\*-)?"
+    r"|vim:\s*set\s+fileencoding=[\w.-]+\s*:)\s*",
+    re.ASCII,
 )
 CODE = r"[A-Z]+[0-9]+"
 CODES = rf"{CODE}((,[ \t]*|[ \t]+){CODE})*,?"
@@ -35,12 +37,11 @@ FILE_DIRECTIVE = re.compile(
     r"|report[A-Z]\w*=(true|false|error|warning|information|none))"
 )
 RULES = r"\[[\w-]+(, ?[\w-]+)*\]"
-TOOL_COMMENT = re.compile(
-    rf"#[ \t]*{NOQA}|# (type: ignore({RULES})?"
-    rf"|pyright: ignore({RULES})?"
-    r"|fmt: (off|on|skip)"
+INLINE_DIRECTIVE = re.compile(
+    rf"#[ \t]*{NOQA}|# ((type|pyright): ignore({RULES})?"
+    r"|fmt: skip"
     r"|isort: (off|on|skip|skip_file|split|dont-add-imports)"
-    r"|pragma: no cover)"
+    r"|pragma: no cover)[ \t]*"
 )
 ACTION_REF = re.compile(r"[\w.-]+/[\w./-]+@[a-fA-F0-9]{7,40}")
 ACTION_VERSION = re.compile(r"# v\d+(\.\d+)*")
@@ -76,7 +77,10 @@ def python_comments(text: str, cookie_line: int) -> dict[int, str]:
                 continue
             if FILE_DIRECTIVE.fullmatch(value):
                 continue
-        if not TOOL_COMMENT.fullmatch(value):
+        if value in {"# fmt: off", "# fmt: on"}:
+            continue
+        parts = re.split(r"[ \t](?=#)", value)
+        if not all(map(INLINE_DIRECTIVE.fullmatch, parts)):
             comments[line] = value
     return comments
 
