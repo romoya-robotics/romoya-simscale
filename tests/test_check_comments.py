@@ -22,9 +22,7 @@ def git(repo: Path, *args: str) -> None:
 def run_check(repo: Path) -> subprocess.CompletedProcess[str]:
     git(repo, "add", "--all")
     cmd = [sys.executable, str(SCRIPT), "HEAD"]
-    return subprocess.run(
-        cmd, cwd=repo, capture_output=True, text=True, check=False
-    )
+    return subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
 
 
 def check(repo: Path, *errors: str) -> None:
@@ -85,18 +83,22 @@ def repo(tmp_path: Path) -> Path:
         ("new.py", "x = 1  # type: ignore[attr-defined, name-defined]\n", ""),
         ("new.md", "# Title\n", ""),
         ("new.py", "# ruff: noqa: E402\n", ""),
+        ("new.py", "import sys  # NOQA: E402\n", ""),
+        ("new.py", "import sys  #noqa: E402\n", ""),
+        ("new.py", "import sys  # noqa:  E402\n", ""),
+        ("new.py", "#ruff: NOQA: E402,  F401\n", ""),
+        (WORKFLOW, '- uses: "actions/\\\n    checkout@3d3c42e" # v7', ""),
+        (
+            WORKFLOW,
+            "jobs:\n  x:\n    steps:\n    - {uses: a/b@abcdef0, "
+            "env: {A: x # v7\n      }}",
+            "4: # v7",
+        ),
+        (WORKFLOW, f"- uses: >- # v7\n    {PIN}\n  # v7\n", "3: # v7"),
         (WORKFLOW, f'jobs:\n  x:\n    steps:\n    - uses: "{PIN}" # v7', ""),
         ("action.yml", f"runs:\n  steps:\n    - uses: '{PIN}' # v7\n", ""),
-        (
-            "text.yml",
-            "text: >- # Heading\n  # Data\n---\nname: !custom a # End\n",
-            "1: # Heading\n4: # End",
-        ),
-        (
-            "notes.yml",
-            "a: |\u2028  # literal\nb: 1 # first\u0085c: 2 # second\n",
-            "2: # first\n2: # second",
-        ),
+        ("a.yml", "x: >- # A\n  # x\n---\ny: !t z # B", "1: # A\n4: # B"),
+        ("b.yml", "x: |\u2028  # x\ny: 1 # A\u0085z: 2 # B", "2: # A\n2: # B"),
     ],
 )
 def test_files(repo: Path, name: str, text: str, expected: str) -> None:
@@ -112,8 +114,10 @@ def test_reports_the_copy_in_a_new_file(repo: Path, original: str) -> None:
     check(repo, "copy.py:1: # Old")
 
 
-def test_reports_copies_on_both_sides_of_a_rename(repo: Path) -> None:
+def test_copies_after_a_rename(repo: Path) -> None:
     (repo / "old.py").rename(repo / "middle.py")
+    (repo / "old.yaml").unlink()
+    check(repo)
     for name in ("a.py", "z.py"):
         (repo / name).write_text(COPY)
     check(repo, "a.py:1: # Old", "z.py:1: # Old")
@@ -165,12 +169,6 @@ def test_malformed_revisions(repo: Path, name: str, text: bytes) -> None:
     assert run_check(repo).returncode == 0
 
 
-def test_accepts_a_moved_or_deleted_comment(repo: Path) -> None:
-    (repo / "old.py").rename(repo / "moved.py")
-    (repo / "old.yaml").unlink()
-    check(repo)
-
-
 @pytest.mark.parametrize(
     ("name", "before", "after", "line"),
     [
@@ -201,6 +199,8 @@ def test_reports_new_copies(
         ("new.py", "import os  # noqa: F401 because the app starts first\n"),
         ("new.py", "import os  # noqa: F401  # The app starts first.\n"),
         ("new.py", "import sys  # ruff: noqa: E402\n"),
+        ("new.py", "import sys  #NOQA: E402 because\n"),
+        ("new.py", "import sys  # noqa: e402\n"),
         ("new.py", "speed = 1  #! Keep this small.\n"),
         ("new.py", "speed = 1  # v1.2.3\n"),
         ("new.py", "speed = 1  # pragma: this is prose\n"),
