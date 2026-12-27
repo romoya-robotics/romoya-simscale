@@ -1,5 +1,7 @@
 import json
 import sys
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from subprocess import CompletedProcess, check_call
 from unittest.mock import Mock, patch
@@ -18,43 +20,36 @@ OTHER = Pair("other", {"pot": str(Path("other").resolve())})
 
 @pytest.fixture
 def worker(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    worker = Mock(side_effect=InterruptedError)
+    worker = Mock(side_effect=_finish)
     monkeypatch.setattr(evaluate.subprocess, "run", worker)
     return worker
 
 
 def _run(root: Path, pairs: list[Pair], *args: str) -> int:
-    argv = [
-        "evaluate.py",
-        "--task=PutPotOnCooktop-v0",
-        "--policy=test_policy:create_policy",
-        f"--output-root={root}",
-        "--episodes=1",
-        "--num-envs=1",
-        "--seed=17",
-        "--devices=cpu",
-        *args,
-    ]
-    with (
-        patch.object(sys, "argv", argv),
-        patch.object(
-            evaluate, "discover_asset_selections", return_value=pairs
-        ),
-    ):
+    argv = ["evaluate", "--task=PutPotOnCooktop-v0", "--policy=test_policy:p"]
+    argv += ["--episodes=1", "--num-envs=1", "--seed=17", "--devices=cpu"]
+    argv += [f"--output-root={root}", *args]
+    discover = patch.object(
+        evaluate, "discover_asset_selections", return_value=pairs
+    )
+    with patch.object(sys, "argv", argv), discover:
         return evaluate.main()
 
 
-def _save(root: Path, pair: Pair, steps: int = 1) -> Path:
-    output = root / pair.name / "eval_metadata.json"
-    episode = Episode(0, 1, success=True, q_score=None, action_calls=1)
+def _finish(
+    command: list[str], *, steps: int = 1, **_kwargs: object
+) -> CompletedProcess[str]:
+    output = Path(command[command.index("--output") + 1])
+    asset = command[command.index("--asset") + 1].split("=", 1)[1]
+    episode = Episode(0, 1, True, None, 1)
     Evaluation(17, 1, 1, (episode,)).save(
         output,
-        assets_instance_paths=pair.assets,
+        assets_instance_paths={"pot": asset},
         model_path=None,
         timeout_steps=540,
         n_action_steps=steps,
     )
-    return output
+    return CompletedProcess(command, 0)
 
 
 def _snapshot(root: Path) -> dict[Path, bytes | None]:
@@ -75,62 +70,41 @@ def _reject(
     assert _snapshot(root) == before
 
 
-@pytest.mark.parametrize("completed", [False, True])
-@pytest.mark.parametrize(
-    ("initial", "compatible", "incompatible"),
-    [(" cpu ", "cpu", "0"), ("0", "1,2", "cpu")],
-)
-def test_resume_requires_same_physics_mode(
-    tmp_path: Path,
-    worker: Mock,
-    completed: bool,
-    initial: str,
-    compatible: str,
-    incompatible: str,
-) -> None:
-    with pytest.raises(InterruptedError):
-        _run(tmp_path, [PAIR], f"--devices={initial}")
-    if completed:
-        _save(tmp_path, PAIR)
-    error = "saved physics mode is (cpu|gpu)"
-    _reject(tmp_path, worker, [PAIR], error, f"--devices={incompatible}")
-    mode = f"--devices={compatible}"
-    if completed:
-        assert _run(tmp_path, [PAIR], mode, "--resume") == 0
-        worker.assert_not_called()
-    else:
-        with pytest.raises(InterruptedError):
-            _run(tmp_path, [PAIR], mode, "--resume")
-        worker.assert_called_once()
-    signature = tmp_path / PAIR.name / ".eval_run_signature"
-    signature.write_text(signature.read_text().rpartition(":")[2])
-    _reject(tmp_path, worker, [PAIR], "saved physics mode is unknown", mode)
-
-
 @pytest.mark.parametrize("devices", ["0", "0,1", "cpu"])
-@pytest.mark.parametrize("saved_first", [True, False])
-@pytest.mark.parametrize("interrupted", [True, False])
-def test_mixed_modes(
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("prior", [True, False])
+@pytest.mark.parametrize("completed", [True, False])
+def test_resume_mode(
     tmp_path: Path,
     worker: Mock,
     devices: str,
-    saved_first: bool,
-    interrupted: bool,
+    first: bool,
+    prior: bool,
+    completed: bool,
 ) -> None:
-    saved = "0" if devices == "cpu" else "cpu"
     mode = f"--devices={devices}"
-    with pytest.raises(InterruptedError):
-        _run(tmp_path, [PAIR], f"--devices={saved}")
-    if interrupted:
+    initial = "--devices=0" if devices == "cpu" else "--devices= cpu "
+    retry = "--devices=1,2" if devices == "cpu" else "--devices=cpu"
+    if prior:
+        worker.side_effect = InterruptedError
         with pytest.raises(InterruptedError):
             _run(tmp_path, [OTHER], mode)
         videos = tmp_path / OTHER.name / "videos"
         videos.mkdir()
         (videos / "prior.mp4").write_bytes(b"earlier video")
-    pairs = [PAIR, OTHER] if saved_first else [OTHER, PAIR]
+    worker.side_effect = _finish if completed else InterruptedError
+    outcome = nullcontext() if completed else pytest.raises(InterruptedError)
+    with outcome:
+        assert _run(tmp_path, [PAIR], initial) == 0
+    pairs = [PAIR, OTHER] if first else [OTHER, PAIR]
     previous = "gpu" if devices == "cpu" else "cpu"
-    error = f"saved physics mode is {previous}"
-    _reject(tmp_path, worker, pairs, error, mode)
+    _reject(tmp_path, worker, pairs, f"saved physics mode is {previous}", mode)
+    with outcome:
+        assert _run(tmp_path, [PAIR], retry, "--resume") == 0
+    assert worker.call_count == (0 if completed else 1)
+    signature = tmp_path / PAIR.name / ".eval_run_signature"
+    signature.write_text(signature.read_text().rpartition(":")[2])
+    _reject(tmp_path, worker, [PAIR], "saved physics mode is unknown", retry)
 
 
 @pytest.mark.parametrize("artifact", ["worker.log", "videos/episode.mp4"])
@@ -152,39 +126,31 @@ def test_unsigned_output(tmp_path: Path, worker: Mock, artifact: str) -> None:
         ("n_episodes", True),
         ("n_episodes", 1.0),
         ("n_action_steps", True),
+        ("n_action_steps", 3),
         ("timeout_steps", 540.0),
     ],
 )
 def test_invalid_result_blocks_other_workers(
     tmp_path: Path, worker: Mock, field: str, invalid: float | str | None
 ) -> None:
-    with pytest.raises(InterruptedError):
-        _run(tmp_path, [PAIR])
-    output = _save(tmp_path, PAIR)
+    assert _run(tmp_path, [PAIR]) == 0
+    output = tmp_path / PAIR.name / "eval_metadata.json"
     metadata = json.loads(output.read_text())
     if invalid is None:
         del metadata[field]
     else:
         metadata[field] = invalid
     output.write_text(json.dumps(metadata))
-    _reject(tmp_path, worker, [OTHER, PAIR], field)
+    error = "checksum" if invalid == 3 else field
+    _reject(tmp_path, worker, [OTHER, PAIR], error)
 
 
 @pytest.mark.parametrize("steps", [1, 2])
-def test_resume_keeps_device_and_policy_steps(
-    tmp_path: Path, worker: Mock, steps: int
-) -> None:
-    with pytest.raises(InterruptedError):
-        _run(tmp_path, [PAIR], "--devices=0")
-    output = _save(tmp_path, PAIR, steps)
+def test_device_and_steps(tmp_path: Path, worker: Mock, steps: int) -> None:
+    worker.side_effect = partial(_finish, steps=steps)
+    assert _run(tmp_path, [PAIR], "--devices=0") == 0
     (tmp_path / OTHER.name).mkdir()
-
-    def finish(command: list[str], **_kwargs: object) -> CompletedProcess[str]:
-        _save(tmp_path, OTHER, steps)
-        return CompletedProcess(command, 0)
-
     worker.reset_mock()
-    worker.side_effect = finish
     pairs = [PAIR, OTHER]
     assert _run(tmp_path, pairs, "--devices=4,7", "--resume") == 0
     worker.assert_called_once()
@@ -192,17 +158,12 @@ def test_resume_keeps_device_and_policy_steps(
     summary = json.loads((tmp_path / "evaluation_summary.json").read_text())
     assert summary["n_action_steps"] == steps
     assert summary["n_total_episodes"] == len(summary["results"]) == 2
-    metadata = json.loads(output.read_text())
-    metadata["n_action_steps"] = 3
-    output.write_text(json.dumps(metadata))
-    _reject(tmp_path, worker, [PAIR], "result", "--devices=0")
 
 
 def test_mixed_action_counts(tmp_path: Path, worker: Mock) -> None:
     for steps, pair in enumerate([PAIR, OTHER], start=1):
-        with pytest.raises(InterruptedError):
-            _run(tmp_path, [pair])
-        _save(tmp_path, pair, steps)
+        worker.side_effect = partial(_finish, steps=steps)
+        assert _run(tmp_path, [pair]) == 0
     fresh = Pair("fresh", {"pot": "pot3"})
     _reject(tmp_path, worker, [fresh, PAIR, OTHER], "does not match")
 
@@ -219,6 +180,7 @@ def test_duplicate_output(tmp_path: Path, worker: Mock) -> None:
 def test_resume_checks_weights(
     tmp_path: Path, worker: Mock, key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    worker.side_effect = InterruptedError
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
     folder = tmp_path / "model"
@@ -245,12 +207,9 @@ def test_resume_checks_weights(
 
 
 @pytest.mark.parametrize("damage", ["partial", "slot", "empty", "corrupt"])
-def test_resume_checks_recordings(
-    tmp_path: Path, worker: Mock, damage: str
-) -> None:
-    with pytest.raises(InterruptedError):
-        _run(tmp_path, [PAIR], "--record-video")
-    videos = _save(tmp_path, PAIR).parent / "videos"
+def test_recordings(tmp_path: Path, worker: Mock, damage: str) -> None:
+    assert _run(tmp_path, [PAIR], "--record-video") == 0
+    videos = tmp_path / PAIR.name / "videos"
     recorder = EpisodeVideoRecorder(
         videos, environments=1, fps=30, camera="rgb"
     )
@@ -266,3 +225,31 @@ def test_resume_checks_recordings(
     else:
         clip.write_bytes(b"" if damage == "empty" else b"invalid")
     _reject(tmp_path, worker, [PAIR], "video", "--record-video")
+
+
+def test_swapped_result(tmp_path: Path, worker: Mock) -> None:
+    other = tmp_path / "other-run"
+    assert _run(tmp_path, [PAIR]) == 0
+    worker.side_effect = partial(_finish, steps=2)
+    assert _run(other, [PAIR], "--devices=0") == 0
+    result = Path(PAIR.name, "eval_metadata.json")
+    (tmp_path / result).write_bytes((other / result).read_bytes())
+    _reject(tmp_path, worker, [OTHER, PAIR], "result")
+
+
+def test_policy_edit_during_rollout(
+    tmp_path: Path, worker: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    source = tmp_path / "test_policy.py"
+    source.write_text("gain = 1")
+
+    def change(command: list[str], **_kwargs: object) -> CompletedProcess[str]:
+        source.write_text("gain = 2")
+        return _finish(command)
+
+    worker.side_effect = change
+    with pytest.raises(ValueError, match="changed"):
+        _run(tmp_path, [PAIR, OTHER])
+    worker.assert_called_once()
+    assert not list(tmp_path.rglob("eval_metadata.json"))
