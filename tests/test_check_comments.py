@@ -43,6 +43,9 @@ def repo(tmp_path: Path) -> Path:
         ("new.toml", 'a = "x"\n# New reason.\n', "new.toml:2:"),
         ("old.yaml", OLD_CONFIG + "size: 2  # New reason.\n", "old.yaml:3:"),
         ("new.toml", 'a = """\n# text\n"""" # New reason.\n', "new.toml:3:"),
+        ("new.yml", 'x: "a\u2028b" # New reason.', "new.yml:1:"),
+        ("new.yml", 'x: "a\u0085b"\ny: 1 # New reason.\n', "new.yml:2:"),
+        ("new.yml", 'x: "a\u2029b" # New reason.\n', "new.yml:1:"),
         ("new.yml", "url: a#b  # New reason.\n", "new.yml:1:"),
         ("new.yml", "a: 1\nb: don't  # New reason.\n", "new.yml:2:"),
         ("new.toml", 'a = "x\\"y"# New reason.\n', "new.toml:1:"),
@@ -95,7 +98,19 @@ def test_names_a_file_that_it_cannot_parse(
         ("new.toml", "a = \"# x\"\nb = '# y'\n"),
         ("new.toml", 'a = """\n# Title\n"""\n'),
         ("new.yml", "text: |\n  # Title\n  body\n"),
-        ("new.yml", "- uses: actions/checkout@3d3c42e # v7.0.1\n"),
+        (
+            ".github/workflows/build.yml",
+            "- uses: actions/checkout@3d3c42e # v7.0.1\n",
+        ),
+        ("action.yml", "- uses: actions/checkout@3d3c42e # v7.0.1\n"),
+        ("new.py", "#!/usr/bin/python3.12 -u\n"),
+        ("new.py", "#!/usr/bin/env -S python3 -u\n"),
+        ("new.py", "# -*- coding: utf-8 -*-\nimport sys  # noqa:F401\n"),
+        ("new.py", "# pyright: reportUnusedImport=false\n"),
+        (
+            "new.yml",
+            'title: "a\u2028b" # yamllint disable-line rule:line-length',
+        ),
         ("new.yml", "---\na: 1\n---\nb: 2\n"),
         ("new.yml", "name: !custom a\n"),
         ("new.yml", "x: 1  # yamllint disable-line rule:line-length\n"),
@@ -107,6 +122,7 @@ def test_names_a_file_that_it_cannot_parse(
 def test_accepts_text_that_adds_no_comment(
     repo: Path, name: str, text: str
 ) -> None:
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
     (repo / name).write_text(text)
     result = check(repo)
     assert result.returncode == 0, result.stderr
@@ -139,24 +155,38 @@ def test_reports_text_that_becomes_a_comment(
     assert f"{name}:{line}: # Title" in result.stderr
 
 
-def test_reports_exact_copy_above_unchanged_lines(repo: Path) -> None:
+@pytest.mark.parametrize(
+    ("original", "edited", "copy_line"),
+    [
+        ("mass = 1\n" + OLD_CODE, OLD_CODE + "mass = 1\n" + OLD_CODE, 1),
+        (OLD_CODE, "mass = 1  # Old reason.\n" + OLD_CODE, 1),
+        (
+            OLD_CODE + "steps = 3\n",
+            "speed = 2  # Old reason.\nsteps = 3\nmass = 4  # Old reason.\n",
+            3,
+        ),
+        (OLD_CODE, "speed = 2  # Old reason.\nmass = 4  # Old reason.\n", 2),
+        (OLD_CODE, "mass = 4  # Old reason.\nspeed = 2  # Old reason.\n", 1),
+        (
+            '# Old reason.\ns = """\n# Old reason.\n"""\n',
+            "# Old reason.\n# Old reason.\n",
+            2,
+        ),
+    ],
+)
+def test_reports_only_the_new_copy(
+    repo: Path, original: str, edited: str, copy_line: int
+) -> None:
     path = repo / "old.py"
-    original = "mass = 1\n" + OLD_CODE
-    path.write_text(original)
-    git(repo, "commit", "-qam", "Add context")
-    path.write_text(OLD_CODE + original)
+    if original != OLD_CODE:
+        path.write_text(original)
+        git(repo, "commit", "-qam", "Add context")
+    path.write_text(edited)
     result = check(repo)
     assert result.returncode == 1
-    assert "old.py:1: # Old reason." in result.stderr
-    assert "old.py:3:" not in result.stderr
-
-
-def test_reports_copy_inserted_before_the_original(repo: Path) -> None:
-    (repo / "old.py").write_text("mass = 1  # Old reason.\n" + OLD_CODE)
-    result = check(repo)
-    assert result.returncode == 1
-    assert "old.py:1: # Old reason." in result.stderr
-    assert "old.py:2:" not in result.stderr
+    assert result.stderr.splitlines()[:-1] == [
+        f"old.py:{copy_line}: # Old reason."
+    ]
 
 
 @pytest.mark.parametrize(
@@ -167,6 +197,10 @@ def test_reports_copy_inserted_before_the_original(repo: Path) -> None:
         ("new.py", "speed = 1  #! Keep this small.\n"),
         ("new.py", "speed = 1  # v1.2.3\n"),
         ("new.py", "speed = 1  # pragma: this is prose\n"),
+        ("new.py", "#! Keep this small.\n"),
+        ("new.py", "#!/usr/bin/env python3 because we need it\n"),
+        ("new.py", "x = 1  # pyright: reportWhatever=false\n"),
+        ("settings.yml", "uses: vendor/config@abcdef0 # v2\n"),
         ("settings.yaml", "uses: physics # v1\n"),
         ("settings.yml", "uses: someone/tool@main # v2\n"),
         ("new.py", "x = 1  # isort: whatever\n"),
