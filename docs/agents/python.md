@@ -35,14 +35,14 @@ uv run --no-sync pytest tests
 
 ## Comments
 
-Run `scripts/check_comments.py` from the repo root as shown above. Stage new files first. The script compares tracked files in your working tree with the merge base of `HEAD` and `origin/main`. In CI, it compares the pull request merge commit with its first parent.
-
+- Stage new files before running `scripts/check_comments.py` as shown above. It compares tracked files in your working tree with the merge base of `HEAD` and `origin/main`. In CI, it compares the pull request merge commit with its first parent.
 - The script checks `.py`, `.toml`, `.yaml`, and `.yml` files. The [comment rule](../../AGENTS.md#design-and-write-code) also applies to other code and configuration files.
 - You can move existing comments, including between files. Edits and extra copies count as new comments. Delete outdated comments and any new comments from upstream merges.
 - The checker follows renames that Git detects. Within a file, it matches unchanged lines first, then compares the code beside repeated comments. If Git misses a rename or copies look alike, check every occurrence before deleting one.
 - The checker honors Python encoding declarations and reads TOML and YAML as UTF-8. If it cannot parse the original, it warns and counts comments in the repaired file as new. You can still delete the malformed file.
-- Put Python interpreter lines such as `#!/usr/bin/env python3` first. Use `# ruff: noqa: E402` on its own line for a file or `# noqa: E402` on one import. In GitHub workflows and action metadata, a version note such as `# v7` can follow a quoted or unquoted action pinned to a commit.
-- If a tool needs an unrecognized directive, add a test and extend the check for that file format in `scripts/check_comments.py`. Keep the explanation in the commit message and PR.
+- Put Python interpreter lines such as `#!/usr/bin/env python3` first. Use `# ruff: noqa: E402` on its own line for a file or `# noqa: E402` on one import. The checker accepts `#noqa` and `# NOQA` too. Keep rule codes uppercase.
+- In GitHub workflows and action metadata, place a version note such as `# v7` after the pinned `uses` value, before any other field. For a multiline quoted value, put the note on the line with the closing quote.
+- If a tool needs an unrecognized directive, add a test and extend `scripts/check_comments.py`. Explain why in the commit message and PR.
 
 ## Code
 

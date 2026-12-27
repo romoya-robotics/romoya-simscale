@@ -88,12 +88,10 @@ def repo(tmp_path: Path) -> Path:
         ("new.py", "import sys  # noqa:  E402\n", ""),
         ("new.py", "#ruff: NOQA: E402,  F401\n", ""),
         (WORKFLOW, '- uses: "actions/\\\n    checkout@3d3c42e" # v7', ""),
-        (
-            WORKFLOW,
-            "jobs:\n  x:\n    steps:\n    - {uses: a/b@abcdef0, "
-            "env: {A: x # v7\n      }}",
-            "4: # v7",
-        ),
+        (WORKFLOW, "- {uses: a/b@abcdef0, env: {A: x # v7\n  }}", "1: # v7"),
+        (WORKFLOW, f"- {{uses: {PIN}}} # v7", ""),
+        (WORKFLOW, f"- {{uses: {PIN}, # v7\n  name: Test}}", ""),
+        (WORKFLOW, f"- {{uses: {PIN}, name: Test}} # v7", "1: # v7"),
         (WORKFLOW, f"- uses: >- # v7\n    {PIN}\n  # v7\n", "3: # v7"),
         (WORKFLOW, f'jobs:\n  x:\n    steps:\n    - uses: "{PIN}" # v7', ""),
         ("action.yml", f"runs:\n  steps:\n    - uses: '{PIN}' # v7\n", ""),
@@ -144,11 +142,7 @@ def test_reads_declared_python_encoding(repo: Path) -> None:
 
 @pytest.mark.parametrize(
     ("name", "text"),
-    [
-        ("broken.toml", b"a = # New\n"),
-        ("broken.yml", b"x: [1, 2\n"),
-        ("broken.py", b"x = '\xff'\n"),
-    ],
+    [("a.toml", b"a=# x\n"), ("a.yml", b"x: [1\n"), ("a.py", b"x='\xff'\n")],
 )
 def test_malformed_revisions(repo: Path, name: str, text: bytes) -> None:
     path = repo / name

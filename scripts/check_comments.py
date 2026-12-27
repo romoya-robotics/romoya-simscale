@@ -15,9 +15,9 @@ from tokenize import COMMENT, TokenError, detect_encoding, generate_tokens
 from typing import Protocol
 
 import yaml
-from yaml import YAMLError
+from yaml import SafeLoader, YAMLError
+from yaml import tokens as yt
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
-from yaml.tokens import ScalarToken, Token
 
 CHECKED_FILES = ("*.py", "*.toml", "*.yaml", "*.yml")
 SHEBANG = re.compile(
@@ -27,15 +27,16 @@ SHEBANG = re.compile(
 ENCODING = re.compile(
     r"#\s*(?:-\*- )?coding[:=][ \t]*[\w.-]+(?: -\*-)?\s*", re.ASCII
 )
-PYRIGHT = re.compile(
-    r"# pyright: (basic|strict|standard"
+CODE = r"[A-Z]+[0-9]+"
+CODES = rf"{CODE}((,[ \t]*|[ \t]+){CODE})*,?"
+NOQA = rf"(?i:noqa)([ \t]*:[ \t]*{CODES})?[ \t]*"
+FILE_DIRECTIVE = re.compile(
+    rf"#[ \t]*ruff:[ \t]*{NOQA}|# pyright: (basic|strict|standard"
     r"|report[A-Z]\w*=(true|false|error|warning|information|none))"
 )
-CODES = r"[A-Z]+\d+(, ?[A-Z]+\d+)*"
-RUFF_NOQA = re.compile(rf"# ruff: noqa(: ?{CODES})?")
 RULES = r"\[[\w-]+(, ?[\w-]+)*\]"
 TOOL_COMMENT = re.compile(
-    rf"# (noqa(: ?{CODES})?|type: ignore({RULES})?"
+    rf"#[ \t]*{NOQA}|# (type: ignore({RULES})?"
     rf"|pyright: ignore({RULES})?"
     r"|fmt: (off|on|skip)"
     r"|isort: (off|on|skip|skip_file|split|dont-add-imports)"
@@ -43,6 +44,7 @@ TOOL_COMMENT = re.compile(
 )
 ACTION_REF = re.compile(r"[\w.-]+/[\w./-]+@[a-fA-F0-9]{7,40}")
 ACTION_VERSION = re.compile(r"# v\d+(\.\d+)*")
+FLOW_ENDS = yt.FlowEntryToken, yt.FlowMappingEndToken, yt.FlowSequenceEndToken
 YAML_SEPARATOR = re.compile(r"[\x85\u2028\u2029]")
 YAML_COMMENT = re.compile(r"#[^\n]*")
 YAMLLINT = re.compile(r"# yamllint (disable(-line)?|enable)( rule:[\w-]+)*")
@@ -72,7 +74,7 @@ def python_comments(text: str, cookie_line: int) -> dict[int, str]:
         if not token.line[:column].strip():
             if line == cookie_line and ENCODING.fullmatch(value):
                 continue
-            if PYRIGHT.fullmatch(value) or RUFF_NOQA.fullmatch(value):
+            if FILE_DIRECTIVE.fullmatch(value):
                 continue
         if not TOOL_COMMENT.fullmatch(value):
             comments[line] = value
@@ -95,29 +97,29 @@ def toml_comments(text: str) -> dict[int, str]:
 
 class YamlParser(Protocol):
     def scan(
-        self, stream: str, loader: type[yaml.SafeLoader], /
-    ) -> Iterable[Token]: ...
+        self, stream: str, loader: type[SafeLoader], /
+    ) -> Iterable[yt.Token]: ...
 
     def compose_all(
-        self, stream: str, loader: type[yaml.SafeLoader], /
+        self, stream: str, loader: type[SafeLoader], /
     ) -> Iterable[Node]: ...
 
 
-def pinned_lines(node: Node, *path: str) -> Iterable[int]:
-    """Find pinned references at the given YAML path."""
+def pin_ends(node: Node, *path: str) -> Iterable[int]:
+    """Yield the end offsets of pinned action references."""
     if not path:
         if isinstance(node, ScalarNode) and ACTION_REF.fullmatch(node.value):
-            yield node.start_mark.line + 1
+            yield node.end_mark.index
     elif isinstance(node, SequenceNode) and path[0] == "[]":
         for item in node.value:
             if item.start_mark.index >= node.start_mark.index:
-                yield from pinned_lines(item, *path[1:])
+                yield from pin_ends(item, *path[1:])
     elif isinstance(node, MappingNode):
         for key, value in node.value:
             if value.start_mark.index < key.end_mark.index:
                 continue
             if path[0] in ("*", key.value):
-                yield from pinned_lines(value, *path[1:])
+                yield from pin_ends(value, *path[1:])
 
 
 def yaml_comments(
@@ -125,35 +127,39 @@ def yaml_comments(
 ) -> dict[int, str]:
     """Find comments between YAML tokens and on block scalar headers."""
     pins: set[int] = set()
-    for root in parser.compose_all(text, yaml.SafeLoader):
+    for root in parser.compose_all(text, SafeLoader):
         if path.startswith(".github/workflows/"):
-            pins.update(pinned_lines(root, "jobs", "*", "uses"))
-            pins.update(pinned_lines(root, "jobs", "*", "steps", "[]", "uses"))
+            pins.update(pin_ends(root, "jobs", "*", "uses"))
+            pins.update(pin_ends(root, "jobs", "*", "steps", "[]", "uses"))
         elif Path(path).name in {"action.yml", "action.yaml"}:
-            pins.update(pinned_lines(root, "runs", "steps", "[]", "uses"))
+            pins.update(pin_ends(root, "runs", "steps", "[]", "uses"))
         else:
             continue
-        pins.update(pinned_lines(root, "[]", "uses"))
-    tokens = parser.scan(text, yaml.SafeLoader)
+        pins.update(pin_ends(root, "[]", "uses"))
+    tokens = parser.scan(text, SafeLoader)
     text = YAML_SEPARATOR.sub("\n", text)
     comments: dict[int, str] = {}
-    start = 0
-    line = 1
+    start, line, version_line = 0, 1, 0
     for token in tokens:
         end = token.start_mark.index
-        if isinstance(token, ScalarToken) and token.style in ("|", ">"):
+        scalar = isinstance(token, yt.ScalarToken)
+        pin = scalar and token.end_mark.index in pins
+        block = scalar and token.style in ("|", ">")
+        if block:
+            version_line = token.start_mark.line + 1 if pin else 0
             newline = text.find("\n", end)
             end = len(text) if newline == -1 else newline
         for match in YAML_COMMENT.finditer(text, start, end):
             line += text.count("\n", start, match.start())
-            start = match.end()
             if not (
-                (line in pins and ACTION_VERSION.fullmatch(match[0]))
+                (line == version_line and ACTION_VERSION.fullmatch(match[0]))
                 or YAMLLINT.fullmatch(match[0])
             ):
                 comments[line] = match[0]
-        start = token.end_mark.index
-        line = token.end_mark.line + 1
+            start = match.end()
+        start, line = token.end_mark.index, token.end_mark.line + 1
+        if not isinstance(token, FLOW_ENDS):
+            version_line = line if pin and not block else 0
     return comments
 
 
