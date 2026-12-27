@@ -14,11 +14,11 @@
 From the repo root, run these checks before each commit that changes code, tests, or dependencies. CI runs the same checks.
 
 ```bash
-bash scripts/check_lockfiles.sh
-uv sync --locked --only-group ci --only-group newton-base
-uv run --no-sync ruff check
-uv run --no-sync ruff check --config 'exclude=[]' --select E9,F --ignore F401,F403,F541,F811
-uv run --no-sync pyright
+bash scripts/check_lockfiles.sh &&
+uv sync --locked --only-group ci --only-group newton-base &&
+uv run --no-sync ruff check &&
+uv run --no-sync ruff check --config 'exclude=[]' --select E9,F --ignore F401,F403,F541,F811 &&
+uv run --no-sync pyright &&
 uv run --no-sync pytest tests
 ```
 
