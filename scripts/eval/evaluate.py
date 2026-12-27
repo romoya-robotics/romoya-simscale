@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
 from simscale.evaluation.assets import discover_asset_selections, task_roles
-from simscale.evaluation.protocol import episode_targets, summarize_results
+from simscale.evaluation.protocol import episode_targets, result_checksum, summarize_results
 from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
@@ -83,7 +83,7 @@ def _run_settings(args: argparse.Namespace, policy_config: dict, task_overrides:
     return settings
 
 
-def _read_result(output: Path) -> dict[str, Any]:
+def _read_result(output: Path, configured_steps: int | None) -> dict[str, Any]:
     try:
         result = json.loads(output.read_text())
     except json.JSONDecodeError as exc:
@@ -105,6 +105,13 @@ def _read_result(output: Path) -> dict[str, Any]:
         type(score) not in (int, float) or not math.isfinite(score)
     ):
         raise ValueError(f"Invalid q_score in {output}: {score!r}")
+    if "result_sha256" in result:
+        if result["result_sha256"] != result_checksum(result):
+            raise ValueError(f"Invalid result checksum in {output}")
+    elif configured_steps is None:
+        configured_steps = 1
+    if configured_steps is not None and result["n_action_steps"] != configured_steps:
+        raise ValueError(f"Unexpected n_action_steps in result {output}: {result['n_action_steps']}")
     return result
 
 
@@ -227,7 +234,8 @@ def main() -> int:
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
-    expected_n_action_steps = int(policy_config.get("n_action_steps", 1))
+    configured_steps = int(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
+    shared_steps = None
 
     settings = _run_settings(args, policy_config, task_overrides)
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
@@ -250,11 +258,7 @@ def main() -> int:
                     f"Evaluation exists in {output.parent}. "
                     "Pass --resume or choose a new output root."
                 )
-            stored = (
-                signature_file.read_text().strip()
-                if signature_file.is_file()
-                else ""
-            )
+            stored = signature_file.read_text().strip() if signature_file.is_file() else ""
             saved_mode, _, saved_signature = stored.rpartition(":")
             if saved_mode != physics_mode:
                 previous = saved_mode or "unknown"
@@ -269,13 +273,15 @@ def main() -> int:
                     "Choose a new output root."
                 )
         if output.exists():
-            saved = _read_result(output)
+            saved = _read_result(output, configured_steps)
+            if shared_steps is None:
+                shared_steps = saved["n_action_steps"]
             if (
                 saved["n_episodes"] != args.episodes
                 or saved["assets_instance_paths"] != assets
                 or saved["model_path"] != expected_model_path
                 or saved["timeout_steps"] != args.timeout_steps
-                or saved["n_action_steps"] != expected_n_action_steps
+                or saved["n_action_steps"] != shared_steps
             ):
                 raise ValueError(f"Existing result does not match this run: {output}")
             if targets:
@@ -292,6 +298,7 @@ def main() -> int:
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
             signature_file.write_text(f"{physics_mode}:{signature}\n")
             environment = os.environ.copy()
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
             if device != "cpu":
                 environment["CUDA_VISIBLE_DEVICES"] = device
             command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
@@ -315,7 +322,7 @@ def main() -> int:
             future.result()
     per_asset = []
     for output, result in sorted(outputs.items()):
-        saved = result if result is not None else _read_result(output)
+        saved = result if result is not None else _read_result(output, configured_steps)
         per_asset.append({
             **saved,
             "timestamp": datetime.fromtimestamp(output.stat().st_mtime, timezone.utc)

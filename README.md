@@ -480,7 +480,9 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 The evaluator checks every selected pair before starting workers or changing saved files. It skips completed pairs with matching results. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory. Missing or empty pair directories start fresh.
 
-The evaluator checks the contents of local files and directories named by `checkpoint` or `model_path` in the policy configuration. Keep the weights fixed throughout the run. For remote models, use an immutable version identifier. Keep outputs outside checkpoint directories.
+The evaluator checks the contents of local files and directories named by `checkpoint` or `model_path` in the policy configuration. Workers disable automatic Python bytecode writes during imports. Keep all checkpoint files fixed throughout the run. For remote models, use an immutable version identifier. Keep outputs outside checkpoint directories.
+
+A custom policy can set `n_action_steps` on the policy object. If you also set it in the configuration, the values must match. All pairs must use the same count. New `eval_metadata.json` files include a `result_sha256` checksum so resume can verify the recorded count without loading the policy. Older results without a checksum must match the configured count, which defaults to 1.
 
 Choose a new `--output-root` if you change weights, switch between CPU and GPU physics, or have saved files without a matching `.eval_run_signature`. This includes older runs whose signatures lack the physics mode or the local checkpoint fingerprints.
 

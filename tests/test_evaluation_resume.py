@@ -198,9 +198,16 @@ def test_resume_keeps_device_and_policy_steps(
     _reject(tmp_path, worker, [PAIR], "result", "--devices=0")
 
 
-def test_duplicate_output_is_rejected_before_launch(
-    tmp_path: Path, worker: Mock
-) -> None:
+def test_mixed_action_counts(tmp_path: Path, worker: Mock) -> None:
+    for steps, pair in enumerate([PAIR, OTHER], start=1):
+        with pytest.raises(InterruptedError):
+            _run(tmp_path, [pair])
+        _save(tmp_path, pair, steps)
+    fresh = Pair("fresh", {"pot": "pot3"})
+    _reject(tmp_path, worker, [fresh, PAIR, OTHER], "does not match")
+
+
+def test_duplicate_output(tmp_path: Path, worker: Mock) -> None:
     pairs = [Pair("same", {"pot": name}) for name in ("a", "b")]
     with pytest.raises(ValueError, match="Duplicate evaluation output"):
         _run(tmp_path, pairs, "--devices=0,1")
