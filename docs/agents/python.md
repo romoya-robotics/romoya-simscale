@@ -18,6 +18,7 @@ for lock in uv.lock packages/*/uv.lock; do uv lock --check --project "$(dirname 
 uv sync --locked --only-group ci --only-group newton-base
 uv run --no-sync ruff check
 uv run --no-sync ruff check --config 'exclude=[]' --select E9,F --ignore F401,F403,F541,F811
+uv run --no-sync python scripts/check_comments.py origin/main
 uv run --no-sync pyright
 uv run --no-sync pytest tests
 ```
@@ -28,6 +29,7 @@ uv run --no-sync pytest tests
 - When you add a package, add its folder to Pyright's `extraPaths` in the root `pyproject.toml`. If it supports Python older than 3.12, also set its version in Ruff's `per-file-target-version` and Pyright's `executionEnvironments`.
 - If strict Pyright reports an unknown type from an older function, add the missing annotation to that function.
 - For each changed file in Ruff's `exclude`, rerun the second Ruff command without `--ignore`. Compare with `origin/main` and fix any new violations.
+- `scripts/check_comments.py` rejects new comments in Python, TOML, and YAML files. Stage new files before you run it. Delete an outdated comment instead of editing it. If a tool needs a comment form that the script rejects, add the form to `TOOL_COMMENT`.
 - Treat a deleted suite or zero discovered tests as a failure.
 - Do not reformat code you are not changing.
 
