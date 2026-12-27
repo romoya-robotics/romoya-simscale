@@ -124,8 +124,6 @@ class _Scene:
                 )
             )
             resources.callback(self.renderer.destroy)
-            # Isaac Lab 3.1 turns this off too. It reports that the GPU camera cache in
-            # OVRTX 0.7 can mix up tiled views and miss pose updates.
             settings = stage.DefinePrim("/Render/SimScaleSettings", "RenderSettings")
             settings.CreateAttribute(_GPU_CAMERA_TRANSFORMS, Sdf.ValueTypeNames.Bool).Set(False)
             stage.SetMetadata("renderSettingsPrimPath", str(settings.GetPath()))
