@@ -42,16 +42,26 @@ Actions and policy joint states each have 16 values for OpenArm or 14 for YAM. T
 | R11 | Without a device option, OpenArm uses CPU physics in every script. If the user asks for GPU physics, the script stops before the simulator starts and says that OpenArm needs CPU physics. Cameras may still render on a GPU. The README states this limit. |
 | R12 | A user without access to a private repo can get every file that OpenArm needs. If a file is missing or differs from the expected version, a script stops before the simulator starts. The error names the file and says how to get it. |
 | R13 | The owner approves each OpenArm file for public release before it enters this repo or its downloads. This includes the model, meshes, calibration, code, and stored reference runs. The repo states the license of each third-party file. |
-| R14 | YAM keeps its task IDs, action order, existing recorded fields, frame rate, and settings. Its motion and task outcomes pass the YAM regression check below for each of the three tasks in each supported compute mode. |
+| R14 | YAM keeps its task IDs, action order, existing recorded fields, frame rate, and settings. For each of the three tasks in each supported compute mode, YAM must pass both the action replay and policy evaluation checks below. |
 | R15 | Before replay or generation resumes, check the robot name and the size of every saved action and policy joint state in each HDF5 and LeRobot output. Treat unnamed outputs with episodes as YAM. If the robot or dimensions differ from those selected for the run, report the output and the expected and actual values. Stop before simulator startup or any output changes, even for a finished run. Preserve completed episodes and add only missing ones. For paired generation, apply the rules below. |
 | R16 | For each task, replay a scripted OpenArm recording with frame trimming off. State replay exports one LeRobot frame per action, pairing the recorded action and joint values with images of the corresponding pre-action state. Action replay restores the start state once, applies each recorded action in order, and reports success or failure. Neither mode changes the recording. |
 
 ### YAM regression check
 
+#### Action replay
+
 1. For each task and compute mode, use action replay to run the same sequence five times before adding OpenArm and once afterward. Keep the recorded start state, seed, settings, assets, hardware, and simulator versions fixed.
 2. At each control step, compare the new run with the first baseline run. Measure absolute differences in arm joint angles, finger positions, and joint positions of articulated objects, including drawer travel. For each task object, measure position error by Euclidean distance and orientation error by the smallest rotation between the two orientations. Quaternions `q` and `-q` represent the same rotation.
 3. Each error must stay within the largest pairwise difference for that measurement at that step across the five baseline runs. The limits of 0.01 rad per arm joint, 1 mm per finger, and 2 mm per object position also apply.
 4. Task success must match at every control step and at episode end. If the five baseline runs disagree on success, the comparison is inconclusive and cannot pass.
+
+#### Policy evaluation
+
+1. For each task and supported compute mode, evaluate the same YAM policy five times before adding OpenArm and once afterward. Keep the seeds, settings, hardware, simulator versions, assets, timeout, and episode assignments fixed.
+2. For each asset pair, count exactly the requested episodes, including failures and timeouts. Match each episode once by environment slot and local episode index.
+3. Each episode's success flag and `q_score` must match all five evaluation baselines. If the baselines disagree, the comparison is inconclusive and cannot pass.
+4. Include a mug episode that times out after the handover but before YAM hangs the mug. It must count as a failure with a `q_score` of 0.5.
+5. With the default pot settings, check when the task first reports success after the pick. It must take 8 consecutive valid placement steps in action replay and 30 in policy evaluation.
 
 ### Resuming paired generation
 
