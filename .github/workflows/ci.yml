@@ -27,10 +27,7 @@ jobs:
         with:
           version: "0.13.10"
       - name: Check lockfiles
-        run: |
-          for lock in uv.lock packages/*/uv.lock; do
-            uv lock --check --project "$(dirname "$lock")"
-          done
+        run: bash scripts/check_lockfiles.sh
       - name: Install
         run: uv sync --locked --only-group dev
       - name: Lint new files

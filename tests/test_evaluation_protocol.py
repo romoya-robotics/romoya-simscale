@@ -12,8 +12,6 @@ from simscale.evaluation.protocol import (
 
 
 class TwoSlotEnvironment:
-    """Slot 0 succeeds every second step. Slot 1 fails on every step."""
-
     def __init__(self) -> None:
         self.steps = 0
 
