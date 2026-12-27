@@ -476,9 +476,13 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds.
 
-**Resuming evaluation.** With `--resume`, the evaluator checks every selected asset pair before starting any worker or changing saved files. The policy, seed, task settings, rollout settings, and physics mode must match. You can change GPU IDs or the number of GPUs.
+**Resuming evaluation.** Once the run has stopped, pass `--resume` with the same output root, policy, seed, task settings, rollout settings, and physics mode. You can change GPU IDs or the number of GPUs.
 
-The evaluator skips completed pairs and restarts interrupted pairs from episode one. It keeps earlier videos in a separate directory. Missing or empty pair directories start fresh. Use a new `--output-root` when switching between CPU and GPU physics or if a nonempty pair directory lacks a valid `.eval_run_signature`. Signatures from older runs without a physics mode cannot be reused.
+The evaluator checks every selected pair before starting workers or changing saved files. It skips completed pairs with matching results. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory. Missing or empty pair directories start fresh.
+
+The evaluator checks the contents of local files and directories named by `checkpoint` or `model_path` in the policy configuration. Keep the weights fixed throughout the run. For remote models, use an immutable version identifier. Keep outputs outside checkpoint directories.
+
+Choose a new `--output-root` if you change weights, switch between CPU and GPU physics, or have saved files without a matching `.eval_run_signature`. This includes older runs whose signatures lack the physics mode or the local checkpoint fingerprints.
 
 For a custom policy wrapper, pass `--policy module:factory`. The evaluator calls `factory(env=env, assets=assets, config=config)` once per asset pair. Return a callable or an object with `act(observations)` that reads `observations["policy"]` and produces a float32 tensor of shape `[num_envs, 14]` on the environment device. [Evaluation worker](simscale/evaluation/worker.py)
 

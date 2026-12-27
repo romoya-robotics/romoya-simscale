@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import math
 import os
@@ -23,7 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
 from simscale.evaluation.assets import discover_asset_selections, task_roles
-from simscale.evaluation.protocol import summarize_results
+from simscale.evaluation.protocol import episode_targets, summarize_results
+from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
 
@@ -48,25 +49,38 @@ def _module_source_hash(specification: str | None) -> str | None:
     return None
 
 
-def _run_signature(args, assets: dict[str, str], policy_config: dict, task_overrides: dict) -> str:
-    """Identify the policy and rollout settings used for one asset selection."""
+def _checkpoint_hashes(config: dict[str, Any]) -> dict[str, str]:
+    hashes = {}
+    for key in ("model_path", "checkpoint"):
+        value = config.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        root = Path(value).expanduser()
+        files = root.rglob("*") if root.is_dir() else (root,)
+        for path in files:
+            if path.is_file() and str(path) not in hashes:
+                with path.open("rb") as stream:
+                    hashes[str(path)] = file_digest(stream, "sha256").hexdigest()
+    return hashes
+
+
+def _run_settings(args: argparse.Namespace, policy_config: dict, task_overrides: dict) -> dict[str, Any]:
     excluded = {
         "asset_category", "assets_root", "devices", "dry_run", "output_root",
         "pairing", "policy_config", "resume", "task_overrides",
     }
     settings = {key: value for key, value in vars(args).items() if key not in excluded}
-    settings["assets"] = {
-        role: str(Path(path).expanduser().resolve()) for role, path in assets.items()
-    }
     settings["policy_config_contents"] = policy_config
+    checkpoints = _checkpoint_hashes(policy_config)
+    if checkpoints:
+        settings["checkpoints"] = checkpoints
     settings["task_overrides_contents"] = task_overrides
     settings["policy_module_source"] = _module_source_hash(args.policy)
     settings["model_module_source"] = _module_source_hash(policy_config.get("model"))
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
-    return sha256(encoded.encode()).hexdigest()
+    return settings
 
 
 def _read_result(output: Path) -> dict[str, Any]:
@@ -76,9 +90,13 @@ def _read_result(output: Path) -> dict[str, Any]:
         raise ValueError(f"Invalid result in {output}: {exc}") from exc
     if not isinstance(result, dict):
         raise ValueError(f"Expected an evaluation result object in {output}")
-    for key in ("model_path", "success_rate", "q_score"):
+    for key in ("assets_instance_paths", "model_path", "success_rate", "q_score"):
         if key not in result:
             raise ValueError(f"Missing {key} in {output}")
+    for key in ("n_episodes", "n_action_steps", "timeout_steps"):
+        value = result.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"Invalid {key} in {output}: {value!r}")
     rate = result["success_rate"]
     if type(rate) not in (int, float) or not 0 <= rate <= 1:
         raise ValueError(f"Invalid success_rate in {output}: {rate!r}")
@@ -211,6 +229,8 @@ def main() -> int:
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
     expected_n_action_steps = int(policy_config.get("n_action_steps", 1))
 
+    settings = _run_settings(args, policy_config, task_overrides)
+    targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
     type Job = tuple[Path, list[str], Path, str]
     queues: list[list[Job]] = [[] for _ in devices]
     outputs: dict[Path, dict[str, Any] | None] = {}
@@ -218,9 +238,11 @@ def main() -> int:
     for index, (pair, output, command) in enumerate(records):
         if output in outputs:
             raise ValueError(f"Duplicate evaluation output: {output}")
-        signature = _run_signature(
-            args, pair.assets, policy_config, task_overrides
+        assets = {role: str(Path(path).expanduser().resolve()) for role, path in pair.assets.items()}
+        encoded = json.dumps(
+            {**settings, "assets": assets}, sort_keys=True, separators=(",", ":"), default=str
         )
+        signature = sha256(encoded.encode()).hexdigest()
         signature_file = output.parent / ".eval_run_signature"
         if output.parent.exists() and any(output.parent.iterdir()):
             if not args.resume:
@@ -249,60 +271,39 @@ def main() -> int:
         if output.exists():
             saved = _read_result(output)
             if (
-                saved.get("n_episodes") != args.episodes
-                or saved.get("assets_instance_paths")
-                != {
-                    role: str(Path(path).expanduser().resolve())
-                    for role, path in pair.assets.items()
-                }
-                or saved.get("model_path") != expected_model_path
-                or saved.get("timeout_steps") != args.timeout_steps
-                or saved.get("n_action_steps") != expected_n_action_steps
+                saved["n_episodes"] != args.episodes
+                or saved["assets_instance_paths"] != assets
+                or saved["model_path"] != expected_model_path
+                or saved["timeout_steps"] != args.timeout_steps
+                or saved["n_action_steps"] != expected_n_action_steps
             ):
-                raise ValueError(
-                    f"Existing result does not match this run: {output}"
-                )
-            if args.record_video:
-                videos = output.parent / "videos"
-                if len(list(videos.glob("*.mp4"))) != args.episodes:
-                    raise ValueError(
-                        f"Expected {args.episodes} videos in {videos}"
-                    )
+                raise ValueError(f"Existing result does not match this run: {output}")
+            if targets:
+                validate_episode_videos(output.parent / "videos", targets)
             outputs[output] = saved
             continue
         outputs[output] = None
-        queues[index % len(devices)].append(
-            (output, command, signature_file, signature)
-        )
+        job = output, command, signature_file, signature
+        queues[index % len(devices)].append(job)
 
     def run_queue(device: str, jobs: list[Job]) -> None:
         for output, command, signature_file, signature in jobs:
             output.parent.mkdir(parents=True, exist_ok=True)
-            _prepare_video_directory(
-                output.parent / "videos", resume=args.resume
-            )
+            _prepare_video_directory(output.parent / "videos", resume=args.resume)
             signature_file.write_text(f"{physics_mode}:{signature}\n")
             environment = os.environ.copy()
             if device != "cpu":
                 environment["CUDA_VISIBLE_DEVICES"] = device
             command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
-            log_path = output.parent / "worker.log"
-            with log_path.open("w") as log:
-                completed = subprocess.run(
-                    command,
-                    env=environment,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                )
+            with (output.parent / "worker.log").open("w") as log:
+                completed = subprocess.run(command, env=environment, stdout=log,
+                                           stderr=subprocess.STDOUT, check=False)
             if completed.returncode:
                 raise RuntimeError(
-                    f"{output.parent.name} failed on {device}. See {log_path}"
+                    f"{output.parent.name} failed on {device}. See {log.name}"
                 )
             if not output.exists():
-                raise RuntimeError(
-                    f"{output.parent.name} exited without writing {output}"
-                )
+                raise RuntimeError(f"{output.parent.name} exited without writing {output}")
 
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
         futures = [

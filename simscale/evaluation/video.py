@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import re
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -18,6 +20,33 @@ def episode_video_name(
     outcome = "success" if success else "failure"
     reward = "" if q_score is None else f"_reward{int(round(q_score * 100)):03d}"
     return f"env_{slot:05d}_episode_{local_index:05d}_{outcome}_{date}{reward}.mp4"
+
+
+def validate_episode_videos(directory: Path, targets: tuple[int, ...]) -> None:
+    """Require one finalized, readable clip for each assigned episode."""
+    import av
+
+    pending = {
+        f"env_{slot:05d}_episode_{index:05d}"
+        for slot, count in enumerate(targets)
+        for index in range(1, count + 1)
+    }
+    for path in directory.glob("*.mp4"):
+        match = re.fullmatch(
+            r"(env_[0-9]+_episode_[0-9]+)_(?:success|failure)_"
+            r"[0-9]{8}(?:_reward(?:[0-9]{3,}|-[0-9]{2,}))?\.mp4", path.name,
+        )
+        if not match or match[1] not in pending or not path.is_file():
+            raise ValueError(f"Unexpected episode video: {path}")
+        try:
+            with av.open(str(path), format="mp4") as clip:
+                if not clip.streams.video or next(clip.decode(video=0), None) is None:
+                    raise ValueError(f"Empty video: {path}")
+        except av.FFmpegError as exc:
+            raise ValueError(f"Invalid video {path}: {exc}") from exc
+        pending.remove(match[1])
+    if pending:
+        raise ValueError(f"Missing video for {min(pending)} in {directory}")
 
 
 class EpisodeVideoRecorder:
@@ -47,7 +76,7 @@ class EpisodeVideoRecorder:
         """Finalized video paths from this recorder instance."""
         return tuple(self._saved)
 
-    def record(self, observations) -> None:
+    def record(self, observations: Mapping[str, Any]) -> None:
         """Append one RGB frame for each slot that still has episodes to record."""
         import av
 
