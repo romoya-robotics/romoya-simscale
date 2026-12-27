@@ -31,7 +31,7 @@ def get_task_config(env_name: str | None, mode: str | None = None, overrides: di
     return loader.resolve(env_name, mode, overrides)
 
 
-def list_env_names() -> list:
+def list_env_names() -> list[str]:
     """All gym env IDs declared across the task YAMLs (``env_names:`` lists).
 
     Returns:
