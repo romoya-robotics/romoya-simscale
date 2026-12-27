@@ -474,7 +474,9 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Training settings.** Use `--camera-width`, `--camera-height`, and `--image-downsample-factor` to match your training images. Set history offsets and `n_action_steps` in the policy config to match training. If training used different controller gains or randomization, match them in the [task settings](#71-changing-parameters) or pass a JSON object with the same keys via `--task-overrides`.
 
-**Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds. Use `--resume` to skip completed asset pairs with matching policy, seed, task settings, and rollout settings. Interrupted pairs restart from episode one; their earlier videos are kept in a separate directory.
+**Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds.
+
+**Resuming evaluation.** Use `--resume` to skip completed asset pairs with matching policy, seed, task settings, rollout settings, and physics mode. Interrupted pairs restart from episode one. The evaluator keeps their earlier videos in a separate directory. You can change GPU IDs or the number of GPUs. Choose a new `--output-root` when switching between CPU and GPU physics or when the original run predates the physics mode check.
 
 For a custom policy wrapper, pass `--policy module:factory`. The evaluator calls `factory(env=env, assets=assets, config=config)` once per asset pair. Return a callable or an object with `act(observations)` that reads `observations["policy"]` and produces a float32 tensor of shape `[num_envs, 14]` on the environment device. [Evaluation worker](simscale/evaluation/worker.py)
 

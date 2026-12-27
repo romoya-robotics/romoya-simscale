@@ -190,18 +190,31 @@ def main() -> int:
     expected_n_action_steps = int(policy_config.get("n_action_steps", 1))
 
     def run_queue(device: str, jobs):
+        physics_mode = "cpu" if device == "cpu" else "gpu"
         results = []
         for pair, output, command in jobs:
             signature = _run_signature(args, pair.assets, policy_config, task_overrides)
             signature_file = output.parent / ".eval_run_signature"
-            if output.exists():
+            completed_pair = output.exists()
+            if completed_pair or signature_file.exists():
                 if not args.resume:
-                    raise FileExistsError(f"Result exists; pass --resume or choose a new output root: {output}")
-                if not signature_file.exists() or signature_file.read_text().strip() != signature:
+                    raise FileExistsError(
+                        f"Evaluation exists in {output.parent}. Pass --resume or choose a new output root."
+                    )
+                stored = signature_file.read_text().strip() if signature_file.is_file() else ""
+                saved_mode, _, saved_signature = stored.rpartition(":")
+                if saved_mode != physics_mode:
+                    previous = saved_mode or "unknown"
                     raise ValueError(
-                        f"Existing result has different or unverifiable run settings: {output}. "
+                        f"Cannot resume {output.parent}: saved physics mode is {previous}, "
+                        f"requested {physics_mode}. Choose a new output root."
+                    )
+                if saved_signature != signature:
+                    raise ValueError(
+                        f"Evaluation has different run settings: {output.parent}. "
                         "Choose a new output root."
                     )
+            if completed_pair:
                 saved = json.loads(output.read_text())
                 if (saved.get("n_episodes") != args.episodes
                     or saved.get("assets_instance_paths") != {
@@ -217,18 +230,8 @@ def main() -> int:
                 results.append(output)
                 continue
             output.parent.mkdir(parents=True, exist_ok=True)
-            if signature_file.exists():
-                if not args.resume:
-                    raise FileExistsError(
-                        f"An interrupted evaluation exists in {output.parent}; pass --resume or choose a new output root"
-                    )
-                if signature_file.read_text().strip() != signature:
-                    raise ValueError(
-                        f"Interrupted evaluation has different run settings: {output.parent}. "
-                        "Choose a new output root."
-                    )
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
-            signature_file.write_text(signature + "\n")
+            signature_file.write_text(f"{physics_mode}:{signature}\n")
             environment = os.environ.copy()
             if device != "cpu":
                 environment["CUDA_VISIBLE_DEVICES"] = device
