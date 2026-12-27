@@ -26,6 +26,8 @@ overrides = [
     { name = "mujoco-warp", specifier = "~=3.12.0" },
     { name = "newton-usd-schemas", specifier = ">=0.5.0" },
     { name = "numpy", specifier = ">=2" },
+    { name = "ovrtx", specifier = "==0.7.0.1794596436", index = "https://pypi.nvidia.com/" },
+    { name = "ovstage", specifier = "==0.4.0.1794520352", index = "https://pypi.nvidia.com/" },
     { name = "packaging", specifier = ">=20,<27" },
     { name = "torch", specifier = "==2.11.0", index = "https://download.pytorch.org/whl/cu130" },
     { name = "torchvision", specifier = "==0.26.0", index = "https://download.pytorch.org/whl/cu130" },
@@ -2914,18 +2916,18 @@ wheels = [
 
 [[package]]
 name = "ovrtx"
-version = "0.5.1.385782"
+version = "0.7.0.1794596436"
 source = { registry = "https://pypi.nvidia.com/" }
 wheels = [
-    { url = "https://pypi.nvidia.com/ovrtx/ovrtx-0.5.1.385782-py3-none-manylinux_2_35_x86_64.whl", hash = "sha256:232d46d872401d2870d1a6118ee256ba63db966bd9c1877ebe3e11a9cdd96091" },
+    { url = "https://pypi.nvidia.com/ovrtx/ovrtx-0.7.0.1794596436-py3-none-manylinux_2_35_x86_64.whl", hash = "sha256:1e36c2e6d892650cdc46edb58ebfd668addb5b7fd3b0b15fe9f32b1b9b12c0ee" },
 ]
 
 [[package]]
 name = "ovstage"
-version = "0.2.1.385922"
+version = "0.4.0.1794520352"
 source = { registry = "https://pypi.nvidia.com/" }
 wheels = [
-    { url = "https://pypi.nvidia.com/ovstage/ovstage-0.2.1.385922-py3-none-manylinux_2_35_x86_64.whl", hash = "sha256:19b5549260f6088678ec5ff914517fd18a5629319bbb531401fff8ebf3fe5c5d" },
+    { url = "https://pypi.nvidia.com/ovstage/ovstage-0.4.0.1794520352-py3-none-manylinux_2_35_x86_64.whl", hash = "sha256:7473a79763af4f8fe8dc70cbd4d99468d822a8f96a0c58891c25801390958f0a" },
 ]
 
 [[package]]

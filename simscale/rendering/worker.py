@@ -10,10 +10,7 @@ import numpy as np
 import ovrtx
 import ovstage
 import torch
-from isaaclab_ov.renderers.ovrtx_annotator_utils import (
-    build_semantic_id_to_labels,
-    decode_semantic_id_map,
-)
+from isaaclab_ov.renderers.ovrtx_annotator_utils import build_semantic_id_to_labels
 from isaaclab_ov.renderers.ovrtx_usd import create_scene_partition_attributes
 from isaaclab_ov.stage import create_ovstage, xform_tensor_from_numpy
 from pxr import Gf, Sdf, Usd, UsdGeom
@@ -25,6 +22,7 @@ from .ovrtx_scene import (
     apply_matte_gate_trim,
 )
 from .profiles import resolve_ovrtx_profile
+from .semantic_labels import decode_semantic_labels
 
 _IMAGE_VARS = {
     "rgb": "LdrColor",
@@ -33,6 +31,8 @@ _IMAGE_VARS = {
     "distance_to_image_plane": "depth",
     "semantic_segmentation": "semantic",
 }
+
+_GPU_CAMERA_TRANSFORMS = "omni:rtx:scene:hydra:readGPUCameraTransformsFromFabricInRenderDelegate"
 
 
 class _Scene:
@@ -116,9 +116,19 @@ class _Scene:
             dictionary = resources.enter_context(ovstage.PathDictionary(self.stage))
             # Renderer construction registers its USD schemas. Population freezes their defaults.
             self.renderer = ovrtx.Renderer(
-                ovrtx.RendererConfig(log_level="warn", active_cuda_gpus=str(gpu), read_gpu_transforms=True)
+                ovrtx.RendererConfig(
+                    log_level="warn",
+                    active_cuda_gpus=str(gpu),
+                    read_gpu_transforms=True,
+                    texture_streaming_mode=ovrtx.TextureStreamingMode.SYNCHRONOUS,
+                )
             )
             resources.callback(self.renderer.destroy)
+            # Isaac Lab 3.1 turns this off too. It reports that the GPU camera cache in
+            # OVRTX 0.7 can mix up tiled views and miss pose updates.
+            settings = stage.DefinePrim("/Render/SimScaleSettings", "RenderSettings")
+            settings.CreateAttribute(_GPU_CAMERA_TRANSFORMS, Sdf.ValueTypeNames.Bool).Set(False)
+            stage.SetMetadata("renderSettingsPrimPath", str(settings.GetPath()))
             ovstage.population.open_usd_from_string(
                 self.stage,
                 stage.GetRootLayer().ExportToString(),
@@ -192,7 +202,8 @@ class _Scene:
                     torch.cuda.current_stream().synchronize()
                 if key == "semantic_segmentation":
                     with frame.render_vars[prefix + "SemanticIdMap"].map(device=ovrtx.Device.CPU) as mapping:
-                        labels = decode_semantic_id_map(np.from_dlpack(mapping))
+                        fields = ("id", "label_offsets", "label_data")
+                        labels = decode_semantic_labels({name: np.from_dlpack(mapping[name]) for name in fields})
                     for name in members:
                         metadata[name] = {
                             key: {
