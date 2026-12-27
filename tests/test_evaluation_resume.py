@@ -4,11 +4,13 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 
 from scripts.eval import evaluate
 from simscale.evaluation.assets import AssetSelection
 from simscale.evaluation.protocol import Episode, Evaluation
+from simscale.evaluation.video import EpisodeVideoRecorder
 
 
 @pytest.fixture
@@ -164,10 +166,14 @@ def test_late_mismatch_preserves_earlier_interrupted_pair(
         ("model_path", None),
         ("success_rate", 2),
         ("q_score", "bad"),
+        ("n_episodes", True),
+        ("n_episodes", 1.0),
+        ("n_action_steps", True),
+        ("timeout_steps", 540.0),
     ],
 )
 def test_invalid_result_blocks_other_workers(
-    tmp_path: Path, worker: Mock, field: str, invalid: int | str | None
+    tmp_path: Path, worker: Mock, field: str, invalid: float | str | None
 ) -> None:
     saved = AssetSelection("saved", {"pot": str(tmp_path / "pot1")})
     fresh = AssetSelection("fresh", {"pot": str(tmp_path / "pot2")})
@@ -220,3 +226,59 @@ def test_duplicate_output_is_rejected_before_launch(
         _run(tmp_path, pairs, "0,1")
     assert worker.call_count == 0
     assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("key", ["checkpoint", "model_path", "directory"])
+def test_resume_checks_weights(tmp_path: Path, worker: Mock, key: str) -> None:
+    pair = AssetSelection("pair", {"pot": str(tmp_path / "pot")})
+    folder = tmp_path / "model"
+    folder.mkdir()
+    weights = folder / "latest"
+    weights.write_bytes(b"old")
+    config = tmp_path / "policy.json"
+    settings = {key: str(weights)}
+    if key == "directory":
+        settings = {"checkpoint": str(folder), "model_path": "model-id"}
+    config.write_text(json.dumps(settings))
+    flag = f"--policy-config={config}"
+    with pytest.raises(InterruptedError):
+        _run(tmp_path, [pair], "cpu", flag)
+    worker.reset_mock()
+    weights.write_bytes(b"new")
+    before = _snapshot(tmp_path)
+    with pytest.raises(ValueError, match="settings"):
+        _run(tmp_path, [pair], "cpu", flag, "--resume")
+    assert _snapshot(tmp_path) == before
+    worker.assert_not_called()
+    weights.write_bytes(b"old")
+    with pytest.raises(InterruptedError):
+        _run(tmp_path, [pair], "cpu", flag, "--resume")
+
+
+@pytest.mark.parametrize("damage", ["partial", "slot", "empty", "corrupt"])
+def test_resume_checks_recordings(
+    tmp_path: Path, worker: Mock, damage: str
+) -> None:
+    pair = AssetSelection("pair", {"pot": str(tmp_path / "pot")})
+    flags = ("cpu", "--record-video")
+    with pytest.raises(InterruptedError):
+        _run(tmp_path, [pair], *flags)
+    videos = _save_result(tmp_path, pair).parent / "videos"
+    recorder = EpisodeVideoRecorder(
+        videos, environments=1, fps=30, camera="rgb"
+    )
+    recorder.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
+    clip = recorder.finish(0, 1, success=True, q_score=None)
+    worker.reset_mock()
+    assert _run(tmp_path, [pair], *flags, "--resume") == 0
+    if damage == "partial":
+        clip.rename(videos / ".env_00000_episode_00001.partial.mp4")
+    elif damage == "slot":
+        clip.rename(videos / clip.name.replace("env_00000", "env_00001"))
+    else:
+        clip.write_bytes(b"" if damage == "empty" else b"invalid")
+    before = _snapshot(tmp_path)
+    with pytest.raises(ValueError, match="video"):
+        _run(tmp_path, [pair], *flags, "--resume")
+    assert _snapshot(tmp_path) == before
+    worker.assert_not_called()
