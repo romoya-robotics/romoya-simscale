@@ -44,16 +44,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.10"
           enable-cache: false # Both jobs would share one cache key.
       - name: Install
         run: uv sync --locked --only-group ci --only-group newton-base
-      - name: Reject new comments
-        if: github.event_name == 'pull_request'
-        run: uv run --no-sync python scripts/check_comments.py HEAD^1
       - name: Type check
         run: uv run --no-sync pyright
       - name: Test

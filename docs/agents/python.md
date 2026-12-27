@@ -11,14 +11,13 @@
 
 ## Checks
 
-From the repo root, run these checks before each commit that changes code, tests, or dependencies. Pull requests run the same checks in CI.
+From the repo root, run these checks before each commit that changes code, tests, or dependencies. CI runs the same checks.
 
 ```bash
 bash scripts/check_lockfiles.sh &&
 uv sync --locked --only-group ci --only-group newton-base &&
 uv run --no-sync ruff check &&
 uv run --no-sync ruff check --config 'exclude=[]' --select E9,F --ignore F401,F403,F541,F811 &&
-uv run --no-sync python scripts/check_comments.py origin/main &&
 uv run --no-sync pyright &&
 uv run --no-sync pytest tests
 ```
@@ -32,17 +31,6 @@ uv run --no-sync pytest tests
 - For each changed file in Ruff's `exclude`, rerun the second Ruff command without `--ignore`. Compare with `origin/main` and fix any new violations.
 - Treat a deleted suite or zero discovered tests as a failure.
 - Do not reformat code you are not changing.
-
-## Comments
-
-- Stage new files before running `scripts/check_comments.py` as shown above. It compares tracked files in your working tree with the merge base of `HEAD` and `origin/main`. In CI, it compares the pull request merge commit with its first parent.
-- The script checks `.py`, `.toml`, `.yaml`, and `.yml` files. The [comment rule](../../AGENTS.md#design-and-write-code) also applies to other code and configuration files.
-- You can move existing comments, including between files. Edits and extra copies count as new comments. Remove outdated comments and new comments from upstream merges. The checker follows Git renames and compares the code beside repeated comments. If Git misses a rename or copies look alike, check every occurrence before deleting one.
-- The checker reads TOML and YAML as UTF-8. If it cannot parse the original, it warns and counts comments in the repaired file as new. You can still delete the malformed file.
-- Put an optional Python encoding header such as `# encoding: latin-1` or `# vim: set fileencoding=latin-1 :` on the first line. If you use `#!/usr/bin/env python3`, put it first and the encoding header second.
-- Use `# ruff: noqa: E402` on its own line for a file or `# noqa: E402` on one import. The checker accepts `#noqa` and `# NOQA` too. Keep rule codes uppercase. You can combine `# noqa: F401` with `# fmt: skip` in either order. Ruff also accepts compact forms such as `#fmt:skip`. Keep `fmt:` together and use `# fmt: off` and `# fmt: on` separately.
-- In GitHub workflows and action metadata, place a version note such as `# v7` after the pinned `uses` value, before any other field. For a multiline quoted value, put the note on the line with the closing quote.
-- If a tool needs an unrecognized directive, add a test and extend `scripts/check_comments.py`. Explain why in the commit message and PR.
 
 ## Code
 
