@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_PROJECT_ENVIRONMENT: /tmp/simscale-ci
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+      - name: Check lockfiles
+        run: |
+          uv lock --check
+          uv lock --check --project packages/joylo
+          uv lock --check --project packages/robot_control
+      - name: Install
+        run: uv sync --locked --only-group dev
+      - name: Lint new files
+        run: uv run --no-sync ruff check
+      - name: Lint all files with the basic rules
+        run: >-
+          uv run --no-sync ruff check --config 'exclude=[]'
+          --select E9,F --ignore F401,F403,F541,F811
+
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+          enable-cache: false # Both jobs would share one cache key.
+      - name: Install
+        run: uv sync --locked --only-group ci --only-group newton-base
+      - name: Type check
+        run: uv run --no-sync pyright
+      - name: Test
+        run: uv run --no-sync pytest tests

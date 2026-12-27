@@ -46,7 +46,7 @@ For multi-GPU generation or replay, run one process per GPU with its own `--outp
 
 ## Test simulator changes
 
-Never import Isaac Sim in the `unittest` process. If only a simulator run can test a change:
+Never import Isaac Sim in the pytest process. If only a simulator run can test a change:
 
 1. Before the change, run the README command for each affected stage. Use the fewest episodes that exercise the change. For a bug fix, confirm that the run shows the bug.
 2. After the change, repeat each run with the same inputs, settings, and seed in a new output folder.
