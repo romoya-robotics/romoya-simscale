@@ -16,6 +16,8 @@ def decode_semantic_labels(
     """Decode the SemanticIdMap arrays into labels keyed by semantic ID.
 
     Isaac Lab 3.0 decodes only the single-buffer layout of OVRTX 0.5.
+    The first word of each row is an unsigned 32-bit semantic ID.
+    Isaac Lab reserves IDs 0 and 1 for background and unlabelled pixels.
 
     Args:
         id_map: Integer ``id`` words of shape ``(N, 4)``,
@@ -26,8 +28,8 @@ def decode_semantic_labels(
         dict[int, dict[str, str]]: ``{semantic_id: {semantic_type: label}}``.
 
     Raises:
-        ValueError: If the arrays are inconsistent or a semantic ID has
-            conflicting labels.
+        ValueError: If the arrays are inconsistent, an ID is reserved or
+            out of range, or a semantic ID has conflicting labels.
     """
     ids = id_map["id"]
     if ids.dtype.kind not in "iu":
@@ -58,6 +60,8 @@ def decode_semantic_labels(
     labels: dict[int, dict[str, str]] = {}
     for words, start, end in zip(ids, offsets[:-1], offsets[1:], strict=True):
         semantic_id = int(words[0])
+        if not 2 <= semantic_id < 2**32:
+            raise ValueError(f"Invalid SemanticIdMap ID {semantic_id}")
         label = _parse_label(text[start:end].decode().rstrip("\x00"))
         if semantic_id in labels and labels[semantic_id] != label:
             raise ValueError(
