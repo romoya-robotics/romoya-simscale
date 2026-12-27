@@ -9,6 +9,7 @@ import tempfile
 import h5py
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from typing import Sequence
 
 import numpy as np
@@ -156,77 +157,101 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
     class SingleThreadHDF5DatasetWriter:
         """Serializes episode writes onto a single background thread to keep HDF5 access ordered."""
 
-        def __init__(self, file_handler):
-            """Initialize the writer with a single-worker executor bound to ``file_handler``.
-
-            Args:
-                file_handler (StreamingHDF5DatasetFileHandler): Owning handler whose chunking and
-                    compression settings the writes use.
-            """
+        def __init__(self, file_handler: "StreamingHDF5DatasetFileHandler") -> None:
             self.executor = ThreadPoolExecutor(max_workers=1)
             self.file_handler = file_handler
+            self._terminal_error: BaseException | None = None
 
-        def write_episode(self, h5_episode_group: h5py.Group, episode: EpisodeData, write_mode: StreamWriteMode):
-            """Submit an episode write with an independently owned, compact data snapshot.
+        def _raise_if_failed(self) -> None:
+            if self._terminal_error is not None:
+                raise RuntimeError(
+                    f"Cannot continue HDF5 recording after error: {self._terminal_error}"
+                ) from self._terminal_error
 
-            Args:
-                h5_episode_group (h5py.Group): Target group for this episode's datasets.
-                episode (EpisodeData): Episode data to append.
-                write_mode (StreamWriteMode): LAST blocks for the result (final chunk); APPEND
-                    returns the pending future without waiting.
-
-            Returns:
-                The write result if ``write_mode`` is LAST, otherwise the pending Future.
-            """
+        def write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
+            self._raise_if_failed()
             episode_copy = copy.copy(episode)
             episode_copy.data = _copy_episode_data_for_writer(episode.data)
-            future = self.executor.submit(self._do_write_episode, h5_episode_group, episode_copy)
-            return future.result() if write_mode == StreamWriteMode.LAST else future
+            future = self.executor.submit(self._do_write_episode, episode_copy, write_mode)
+            if write_mode == StreamWriteMode.LAST:
+                future.result()
 
-        def _do_write_episode(self, h5_episode_group: h5py.Group, episode: EpisodeData):
-            """Append (or create) and extend the episode's datasets, then flush to disk.
+        def _do_write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
+            self._raise_if_failed()
+            if episode.is_empty():
+                return
+            handler = self.file_handler
+            rollback = ExitStack()
+            rollback.callback(handler.flush)
 
-            Args:
-                h5_episode_group (h5py.Group): Target group for this episode's datasets.
-                episode (EpisodeData): Episode data; nested dicts are written as nested groups.
-            """
-            def create_dataset_helper(group, key, value):
-                """Helper method to create dataset that contains recursive dict objects."""
-                if isinstance(value, dict):
-                    if key not in group:
-                        key_group = group.create_group(key)
-                    else:
-                        key_group = group[key]
-                    for sub_key, sub_value in value.items():
-                        create_dataset_helper(key_group, sub_key, sub_value)
+            def set_attribute(group: h5py.Group, key: str, value: int | bool) -> None:
+                attrs = group.attrs
+                if key in attrs:
+                    rollback.callback(attrs.__setitem__, key, attrs[key])
                 else:
-                    if isinstance(value, list):
-                        data = torch.stack(value).cpu().numpy()
-                    else:
-                        data = value.cpu().numpy()
-                    if key not in group:
-                        dataset = group.create_dataset(
-                            key,
-                            shape=data.shape,
-                            maxshape=(None, *data.shape[1:]),
-                            chunks=(self.file_handler.chunks_length, *data.shape[1:]),
-                            dtype=data.dtype,
-                            compression=self.file_handler.compression,
-                        )
-                        dataset[0: data.shape[0]] = data
-                    else:
-                        dataset = group[key]
-                        dataset.resize(dataset.shape[0] + data.shape[0], axis=0)
-                        dataset[dataset.shape[0] - data.shape[0]:] = data
+                    rollback.callback(attrs.pop, key, None)
+                attrs[key] = value
 
-            for key, value in episode.data.items():
-                create_dataset_helper(h5_episode_group, key, value)
+            def append(group: h5py.Group, key: str, value: dict | list | torch.Tensor) -> None:
+                exists = key in group
+                if not exists:
+                    rollback.callback(group.pop, key, None)
+                if isinstance(value, dict):
+                    child = group[key] if exists else group.create_group(key)
+                    for sub_key, sub_value in value.items():
+                        append(child, sub_key, sub_value)
+                    return
 
-            self.file_handler.flush()
+                data = (torch.stack(value) if isinstance(value, list) else value).cpu().numpy()
+                if exists:
+                    dataset = group[key]
+                    start = dataset.shape[0]
+                    rollback.callback(dataset.resize, start, axis=0)
+                    dataset.resize(start + data.shape[0], axis=0)
+                    dataset[start:] = data
+                else:
+                    group.create_dataset(
+                        key,
+                        data=data,
+                        maxshape=(None, *data.shape[1:]),
+                        chunks=(handler.chunks_length, *data.shape[1:]),
+                        compression=handler.compression,
+                    )
 
-        def shutdown(self):
-            """Wait for all queued writes to finish and shut the executor down."""
+            try:
+                data_group = handler._hdf5_data_group
+                name = f"demo_{handler._demo_count}"
+                append(data_group, name, episode.data)
+                demo = data_group[name]
+                num_samples = len(demo.get("actions", ()))
+                set_attribute(demo, "num_samples", num_samples)
+                if episode.seed is not None:
+                    set_attribute(demo, "seed", episode.seed)
+                if episode.success is not None:
+                    set_attribute(demo, "success", episode.success)
+                if write_mode == StreamWriteMode.LAST:
+                    set_attribute(data_group, "total", data_group.attrs["total"] + num_samples)
+                handler.flush()
+            except BaseException as error:
+                try:
+                    rollback.close()
+                except BaseException as rollback_error:
+                    self._terminal_error = rollback_error
+                    raise rollback_error from error
+                if write_mode == StreamWriteMode.APPEND:
+                    self._terminal_error = error
+                raise
+
+            rollback.pop_all()
+            if write_mode == StreamWriteMode.LAST:
+                handler._demo_count += 1
+
+        def shutdown(self) -> None:
+            """Report background failures even when no final write was submitted."""
             self.executor.shutdown(wait=True)
+            if self._terminal_error is not None:
+                error, self._terminal_error = self._terminal_error, None
+                raise error
 
     @property
     def chunks_length(self) -> int:
@@ -246,53 +271,21 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
     def compression(self, compression: str | None):
         self._compression = compression
 
-    def write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode):
-        """Append an episode to its demo group, updating sample counts and metadata.
+    def write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
+        """Queue APPEND asynchronously. LAST waits for all queued writes, even when empty.
 
-        Each episode is stored under a ``demo_<index>`` group. On the finalizing
-        (StreamWriteMode.LAST) write, the global total-sample count and demo count are advanced.
-
-        Args:
-            episode (EpisodeData): Episode data to write; empty episodes are skipped.
-            write_mode (StreamWriteMode): APPEND for a mid-episode chunk, LAST to finalize.
+        A failed LAST can be retried after rollback. An APPEND or rollback failure
+        stops further writes and is reported again on close.
         """
         self._raise_if_not_initialized()
-        if episode.is_empty():
-            return
+        self._writer.write_episode(episode, write_mode)
 
-        group_name = f"demo_{self._demo_count}"
-        if group_name not in self._hdf5_data_group:
-            h5_episode_group = self._hdf5_data_group.create_group(group_name)
-        else:
-            h5_episode_group = self._hdf5_data_group[group_name]
-
-        # store number of steps taken
-        if "actions" in episode.data:
-            if "num_samples" not in h5_episode_group.attrs:
-                h5_episode_group.attrs["num_samples"] = 0
-            h5_episode_group.attrs["num_samples"] += len(episode.data["actions"])
-        else:
-            h5_episode_group.attrs["num_samples"] = 0
-
-        if episode.seed is not None:
-            h5_episode_group.attrs["seed"] = episode.seed
-
-        if episode.success is not None:
-            h5_episode_group.attrs["success"] = episode.success
-
-        self._writer.write_episode(h5_episode_group, episode, write_mode)
-
-        if write_mode == StreamWriteMode.LAST:
-            # increment total step counts
-            self._hdf5_data_group.attrs["total"] += h5_episode_group.attrs["num_samples"]
-
-            # increment total demo counts
-            self._demo_count += 1
-
-    def close(self):
+    def close(self) -> None:
         """Flush the background writer and close the underlying HDF5 file."""
-        self._writer.shutdown()
-        super().close()
+        try:
+            self._writer.shutdown()
+        finally:
+            super().close()
 
 
 class StreamingRecorderManager(RecorderManager):
