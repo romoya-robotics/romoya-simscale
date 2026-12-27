@@ -116,22 +116,22 @@ def test_unsigned_output(tmp_path: Path, worker: Mock, artifact: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("field", "invalid"),
+    ("field", "invalid", "error"),
     [
-        ("success_rate", None),
-        ("q_score", None),
-        ("model_path", None),
-        ("success_rate", 2),
-        ("q_score", "bad"),
-        ("n_episodes", True),
-        ("n_episodes", 1.0),
-        ("n_action_steps", True),
-        ("n_action_steps", 3),
-        ("timeout_steps", 540.0),
+        ("success_rate", None, "success_rate"),
+        ("q_score", None, "q_score"),
+        ("model_path", None, "model_path"),
+        ("success_rate", 2, "success_rate"),
+        ("q_score", "bad", "q_score"),
+        ("n_episodes", True, "n_episodes"),
+        ("n_episodes", 1.0, "n_episodes"),
+        ("n_action_steps", True, "n_action_steps"),
+        ("n_action_steps", 3, "checksum"),
+        ("timeout_steps", 540.0, "timeout_steps"),
     ],
 )
 def test_invalid_result_blocks_other_workers(
-    tmp_path: Path, worker: Mock, field: str, invalid: float | str | None
+    tmp_path: Path, worker: Mock, field: str, invalid: object, error: str
 ) -> None:
     assert _run(tmp_path, [PAIR]) == 0
     output = tmp_path / PAIR.name / "eval_metadata.json"
@@ -141,7 +141,6 @@ def test_invalid_result_blocks_other_workers(
     else:
         metadata[field] = invalid
     output.write_text(json.dumps(metadata))
-    error = "checksum" if invalid == 3 else field
     _reject(tmp_path, worker, [OTHER, PAIR], error)
 
 

@@ -480,11 +480,11 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 The evaluator checks every selected pair before starting workers or changing saved files. It skips completed pairs with matching results. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory. Missing or empty pair directories start fresh.
 
-The evaluator checks the contents of local files and directories named by `checkpoint` or `model_path` in the policy configuration. Workers disable automatic Python bytecode writes during imports. Keep all checkpoint files fixed throughout the run. For remote models, use an immutable version identifier. Keep outputs outside checkpoint directories.
+Keep policy and model source files, policy configuration, task overrides, and checkpoints unchanged until the run stops. The evaluator hashes the policy and model modules and local files under `checkpoint` or `model_path`. It checks file metadata and the list of checkpoint files before and after each worker. Workers disable automatic Python bytecode writes. If a tracked input changes, the evaluator stops that worker's queue without publishing its result. Other workers may finish. Keep outputs outside checkpoint directories. For remote models, use an immutable version identifier.
 
-A custom policy can set `n_action_steps` on the policy object. If you also set it in the configuration, the values must match. All pairs must use the same count. New `eval_metadata.json` files include a `result_sha256` checksum so resume can verify the recorded count without loading the policy. Older results without a checksum must match the configured count, which defaults to 1.
+A custom policy can set `n_action_steps` on the policy object. If you also set it in the configuration, the values must match. All pairs must use the same count.
 
-Choose a new `--output-root` if you change weights, switch between CPU and GPU physics, or have saved files without a matching `.eval_run_signature`. This includes older runs whose signatures lack the physics mode or the local checkpoint fingerprints.
+Each completed `eval_metadata.json` includes the pair's `run_signature` and a `result_sha256` checksum that covers the signature and the result. Resume verifies the checksum and compares the signature with both the requested run and `.eval_run_signature`. Use a new `--output-root` for runs from earlier versions, or if you change the weights, module paths, or physics mode.
 
 For a custom policy wrapper, pass `--policy module:factory`. The evaluator calls `factory(env=env, assets=assets, config=config)` once per asset pair. Return a callable or an object with `act(observations)` that reads `observations["policy"]` and produces a float32 tensor of shape `[num_envs, 14]` on the environment device. [Evaluation worker](simscale/evaluation/worker.py)
 
