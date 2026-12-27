@@ -16,6 +16,7 @@ from typing import Protocol
 
 import yaml
 from yaml import YAMLError
+from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 from yaml.tokens import ScalarToken, Token
 
 CHECKED_FILES = ("*.py", "*.toml", "*.yaml", "*.yml")
@@ -26,22 +27,22 @@ SHEBANG = re.compile(
 ENCODING = re.compile(
     r"#\s*(?:-\*- )?coding[:=][ \t]*[\w.-]+(?: -\*-)?\s*", re.ASCII
 )
-PYRIGHT_SETTING = re.compile(
+PYRIGHT = re.compile(
     r"# pyright: (basic|strict|standard"
     r"|report[A-Z]\w*=(true|false|error|warning|information|none))"
 )
 CODES = r"[A-Z]+\d+(, ?[A-Z]+\d+)*"
+RUFF_NOQA = re.compile(rf"# ruff: noqa(: ?{CODES})?")
 RULES = r"\[[\w-]+(, ?[\w-]+)*\]"
 TOOL_COMMENT = re.compile(
-    rf"# ((ruff: )?noqa(: ?{CODES})?|type: ignore({RULES})?"
+    rf"# (noqa(: ?{CODES})?|type: ignore({RULES})?"
     rf"|pyright: ignore({RULES})?"
     r"|fmt: (off|on|skip)"
     r"|isort: (off|on|skip|skip_file|split|dont-add-imports)"
     r"|pragma: no cover)"
 )
-ACTION_VERSION = re.compile(
-    r"\s*(-\s+)?uses:\s+[\w.-]+/[\w./-]+@[a-fA-F0-9]{7,40}\s+# v\d+(\.\d+)*"
-)
+ACTION_REF = re.compile(r"[\w.-]+/[\w./-]+@[a-fA-F0-9]{7,40}")
+ACTION_VERSION = re.compile(r"# v\d+(\.\d+)*")
 YAML_SEPARATOR = re.compile(r"[\x85\u2028\u2029]")
 YAML_COMMENT = re.compile(r"#[^\n]*")
 YAMLLINT = re.compile(r"# yamllint (disable(-line)?|enable)( rule:[\w-]+)*")
@@ -71,7 +72,7 @@ def python_comments(text: str, cookie_line: int) -> dict[int, str]:
         if not token.line[:column].strip():
             if line == cookie_line and ENCODING.fullmatch(value):
                 continue
-            if PYRIGHT_SETTING.fullmatch(value):
+            if PYRIGHT.fullmatch(value) or RUFF_NOQA.fullmatch(value):
                 continue
         if not TOOL_COMMENT.fullmatch(value):
             comments[line] = value
@@ -99,22 +100,42 @@ class YamlParser(Protocol):
 
     def compose_all(
         self, stream: str, loader: type[yaml.SafeLoader], /
-    ) -> Iterable[object]: ...
+    ) -> Iterable[Node]: ...
+
+
+def pinned_lines(node: Node, *path: str) -> Iterable[int]:
+    """Find pinned references at the given YAML path."""
+    if not path:
+        if isinstance(node, ScalarNode) and ACTION_REF.fullmatch(node.value):
+            yield node.start_mark.line + 1
+    elif isinstance(node, SequenceNode) and path[0] == "[]":
+        for item in node.value:
+            if item.start_mark.index >= node.start_mark.index:
+                yield from pinned_lines(item, *path[1:])
+    elif isinstance(node, MappingNode):
+        for key, value in node.value:
+            if value.start_mark.index < key.end_mark.index:
+                continue
+            if path[0] in ("*", key.value):
+                yield from pinned_lines(value, *path[1:])
 
 
 def yaml_comments(
     path: str, text: str, parser: YamlParser = yaml
 ) -> dict[int, str]:
     """Find comments between YAML tokens and on block scalar headers."""
-    for _ in parser.compose_all(text, yaml.SafeLoader):
-        pass
+    pins: set[int] = set()
+    for root in parser.compose_all(text, yaml.SafeLoader):
+        if path.startswith(".github/workflows/"):
+            pins.update(pinned_lines(root, "jobs", "*", "uses"))
+            pins.update(pinned_lines(root, "jobs", "*", "steps", "[]", "uses"))
+        elif Path(path).name in {"action.yml", "action.yaml"}:
+            pins.update(pinned_lines(root, "runs", "steps", "[]", "uses"))
+        else:
+            continue
+        pins.update(pinned_lines(root, "[]", "uses"))
     tokens = parser.scan(text, yaml.SafeLoader)
-    is_action = path.startswith(".github/workflows/") or Path(path).name in {
-        "action.yml",
-        "action.yaml",
-    }
     text = YAML_SEPARATOR.sub("\n", text)
-    lines = text.split("\n")
     comments: dict[int, str] = {}
     start = 0
     line = 1
@@ -127,7 +148,7 @@ def yaml_comments(
             line += text.count("\n", start, match.start())
             start = match.end()
             if not (
-                (is_action and ACTION_VERSION.fullmatch(lines[line - 1]))
+                (line in pins and ACTION_VERSION.fullmatch(match[0]))
                 or YAMLLINT.fullmatch(match[0])
             ):
                 comments[line] = match[0]
@@ -136,7 +157,9 @@ def yaml_comments(
     return comments
 
 
-def find_comments(path: str, data: bytes) -> tuple[str, dict[int, str]]:
+def find_comments(
+    path: str, data: bytes, *, base: bool = False
+) -> tuple[str, dict[int, str]]:
     """Decode source and map line numbers to comments that no tool reads."""
     try:
         if path.endswith(".py"):
@@ -148,6 +171,9 @@ def find_comments(path: str, data: bytes) -> tuple[str, dict[int, str]]:
             return text, toml_comments(text)
         return text, yaml_comments(path, text)
     except (SyntaxError, ValueError, LookupError, TokenError, YAMLError) as e:
+        if base:
+            sys.stderr.write(f"Cannot parse base {path}: {e}\n")
+            return "", {}
         sys.exit(f"Cannot parse {path}: {e}")
 
 
@@ -170,7 +196,7 @@ def comment_changes(
     old_path: str, before: bytes, path: str, after: bytes
 ) -> tuple[Counter[str], Iterable[tuple[str, int, str]]]:
     """Return removed comment counts and the locations of extra copies."""
-    left_text, old = find_comments(old_path, before)
+    left_text, old = find_comments(old_path, before, base=True)
     right_text, new = find_comments(path, after)
     previous = Counter(old.values())
     current = Counter(new.values())

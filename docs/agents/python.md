@@ -40,8 +40,8 @@ Run `scripts/check_comments.py` from the repo root as shown above. Stage new fil
 - The script checks `.py`, `.toml`, `.yaml`, and `.yml` files. The [comment rule](../../AGENTS.md#design-and-write-code) also applies to other code and configuration files.
 - You can move existing comments, including between files. Edits and extra copies count as new comments. Delete outdated comments and any new comments from upstream merges.
 - The checker follows renames that Git detects. Within a file, it matches unchanged lines first, then compares the code beside repeated comments. If Git misses a rename or copies look alike, check every occurrence before deleting one.
-- The checker reads Python files using their declared source encoding. It reads TOML and YAML as UTF-8.
-- The checker accepts Python interpreter lines such as `#!/usr/bin/env python3` on the first line. It accepts version notes on pinned actions in GitHub workflows and action metadata.
+- The checker honors Python encoding declarations and reads TOML and YAML as UTF-8. If it cannot parse the original, it warns and counts comments in the repaired file as new. You can still delete the malformed file.
+- Put Python interpreter lines such as `#!/usr/bin/env python3` first. Use `# ruff: noqa: E402` on its own line for a file or `# noqa: E402` on one import. In GitHub workflows and action metadata, a version note such as `# v7` can follow a quoted or unquoted action pinned to a commit.
 - If a tool needs an unrecognized directive, add a test and extend the check for that file format in `scripts/check_comments.py`. Keep the explanation in the commit message and PR.
 
 ## Code
