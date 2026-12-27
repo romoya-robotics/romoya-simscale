@@ -476,7 +476,9 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds.
 
-**Resuming evaluation.** Use `--resume` to skip completed asset pairs with matching policy, seed, task settings, rollout settings, and physics mode. Interrupted pairs restart from episode one. The evaluator keeps their earlier videos in a separate directory. You can change GPU IDs or the number of GPUs. Choose a new `--output-root` when switching between CPU and GPU physics or when the original run predates the physics mode check.
+**Resuming evaluation.** With `--resume`, the evaluator checks every selected asset pair before starting any worker or changing saved files. The policy, seed, task settings, rollout settings, and physics mode must match. You can change GPU IDs or the number of GPUs.
+
+The evaluator skips completed pairs and restarts interrupted pairs from episode one. It keeps earlier videos in a separate directory. Missing or empty pair directories start fresh. Use a new `--output-root` when switching between CPU and GPU physics or if a nonempty pair directory lacks a valid `.eval_run_signature`. Signatures from older runs without a physics mode cannot be reused.
 
 For a custom policy wrapper, pass `--policy module:factory`. The evaluator calls `factory(env=env, assets=assets, config=config)` once per asset pair. Return a callable or an object with `act(observations)` that reads `observations["policy"]` and produces a float32 tensor of shape `[num_envs, 14]` on the environment device. [Evaluation worker](simscale/evaluation/worker.py)
 

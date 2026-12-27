@@ -12,10 +12,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -65,6 +67,27 @@ def _run_signature(args, assets: dict[str, str], policy_config: dict, task_overr
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
     encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
+
+
+def _read_result(output: Path) -> dict[str, Any]:
+    try:
+        result = json.loads(output.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid result in {output}: {exc}") from exc
+    if not isinstance(result, dict):
+        raise ValueError(f"Expected an evaluation result object in {output}")
+    for key in ("model_path", "success_rate", "q_score"):
+        if key not in result:
+            raise ValueError(f"Missing {key} in {output}")
+    rate = result["success_rate"]
+    if type(rate) not in (int, float) or not 0 <= rate <= 1:
+        raise ValueError(f"Invalid success_rate in {output}: {rate!r}")
+    score = result["q_score"]
+    if score is not None and (
+        type(score) not in (int, float) or not math.isfinite(score)
+    ):
+        raise ValueError(f"Invalid q_score in {output}: {score!r}")
+    return result
 
 
 def _prepare_video_directory(directory: Path, *, resume: bool) -> None:
@@ -138,7 +161,6 @@ def main() -> int:
     pairs = discover_asset_selections(args.assets_root, roles, pairing=args.pairing)
     if not pairs:
         parser.error("No asset selections found")
-    args.output_root.mkdir(parents=True, exist_ok=True)
     worker = Path(__file__).resolve().parents[2] / "simscale/evaluation/worker.py"
     records = []
     for pair in pairs:
@@ -189,74 +211,110 @@ def main() -> int:
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
     expected_n_action_steps = int(policy_config.get("n_action_steps", 1))
 
-    def run_queue(device: str, jobs):
-        physics_mode = "cpu" if device == "cpu" else "gpu"
-        results = []
-        for pair, output, command in jobs:
-            signature = _run_signature(args, pair.assets, policy_config, task_overrides)
-            signature_file = output.parent / ".eval_run_signature"
-            completed_pair = output.exists()
-            if completed_pair or signature_file.exists():
-                if not args.resume:
-                    raise FileExistsError(
-                        f"Evaluation exists in {output.parent}. Pass --resume or choose a new output root."
-                    )
-                stored = signature_file.read_text().strip() if signature_file.is_file() else ""
-                saved_mode, _, saved_signature = stored.rpartition(":")
-                if saved_mode != physics_mode:
-                    previous = saved_mode or "unknown"
+    type Job = tuple[Path, list[str], Path, str]
+    queues: list[list[Job]] = [[] for _ in devices]
+    outputs: dict[Path, dict[str, Any] | None] = {}
+    physics_mode = "cpu" if devices == ["cpu"] else "gpu"
+    for index, (pair, output, command) in enumerate(records):
+        if output in outputs:
+            raise ValueError(f"Duplicate evaluation output: {output}")
+        signature = _run_signature(
+            args, pair.assets, policy_config, task_overrides
+        )
+        signature_file = output.parent / ".eval_run_signature"
+        if output.parent.exists() and any(output.parent.iterdir()):
+            if not args.resume:
+                raise FileExistsError(
+                    f"Evaluation exists in {output.parent}. "
+                    "Pass --resume or choose a new output root."
+                )
+            stored = (
+                signature_file.read_text().strip()
+                if signature_file.is_file()
+                else ""
+            )
+            saved_mode, _, saved_signature = stored.rpartition(":")
+            if saved_mode != physics_mode:
+                previous = saved_mode or "unknown"
+                raise ValueError(
+                    f"Cannot resume {output.parent}: "
+                    f"saved physics mode is {previous}, "
+                    f"requested {physics_mode}. Choose a new output root."
+                )
+            if saved_signature != signature:
+                raise ValueError(
+                    f"Evaluation has different run settings: {output.parent}. "
+                    "Choose a new output root."
+                )
+        if output.exists():
+            saved = _read_result(output)
+            if (
+                saved.get("n_episodes") != args.episodes
+                or saved.get("assets_instance_paths")
+                != {
+                    role: str(Path(path).expanduser().resolve())
+                    for role, path in pair.assets.items()
+                }
+                or saved.get("model_path") != expected_model_path
+                or saved.get("timeout_steps") != args.timeout_steps
+                or saved.get("n_action_steps") != expected_n_action_steps
+            ):
+                raise ValueError(
+                    f"Existing result does not match this run: {output}"
+                )
+            if args.record_video:
+                videos = output.parent / "videos"
+                if len(list(videos.glob("*.mp4"))) != args.episodes:
                     raise ValueError(
-                        f"Cannot resume {output.parent}: saved physics mode is {previous}, "
-                        f"requested {physics_mode}. Choose a new output root."
+                        f"Expected {args.episodes} videos in {videos}"
                     )
-                if saved_signature != signature:
-                    raise ValueError(
-                        f"Evaluation has different run settings: {output.parent}. "
-                        "Choose a new output root."
-                    )
-            if completed_pair:
-                saved = json.loads(output.read_text())
-                if (saved.get("n_episodes") != args.episodes
-                    or saved.get("assets_instance_paths") != {
-                        role: str(Path(path).expanduser().resolve())
-                        for role, path in pair.assets.items()
-                    }
-                    or saved.get("model_path") != expected_model_path
-                    or saved.get("timeout_steps") != args.timeout_steps
-                    or saved.get("n_action_steps") != expected_n_action_steps):
-                    raise ValueError(f"Existing result does not match this run: {output}")
-                if args.record_video and len(list((output.parent / "videos").glob("*.mp4"))) != args.episodes:
-                    raise ValueError(f"Existing result is missing episode videos: {output.parent / 'videos'}")
-                results.append(output)
-                continue
+            outputs[output] = saved
+            continue
+        outputs[output] = None
+        queues[index % len(devices)].append(
+            (output, command, signature_file, signature)
+        )
+
+    def run_queue(device: str, jobs: list[Job]) -> None:
+        for output, command, signature_file, signature in jobs:
             output.parent.mkdir(parents=True, exist_ok=True)
-            _prepare_video_directory(output.parent / "videos", resume=args.resume)
+            _prepare_video_directory(
+                output.parent / "videos", resume=args.resume
+            )
             signature_file.write_text(f"{physics_mode}:{signature}\n")
             environment = os.environ.copy()
             if device != "cpu":
                 environment["CUDA_VISIBLE_DEVICES"] = device
             command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
-            with (output.parent / "worker.log").open("w") as log:
-                completed = subprocess.run(command, env=environment, stdout=log,
-                                           stderr=subprocess.STDOUT, check=False)
+            log_path = output.parent / "worker.log"
+            with log_path.open("w") as log:
+                completed = subprocess.run(
+                    command,
+                    env=environment,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
             if completed.returncode:
-                raise RuntimeError(f"{pair.name} failed on {device}; see {output.parent / 'worker.log'}")
+                raise RuntimeError(
+                    f"{output.parent.name} failed on {device}. See {log_path}"
+                )
             if not output.exists():
-                raise RuntimeError(f"{pair.name} exited without writing {output}")
-            results.append(output)
-        return results
+                raise RuntimeError(
+                    f"{output.parent.name} exited without writing {output}"
+                )
 
-    queues = [[] for _ in devices]
-    for index, record in enumerate(records):
-        queues[index % len(devices)].append(record)
-    completed = []
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
-        futures = [pool.submit(run_queue, device, jobs) for device, jobs in zip(devices, queues)]
+        futures = [
+            pool.submit(run_queue, device, jobs)
+            for device, jobs in zip(devices, queues, strict=True)
+            if jobs
+        ]
         for future in as_completed(futures):
-            completed.extend(future.result())
+            future.result()
     per_asset = []
-    for output in sorted(completed):
-        saved = json.loads(output.read_text())
+    for output, result in sorted(outputs.items()):
+        saved = result if result is not None else _read_result(output)
         per_asset.append({
             **saved,
             "timestamp": datetime.fromtimestamp(output.stat().st_mtime, timezone.utc)
@@ -265,7 +323,7 @@ def main() -> int:
     summary = summarize_results(per_asset)
     destination = args.output_root / "evaluation_summary.json"
     destination.write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"{len(completed)} asset selections; global success="
+    print(f"{len(outputs)} asset selections; global success="
           f"{summary['global_success_rate']:.3f}; {destination}")
     return 0
 
