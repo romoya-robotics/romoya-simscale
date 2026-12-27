@@ -18,7 +18,7 @@ def decode_semantic_labels(
     Isaac Lab 3.0 decodes only the single-buffer layout of OVRTX 0.5.
 
     Args:
-        id_map (Mapping[str, np.ndarray]): ``id`` words of shape ``(N, 4)``,
+        id_map: Integer ``id`` words of shape ``(N, 4)``,
             ``N + 1`` ``label_offsets`` and the UTF-8 ``label_data`` bytes
             that they delimit.
 
@@ -26,11 +26,16 @@ def decode_semantic_labels(
         dict[int, dict[str, str]]: ``{semantic_id: {semantic_type: label}}``.
 
     Raises:
-        ValueError: If the IDs, offsets and text do not fit together.
+        ValueError: If the arrays are inconsistent or a semantic ID has
+            conflicting labels.
     """
     ids = id_map["id"]
+    if ids.dtype.kind not in "iu":
+        raise ValueError(
+            f"Expected integer SemanticIdMap IDs, got {ids.dtype}"
+        )
     offsets = id_map["label_offsets"]
-    if offsets.ndim != 1 or not np.issubdtype(offsets.dtype, np.integer):
+    if offsets.ndim != 1 or offsets.dtype.kind not in "iu":
         raise ValueError(
             "Expected a vector of integer SemanticIdMap offsets, "
             f"got shape {offsets.shape} and dtype {offsets.dtype}"
@@ -50,9 +55,13 @@ def decode_semantic_labels(
             f"SemanticIdMap label offsets {offsets} are invalid for "
             f"{len(text)} bytes of text"
         )
-    return {
-        int(words[0]): _parse_label(text[start:end].decode().rstrip("\x00"))
-        for words, start, end in zip(
-            ids, offsets[:-1], offsets[1:], strict=True
-        )
-    }
+    labels: dict[int, dict[str, str]] = {}
+    for words, start, end in zip(ids, offsets[:-1], offsets[1:], strict=True):
+        semantic_id = int(words[0])
+        label = _parse_label(text[start:end].decode().rstrip("\x00"))
+        if semantic_id in labels and labels[semantic_id] != label:
+            raise ValueError(
+                f"Conflicting SemanticIdMap labels for ID {semantic_id}"
+            )
+        labels[semantic_id] = label
+    return labels

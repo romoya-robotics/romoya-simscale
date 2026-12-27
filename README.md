@@ -830,7 +830,7 @@ Replay, generation, and the throughput benchmark accept `--camera_renderer` and 
 
 | Renderer | Appearance and runtime |
 | :---: | :---: |
-| `ovrtx` (default) | Both profiles trace up to three bounces so polished metal picks up reflections. `balanced` disables ray splitting and uses matte workstation trim. `quality` enables ray splitting and keeps the authored trim. |
+| `ovrtx` (default) | `original` keeps the renderer’s default bounce limit and ray splitting settings. `balanced` and `quality` trace up to three bounces. `balanced` disables ray splitting and uses matte workstation trim. `quality` enables ray splitting and keeps the authored trim. |
 | `isaac_rtx` | Isaac Sim’s Kit RTX cameras in the standard environment. |
 | `newton_warp` | Newton’s software ray tracer with diffuse materials in the optional camera environment. |
 | `newton_optix` | Newton shading with OptiX acceleration. Use the optional camera environment, a CUDA device (e.g. `--device cuda:0`), and an NVIDIA R590 or newer driver. |
