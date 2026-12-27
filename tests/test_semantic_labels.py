@@ -40,3 +40,28 @@ def test_rejects_invalid_offsets(offsets: list[float]) -> None:
     fields["label_offsets"] = np.array(offsets)
     with pytest.raises(ValueError, match="SemanticIdMap"):
         decode_semantic_labels(fields)
+
+
+def test_rejects_fractional_id() -> None:
+    fields = id_map([(2, "class: ground;")])
+    fields["id"] = np.array([[2.5, 0, 0, 0]])
+    with pytest.raises(ValueError, match="integer"):
+        decode_semantic_labels(fields)
+
+
+def test_rejects_conflicting_labels_for_one_id() -> None:
+    fields = id_map([(2, "class: ground;"), (2, "class: pot;")])
+    with pytest.raises(ValueError, match=r"\b2\b"):
+        decode_semantic_labels(fields)
+
+
+def test_repeated_identical_labels_are_consistent() -> None:
+    fields = id_map([(2, "class: ground;")] * 2)
+    assert decode_semantic_labels(fields) == {2: {"class": "ground"}}
+
+
+def test_rejects_time_deltas_as_byte_offsets() -> None:
+    fields = id_map([(2, "class: pot;")])
+    fields["label_offsets"] = np.array([0, 11], dtype="timedelta64[ms]")
+    with pytest.raises(ValueError, match="integer"):
+        decode_semantic_labels(fields)
