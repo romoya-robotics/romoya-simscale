@@ -1,6 +1,6 @@
 import pytest
 
-from simscale.configs import resolve_device
+from simscale.configs import list_env_names, resolve_device
 
 EVALUATION_DEVICES = {
     "HangMugOnTree-v0": "cuda",
@@ -10,6 +10,10 @@ EVALUATION_DEVICES = {
     "PutPotOnCooktop-v0": "cuda",
     "PutPotOnCooktop-Mimic-v0": "cuda",
 }
+
+
+def test_device_expectations_cover_all_tasks() -> None:
+    assert set(list_env_names()) == set(EVALUATION_DEVICES)
 
 
 @pytest.mark.parametrize("task_id", EVALUATION_DEVICES)

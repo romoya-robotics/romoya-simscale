@@ -14,7 +14,7 @@
 From the repo root, run these checks before each commit that changes code, tests, or dependencies. CI runs the same checks.
 
 ```bash
-for lock in uv.lock packages/*/uv.lock; do uv lock --check --project "$(dirname "$lock")"; done
+bash scripts/check_lockfiles.sh
 uv sync --locked --only-group ci --only-group newton-base
 uv run --no-sync ruff check
 uv run --no-sync ruff check --config 'exclude=[]' --select E9,F --ignore F401,F403,F541,F811
@@ -25,6 +25,7 @@ uv run --no-sync pytest tests
 - New files must pass every Ruff rule and strict Pyright. In `pyproject.toml`, Ruff's `exclude` and Pyright's `ignore` list the older files that do not pass yet. The second Ruff command checks every file with basic rules.
 - When a listed file passes, remove it from the list. Add only files merged from upstream. You may also add a file to Pyright's `ignore` if it imports a module that the `ci` group cannot install, such as `omni` or `i2rt`.
 - Never put Python files in a folder whose name starts with a dot. Pyright skips those folders.
+- When you add a package with its own lockfile, add it to the required projects in `scripts/check_lockfiles.sh`.
 - When you add a package, add its folder to Pyright's `extraPaths` in the root `pyproject.toml`. If it supports Python older than 3.12, also set its version in Ruff's `per-file-target-version` and Pyright's `executionEnvironments`.
 - If strict Pyright reports an unknown type from an older function, add the missing annotation to that function.
 - For each changed file in Ruff's `exclude`, rerun the second Ruff command without `--ignore`. Compare with `origin/main` and fix any new violations.
