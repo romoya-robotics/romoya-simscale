@@ -42,6 +42,7 @@ def repo(tmp_path: Path) -> Path:
         ("new.py", "mass = 2  # New reason.\n", "new.py:1:"),
         ("new.toml", 'a = "x"\n# New reason.\n', "new.toml:2:"),
         ("old.yaml", OLD_CONFIG + "size: 2  # New reason.\n", "old.yaml:3:"),
+        ("new.toml", 'a = """\n# text\n"""" # New reason.\n', "new.toml:3:"),
         ("new.yml", "url: a#b  # New reason.\n", "new.yml:1:"),
         ("new.yml", "a: 1\nb: don't  # New reason.\n", "new.yml:2:"),
         ("new.toml", 'a = "x\\"y"# New reason.\n', "new.toml:1:"),
@@ -57,37 +58,31 @@ def test_reports_a_new_comment(
     assert "Old" not in result.stderr
 
 
-def test_reports_the_new_copy_of_an_old_comment(repo: Path) -> None:
+@pytest.mark.parametrize(
+    "original", [OLD_CODE + "mass = 2\n", "speed = 2  # Old reason.\n"]
+)
+def test_reports_the_new_copy_of_an_old_comment(
+    repo: Path, original: str
+) -> None:
     (repo / "copy.py").write_text(OLD_CODE)
-    (repo / "old.py").write_text(OLD_CODE + "mass = 2\n")
+    (repo / "old.py").write_text(original)
     result = check(repo)
     assert result.returncode == 1
-    assert "copy.py:1:" in result.stderr
+    assert "copy.py:1: # Old reason." in result.stderr
     assert "old.py" not in result.stderr
 
 
 @pytest.mark.parametrize(
-    "text",
-    [
-        "import os  # noqa: F401 because the app starts first\n",
-        "import os  # noqa: F401  # The app starts first.\n",
-        "speed = 1  #! Keep this small.\n",
-        "speed = 1  # v1.2.3\n",
-        "speed = 1  # pragma: this is prose\n",
-    ],
+    ("name", "text"),
+    [("broken.toml", "a = # New reason.\n"), ("broken.yml", "x: [1, 2\n")],
 )
-def test_reports_prose_that_looks_like_a_tool_comment(
-    repo: Path, text: str
+def test_names_a_file_that_it_cannot_parse(
+    repo: Path, name: str, text: str
 ) -> None:
-    (repo / "new.py").write_text(text)
-    assert check(repo).returncode == 1
-
-
-def test_names_a_file_that_it_cannot_parse(repo: Path) -> None:
-    (repo / "broken.toml").write_text("a = # New reason.\n")
+    (repo / name).write_text(text)
     result = check(repo)
     assert result.returncode == 1
-    assert "broken.toml" in result.stderr
+    assert f"Cannot parse {name}" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -144,13 +139,16 @@ def test_reports_text_that_becomes_a_comment(
     assert f"{name}:{line}: # Title" in result.stderr
 
 
-def test_copy_does_not_claim_a_retained_comment(repo: Path) -> None:
-    (repo / "copy.py").write_text(OLD_CODE)
-    (repo / "old.py").write_text("speed = 2  # Old reason.\n")
+def test_reports_exact_copy_above_unchanged_lines(repo: Path) -> None:
+    path = repo / "old.py"
+    original = "mass = 1\n" + OLD_CODE
+    path.write_text(original)
+    git(repo, "commit", "-qam", "Add context")
+    path.write_text(OLD_CODE + original)
     result = check(repo)
     assert result.returncode == 1
-    assert "copy.py:1: # Old reason." in result.stderr
-    assert "old.py" not in result.stderr
+    assert "old.py:1: # Old reason." in result.stderr
+    assert "old.py:3:" not in result.stderr
 
 
 def test_reports_copy_inserted_before_the_original(repo: Path) -> None:
@@ -164,6 +162,11 @@ def test_reports_copy_inserted_before_the_original(repo: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "text"),
     [
+        ("new.py", "import os  # noqa: F401 because the app starts first\n"),
+        ("new.py", "import os  # noqa: F401  # The app starts first.\n"),
+        ("new.py", "speed = 1  #! Keep this small.\n"),
+        ("new.py", "speed = 1  # v1.2.3\n"),
+        ("new.py", "speed = 1  # pragma: this is prose\n"),
         ("settings.yaml", "uses: physics # v1\n"),
         ("settings.yml", "uses: someone/tool@main # v2\n"),
         ("new.py", "x = 1  # isort: whatever\n"),
@@ -185,7 +188,7 @@ def test_reports_yaml_header_but_not_scalar_content(repo: Path) -> None:
     )
     result = check(repo)
     assert result.returncode == 1
-    assert "text.yml:1: # Heading" in result.stderr
-    assert "text.yml:3:" not in result.stderr
-    assert "# Data" not in result.stderr
-    assert "text.yml:4: # End" in result.stderr
+    assert result.stderr.splitlines()[:-1] == [
+        "text.yml:1: # Heading",
+        "text.yml:4: # End",
+    ]

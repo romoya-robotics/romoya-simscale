@@ -11,7 +11,7 @@
 
 ## Checks
 
-From the repo root, run these checks before each commit that changes code, tests, or dependencies. CI runs the same checks.
+From the repo root, run these checks before each commit that changes code, tests, or dependencies. Pull requests run the same checks in CI.
 
 ```bash
 bash scripts/check_lockfiles.sh &&
@@ -32,6 +32,14 @@ uv run --no-sync pytest tests
 - For each changed file in Ruff's `exclude`, rerun the second Ruff command without `--ignore`. Compare with `origin/main` and fix any new violations.
 - Treat a deleted suite or zero discovered tests as a failure.
 - Do not reformat code you are not changing.
+
+## Comments
+
+Run `scripts/check_comments.py` from the repo root as shown above. Stage new files first. The script compares tracked files in your working tree with the merge base of `HEAD` and `origin/main`. In CI, it compares the pull request merge commit with its first parent.
+
+- The script checks `.py`, `.toml`, `.yaml`, and `.yml` files. The [comment rule](../../AGENTS.md#design-and-write-code) also applies to other code and configuration files.
+- You can move existing comments, including between files. Editing one or adding a copy counts as a new comment. Delete outdated comments and any new comments from upstream merges.
+- If a tool needs an unrecognized directive, add a test and extend the check for that file format in `scripts/check_comments.py`. Keep the explanation in the commit message and PR.
 
 ## Code
 

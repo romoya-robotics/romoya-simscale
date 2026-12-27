@@ -8,20 +8,36 @@ import sys
 import tokenize
 import tomllib
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Protocol
 
 import yaml
+from yaml.tokens import ScalarToken, Token
 
 CHECKED_FILES = ("*.py", "*.toml", "*.yaml", "*.yml")
+HUNK = re.compile(r"^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 CODES = r"[A-Z]+\d+(, ?[A-Z]+\d+)*"
-RULES = r"\[[\w, -]+\]"
+RULES = r"\[[\w-]+(, ?[\w-]+)*\]"
 TOOL_COMMENT = re.compile(
     rf"# ((ruff: )?noqa(: {CODES})?|type: ignore({RULES})?"
-    rf"|pyright: (basic|strict|ignore({RULES})?|\w+=\w+)"
-    r"|fmt: (off|on|skip)|isort: \w+|pragma: no cover)"
+    rf"|pyright: (basic|strict|standard|ignore({RULES})?"
+    r"|report[A-Z]\w*=(true|false|error|warning|information|none))"
+    r"|fmt: (off|on|skip)"
+    r"|isort: (off|on|skip|skip_file|split|dont-add-imports)"
+    r"|pragma: no cover)"
 )
-ACTION_VERSION = re.compile(r"[\s-]*uses: \S+ # v\d+(\.\d+)*")
-HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+ACTION_VERSION = re.compile(
+    r"\s*(-\s+)?uses:\s+[\w.-]+/[\w./-]+@[a-fA-F0-9]{7,40}\s+# v\d+(\.\d+)*"
+)
+YAML_COMMENT = re.compile(r"#[^\n]*")
+YAMLLINT = re.compile(r"# yamllint (disable(-line)?|enable)( rule:[\w-]+)*")
+TOML_TOKEN = re.compile(
+    r'"""(?:\\.|[^"\\]|"(?!""))*"{3,5}'
+    r"""|'''(?:[^']|'(?!''))*'{3,5}"""
+    r"""|"(?:\\.|[^"\\])*"|'[^']*'|#[^\n]*""",
+    re.DOTALL,
+)
 
 
 def git(*args: str) -> str:
@@ -42,31 +58,54 @@ def python_comments(text: str) -> dict[int, str]:
     }
 
 
-def config_comments(path: str, text: str) -> dict[int, str]:
-    """Map line numbers to the text that TOML or YAML parsers ignore."""
+def toml_comments(text: str) -> dict[int, str]:
+    """Skip quoted values and keys after validating the document."""
+    tomllib.loads(text)
+    comments: dict[int, str] = {}
+    start = 0
+    line = 1
+    for match in TOML_TOKEN.finditer(text):
+        if match[0].startswith("#"):
+            line += text.count("\n", start, match.start())
+            comments[line] = match[0]
+            start = match.end()
+    return comments
 
-    def parse(source: str) -> str:
-        if path.endswith(".toml"):
-            return repr(tomllib.loads(source))
-        return repr(yaml.safe_load(source))
 
-    data = parse(text)
+class YamlParser(Protocol):
+    def scan(
+        self, stream: str, loader: type[yaml.SafeLoader], /
+    ) -> Iterable[Token]: ...
+
+    def compose_all(
+        self, stream: str, loader: type[yaml.SafeLoader], /
+    ) -> Iterable[object]: ...
+
+
+def yaml_comments(text: str, parser: YamlParser = yaml) -> dict[int, str]:
+    """Find comments between YAML tokens and on block scalar headers."""
+    for _ in parser.compose_all(text, yaml.SafeLoader):
+        pass
+    tokens = parser.scan(text, yaml.SafeLoader)
     lines = text.split("\n")
     comments: dict[int, str] = {}
-    for index, line in enumerate(lines):
-        if ACTION_VERSION.fullmatch(line):
-            continue
-        for mark in re.finditer("#", line):
-            shortened = [*lines[:index], line[: mark.start()]]
-            try:
-                ignored = data == parse(
-                    "\n".join([*shortened, *lines[index + 1 :]])
-                )
-            except (ValueError, yaml.YAMLError):
-                continue
-            if ignored:
-                comments[index + 1] = line[mark.start() :]
-                break
+    start = 0
+    line = 1
+    for token in tokens:
+        end = token.start_mark.index
+        if isinstance(token, ScalarToken) and token.style in ("|", ">"):
+            newline = text.find("\n", end)
+            end = len(text) if newline == -1 else newline
+        for match in YAML_COMMENT.finditer(text, start, end):
+            line += text.count("\n", start, match.start())
+            start = match.end()
+            if not (
+                ACTION_VERSION.fullmatch(lines[line - 1])
+                or YAMLLINT.fullmatch(match[0])
+            ):
+                comments[line] = match[0]
+        start = token.end_mark.index
+        line = token.end_mark.line + 1
     return comments
 
 
@@ -75,23 +114,30 @@ def find_comments(path: str, text: str) -> dict[int, str]:
     try:
         if path.endswith(".py"):
             return python_comments(text)
-        return config_comments(path, text)
+        if path.endswith(".toml"):
+            return toml_comments(text)
+        return yaml_comments(text)
     except (SyntaxError, ValueError, tokenize.TokenError, yaml.YAMLError) as e:
         sys.exit(f"Cannot parse {path}: {e}")
 
 
-def changed_lines(base: str, path: str) -> tuple[set[int], set[int]]:
-    """Return the removed and the added line numbers of a file."""
-    removed: set[int] = set()
-    added: set[int] = set()
+def added_lines(base: str, path: str) -> set[int]:
+    """Locate new copies when a file contains identical comments."""
     diff = git(
-        "diff", "-U0", "--no-renames", "--no-ext-diff", base, "--", path
+        "--literal-pathspecs",
+        "diff",
+        "-U0",
+        "--no-renames",
+        "--no-ext-diff",
+        base,
+        "--",
+        path,
     )
-    for hunk in HUNK.finditer(diff):
-        old, old_count, new, new_count = (int(n or 1) for n in hunk.groups())
-        removed.update(range(old, old + old_count))
-        added.update(range(new, new + new_count))
-    return removed, added
+    lines: set[int] = set()
+    for match in HUNK.finditer(diff):
+        start = int(match[1])
+        lines.update(range(start, start + int(match[2] or 1)))
+    return lines
 
 
 def main() -> None:
@@ -99,25 +145,32 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="branch or commit to compare with")
     base = git("merge-base", parser.parse_args().base, "HEAD").strip()
-    options = ("--name-only", "--no-renames", "-z")
-    paths = git("diff", *options, base, "--", *CHECKED_FILES).split("\0")[:-1]
+    options = ("--name-status", "--no-renames", "-z")
+    diff = git("diff", *options, base, "--", *CHECKED_FILES).split("\0")[:-1]
 
     moved: Counter[str] = Counter()
     added: list[tuple[str, int, str]] = []
-    for path in paths:
-        old_lines, new_lines = changed_lines(base, path)
-        if old_lines:
-            old = find_comments(path, git("show", f"{base}:{path}"))
-            moved.update(old[line] for line in old_lines & old.keys())
-        if new_lines:
-            new = find_comments(path, Path(path).read_text(encoding="utf-8"))
-            added += [
-                (path, line, new[line])
-                for line in sorted(new_lines & new.keys())
-            ]
+    for status, path in zip(diff[::2], diff[1::2], strict=True):
+        before = "" if status == "A" else git("show", f"{base}:{path}")
+        after = "" if status == "D" else Path(path).read_text(encoding="utf-8")
+        old = Counter(find_comments(path, before).values())
+        new = find_comments(path, after)
+        current = Counter(new.values())
+        moved.update(old - current)
+        extra = current - old
+        if not extra:
+            continue
+        changed: set[int] = set()
+        if old.keys() & extra.keys():
+            changed = added_lines(base, path)
+        for line in sorted(new, key=lambda n: n not in changed):
+            comment = new[line]
+            if extra[comment]:
+                added.append((path, line, comment))
+                extra[comment] -= 1
 
     errors: list[str] = []
-    for path, line, comment in added:
+    for path, line, comment in sorted(added):
         if moved[comment]:
             moved[comment] -= 1
         else:
