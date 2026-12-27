@@ -1,12 +1,10 @@
-import unittest
-
 import numpy as np
+import pytest
 
 from simscale.rendering.semantic_labels import decode_semantic_labels
 
 
 def id_map(entries: list[tuple[int, str]]) -> dict[str, np.ndarray]:
-    """Lay out labels as OVRTX 0.7 does: ID words, offsets and UTF-8 text."""
     ids = [[semantic_id, 0, 0, 0] for semantic_id, _ in entries]
     texts = [text.encode() for _, text in entries]
     return {
@@ -16,33 +14,29 @@ def id_map(entries: list[tuple[int, str]]) -> dict[str, np.ndarray]:
     }
 
 
-class DecodeSemanticLabelsTest(unittest.TestCase):
-    def test_reads_each_label_by_semantic_id(self) -> None:
-        entries = [
-            (2, "class: pot;"),
-            (7, "class: café;color: red;"),
-            (3, "class: table;\0"),
-        ]
-        self.assertEqual(
-            decode_semantic_labels(id_map(entries)),
-            {
-                2: {"class": "pot"},
-                7: {"class": "café", "color": "red"},
-                3: {"class": "table"},
-            },
-        )
-
-    def test_scene_without_labels(self) -> None:
-        self.assertEqual(decode_semantic_labels(id_map([])), {})
-
-    def test_rejects_arrays_that_do_not_fit_together(self) -> None:
-        valid = id_map([(2, "class: pot;"), (3, "class: table;")])
-        for offsets in ([0, 11], [0, 11, 999], [0, 20, 11]):
-            with self.subTest(offsets), self.assertRaises(ValueError):
-                decode_semantic_labels(
-                    {**valid, "label_offsets": np.array(offsets)}
-                )
+def test_reads_each_label_by_semantic_id() -> None:
+    entries = [
+        (2, "class: pot;"),
+        (7, "class: café;color: red;"),
+        (3, "class: table;\0"),
+    ]
+    assert decode_semantic_labels(id_map(entries)) == {
+        2: {"class": "pot"},
+        7: {"class": "café", "color": "red"},
+        3: {"class": "table"},
+    }
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_scene_without_labels() -> None:
+    assert decode_semantic_labels(id_map([])) == {}
+
+
+@pytest.mark.parametrize(
+    "offsets",
+    [[0, 11], [0, 11, 999], [0, 20, 11], [-1, 11, 25], [0, 11.5, 25]],
+)
+def test_rejects_invalid_offsets(offsets: list[float]) -> None:
+    fields = id_map([(2, "class: pot;"), (3, "class: ground;")])
+    fields["label_offsets"] = np.array(offsets)
+    with pytest.raises(ValueError, match="SemanticIdMap"):
+        decode_semantic_labels(fields)

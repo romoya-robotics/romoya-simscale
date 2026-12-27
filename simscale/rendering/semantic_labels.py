@@ -6,7 +6,6 @@ import numpy as np
 
 
 def _parse_label(text: str) -> dict[str, str]:
-    """Split ``"class: pot;color: red;"`` into labels by semantic type."""
     pairs = (part.split(":", 1) for part in text.split(";") if ":" in part)
     return {kind.strip(): label.strip() for kind, label in pairs}
 
@@ -30,16 +29,25 @@ def decode_semantic_labels(
         ValueError: If the IDs, offsets and text do not fit together.
     """
     ids = id_map["id"]
-    offsets = [int(offset) for offset in id_map["label_offsets"]]
+    offsets = id_map["label_offsets"]
+    if offsets.ndim != 1 or not np.issubdtype(offsets.dtype, np.integer):
+        raise ValueError(
+            "Expected a vector of integer SemanticIdMap offsets, "
+            f"got shape {offsets.shape} and dtype {offsets.dtype}"
+        )
     text = id_map["label_data"].tobytes()
     if ids.shape != (len(offsets) - 1, 4):
         raise ValueError(
             f"SemanticIdMap IDs of shape {ids.shape} do not match "
             f"{len(offsets)} label offsets"
         )
-    if offsets != sorted(offsets) or offsets[-1] > len(text):
+    if (
+        offsets[0] < 0
+        or offsets[-1] > len(text)
+        or np.any(offsets[1:] < offsets[:-1])
+    ):
         raise ValueError(
-            f"SemanticIdMap label offsets {offsets} do not increase within "
+            f"SemanticIdMap label offsets {offsets} are invalid for "
             f"{len(text)} bytes of text"
         )
     return {

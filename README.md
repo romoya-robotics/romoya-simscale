@@ -24,7 +24,7 @@ This repository is a simulation infrastructure for data collection, data generat
 
   <p align="center"><img src="media/domain_randomization_0.gif" width="32%" alt="Pot rollout under warm lighting"> <img src="media/domain_randomization_1.gif" width="32%" alt="Pot rollout with a different pot and worktop finish"> <img src="media/domain_randomization_4.gif" width="32%" alt="Pot rollout with another combination of materials and lighting"></p>
 
-- ⚡ **Evaluate policies in parallel.** With high-quality OVRTX rendering and three 320 × 240 RGB cameras per environment, the pot task reached **1,679 environment steps/s across 256 environments** on one NVIDIA RTX 5090. [Benchmark settings and policy evaluation](#45-evaluation-policy-protocol-and-throughput-benchmark)
+- ⚡ **Evaluate policies in parallel.** The pot task reached **1,679 environment steps/s across 256 environments** on one NVIDIA RTX 5090 before the OVRTX 0.7 upgrade. Each environment used three 320 × 240 RGB cameras. [Benchmark settings and policy evaluation](#45-evaluation-policy-protocol-and-throughput-benchmark)
 
   <p align="center"><a href="media/parallel_envs.mp4"><img src="media/parallel_envs.webp" width="100%" alt="Animated 64-environment pot task rollout; click to watch the full-resolution video"></a></p>
 
@@ -491,7 +491,7 @@ uv run scripts/eval/benchmark_eval_throughput.py --task PutPotOnCooktop-v0 \
     --camera_renderer ovrtx --render_profile quality --enable_cameras --headless
 ```
 
-The OVRTX `quality` profile reached **1,679 environment steps/s** on one RTX 5090 with 256 environments and three 320 × 240 RGB cameras each. The benchmark times physics, rendering, observation assembly, and GPU synchronization in `env.step()`. Appearance randomization and recording were off.
+Before the OVRTX 0.7 upgrade, the `quality` profile reached **1,679 environment steps/s** on one RTX 5090 with 256 environments and three 320 × 240 RGB cameras each. The benchmark times physics, rendering, observation assembly, and GPU synchronization in `env.step()`. Appearance randomization and recording were off.
 
 ## 5. Tasks
 
@@ -814,6 +814,8 @@ rendering: {render_width: 320, render_height: 240, image_downsample_factor: 1}
 ```
 
 `--render_profile` accepts `original`, `balanced` (default), and `quality` for OVRTX, Newton Warp, and Newton OptiX. Each backend implements its own lighting and sampling settings. For higher-quality OVRTX images, use `--enable_cameras --render_profile quality`.
+
+OVRTX 0.7 uses one lens per tiled render product. With `--ovrtx_product_layout auto` (the default) or `combined`, only views with matching lens and output settings share a product. Different calibrations use separate products, even across environments of the same sensor. Use `--ovrtx_product_layout separate` to keep each sensor's views apart from other sensors. More products can increase GPU memory use and reduce throughput.
 
 In Python, pass `camera_renderer` and `render_profile` to `create_task_environment()`. Omitted values inherit the session settings. For a custom Isaac Lab scene, use `CameraSettings(render_profile="quality").make_renderer_cfg()` from `simscale.rendering` as the sensor's `renderer_cfg`.
 

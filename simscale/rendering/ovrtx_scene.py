@@ -1,4 +1,4 @@
-"""Prepare USD appearance and compatible camera products for OVRTX.
+"""Prepare USD appearance and camera products for OVRTX.
 
 These helpers modify only the worker's visual snapshot. They do not change the
 live PhysX stage or require a running OVRTX renderer.
@@ -56,39 +56,3 @@ def apply_matte_gate_trim(stage, num_envs):
                 shader_input = shader.GetInput(name)
                 if shader_input:
                     shader_input.Set(value)
-
-
-def group_camera_products(cameras, layout):
-    """Group compatible sensors into persistent tiles of one native product.
-
-    OVRTX can share a product only when every tile has the same dimensions and
-    output contract. Keep separate products for incompatible camera rigs.
-    """
-    names = list(cameras)
-    combine = layout in ("auto", "combined")
-    if combine and names:
-        first = cameras[names[0]]
-        compatible = all(
-            (
-                cfg["num_envs"],
-                cfg["width"],
-                cfg["height"],
-                cfg["data_types"],
-                cfg["background_color"],
-                cfg["isp_enabled"],
-                set(cfg["buffers"]),
-            )
-            == (
-                first["num_envs"],
-                first["width"],
-                first["height"],
-                first["data_types"],
-                first["background_color"],
-                first["isp_enabled"],
-                set(first["buffers"]),
-            )
-            for cfg in cameras.values()
-        )
-        if compatible:
-            return {names[0]: names}
-    return {name: [name] for name in names}

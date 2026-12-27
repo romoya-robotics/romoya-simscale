@@ -16,11 +16,8 @@ from isaaclab_ov.stage import create_ovstage, xform_tensor_from_numpy
 from pxr import Gf, Sdf, Usd, UsdGeom
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
-from .ovrtx_scene import (
-    configure_render_product,
-    group_camera_products,
-    apply_matte_gate_trim,
-)
+from .camera_products import INTRINSIC_ATTRIBUTES, LENS_ATTRIBUTES, group_camera_products
+from .ovrtx_scene import apply_matte_gate_trim, configure_render_product
 from .profiles import resolve_ovrtx_profile
 from .semantic_labels import decode_semantic_labels
 
@@ -50,8 +47,6 @@ class _Scene:
         if resolve_ovrtx_profile(profile_name).matte_gate_trim:
             apply_matte_gate_trim(stage, num_envs)
         self.outputs = {}
-        self.product_groups = group_camera_products(cameras, product_layout)
-        self.tile_slices = {}
         paths = list(bodies)
         indices = {path: i for i, path in enumerate(bodies)}
         cache = UsdGeom.XformCache()
@@ -60,20 +55,14 @@ class _Scene:
         for name, cfg in cameras.items():
             if len(cfg["paths"]) != cfg["num_envs"]:
                 raise ValueError(f"Expected {cfg['num_envs']} camera prims, got {cfg['paths']}")
+            cfg["lenses"] = []
             for index, path in enumerate(cfg["paths"]):
                 prim = stage.GetPrimAtPath(path)
                 if cfg["intrinsics"] is not None:
-                    for attr, values in zip(
-                        (
-                            "focalLength",
-                            "horizontalAperture",
-                            "verticalAperture",
-                            "horizontalApertureOffset",
-                            "verticalApertureOffset",
-                        ),
-                        cfg["intrinsics"],
-                    ):
+                    for attr, values in zip(INTRINSIC_ATTRIBUTES, cfg["intrinsics"], strict=True):
                         prim.GetAttribute(attr).Set(float(values[index]))
+                lens = (prim.GetAttribute(attr).Get() for attr in LENS_ATTRIBUTES)
+                cfg["lenses"].append(tuple(tuple(v) if isinstance(v, Gf.Vec2f) else v for v in lens))
                 transform = np.asarray(cache.GetLocalToWorldTransform(prim))
                 if cfg["local_poses"] is not None:
                     x, y, z, qx, qy, qz, qw = map(float, cfg["local_poses"][index])
@@ -91,23 +80,29 @@ class _Scene:
                 paths.append(path)
             self.outputs[name] = {key: rebuild_cuda_tensor(*handle) for key, handle in cfg["buffers"].items()}
 
-        for product_name, members in self.product_groups.items():
-            cfg = cameras[product_name]
+        self.product_groups = {}
+        for spans in group_camera_products(cameras, product_layout):
+            first = spans[0]
+            source = first.sensor
+            cfg = cameras[source]
+            start = first.environments.start
+            scope = f"{source}_{start}" if start else source
             layer = Sdf.Layer.CreateAnonymous()
             layer.ImportFromString(cfg["product"])
-            Sdf.CopySpec(layer, "/" + product_name, stage.GetRootLayer(), "/" + product_name)
-            product = stage.GetPrimAtPath(f"/{product_name}/RenderProduct")
-            camera_paths = [path for name in members for path in cameras[name]["paths"]]
+            src = Sdf.Path("/" + source)
+            dst = Sdf.Path("/" + scope)
+            Sdf.CopySpec(layer, src, stage.GetRootLayer(), dst)
+            product = stage.GetPrimAtPath(f"/{scope}/RenderProduct")
+            if src != dst:
+                variables = product.GetRelationship("orderedVars")
+                variables.SetTargets([path.ReplacePrefix(src, dst) for path in variables.GetTargets()])
+            camera_paths = [path for span in spans for path in cameras[span.sensor]["paths"][span.environments]]
             configure_render_product(product, camera_paths, profile_name, antialiasing)
             tile_count = len(camera_paths)
             cols = math.ceil(math.sqrt(tile_count))
             rows = math.ceil(tile_count / cols)
             product.GetAttribute("resolution").Set(Gf.Vec2i(cols * cfg["width"], rows * cfg["height"]))
-            offset = 0
-            for name in members:
-                count = cameras[name]["num_envs"]
-                self.tile_slices[name] = slice(offset, offset + count)
-                offset += count
+            self.product_groups[scope] = (spans, rows, cols)
 
         # The USD snapshot already contains all environment instances and camera relationships.
         self.ordinal = 1
@@ -164,21 +159,19 @@ class _Scene:
         ).wait()
         self.stage.advance_write_floor(ordinal=self.ordinal).wait()
         products = {
-            f"/{product_name}/RenderProduct"
-            for product_name, members in self.product_groups.items()
-            if requested.intersection(members)
+            f"/{scope}/RenderProduct"
+            for scope, (spans, _, _) in self.product_groups.items()
+            if any(span.sensor in requested for span in spans)
         }
         frames = self.renderer.step(products, 1 / 30, ordinal=self.ordinal)
         metadata = {}
-        for product_name, members in self.product_groups.items():
-            if not requested.intersection(members):
+        for scope, (spans, rows, cols) in self.product_groups.items():
+            product_path = f"/{scope}/RenderProduct"
+            if product_path not in products:
                 continue
-            frame = frames[f"/{product_name}/RenderProduct"].frames[0]
-            prefix = f"/{product_name}/Vars/"
-            tile_count = self.tile_slices[members[-1]].stop
-            cols = math.ceil(math.sqrt(tile_count))
-            rows = math.ceil(tile_count / cols)
-            for key in self.outputs[product_name]:
+            frame = frames[product_path].frames[0]
+            prefix = f"/{scope}/Vars/"
+            for key, output in self.outputs[spans[0].sensor].items():
                 # Linux CUDA stream waits can stall Vulkan submissions. Match Isaac
                 # Lab's host-wait path, keeping ownership until the output copy ends.
                 host_wait = sys.platform.startswith("linux")
@@ -188,28 +181,24 @@ class _Scene:
                     if host_wait:
                         buf.wait()
                     tiled = torch.from_dlpack(buf)
-                    output = self.outputs[product_name][key]
                     _, height, width, _ = output.shape
                     if tiled.dtype != output.dtype:
                         tiled = tiled.view(output.dtype)
                     tiles = tiled.reshape(rows, height, cols, width, -1).permute(0, 2, 1, 3, 4)
                     tiles = tiles.reshape(-1, height, width, tiles.shape[-1])
-                    for name in members:
-                        output = self.outputs[name][key]
-                        output.copy_(tiles[self.tile_slices[name], :, :, : output.shape[-1]])
+                    for span in spans:
+                        destination = self.outputs[span.sensor][key][span.environments]
+                        destination.copy_(tiles[span.tiles, :, :, : destination.shape[-1]])
                     torch.cuda.current_stream().synchronize()
                 if key == "semantic_segmentation":
                     with frame.render_vars[prefix + "SemanticIdMap"].map(device=ovrtx.Device.CPU) as mapping:
                         fields = ("id", "label_offsets", "label_data")
                         labels = decode_semantic_labels({name: np.from_dlpack(mapping[name]) for name in fields})
-                    for name in members:
-                        metadata[name] = {
-                            key: {
-                                "idToLabels": build_semantic_id_to_labels(
-                                    labels, colorize=False, device=f"cuda:{self.gpu}"
-                                )
-                            }
-                        }
+                    id_labels = build_semantic_id_to_labels(labels, colorize=False, device=f"cuda:{self.gpu}")
+                    for span in spans:
+                        info = metadata.setdefault(span.sensor, {key: {"idToLabels": id_labels}})
+                        if info[key]["idToLabels"] != id_labels:
+                            raise ValueError(f"Conflicting semantic ID maps for {span.sensor} in /{scope}")
         return metadata
 
     def close(self):
