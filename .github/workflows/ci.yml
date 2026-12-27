@@ -28,9 +28,9 @@ jobs:
           version: "0.13.10"
       - name: Check lockfiles
         run: |
-          uv lock --check
-          uv lock --check --project packages/joylo
-          uv lock --check --project packages/robot_control
+          for lock in uv.lock packages/*/uv.lock; do
+            uv lock --check --project "$(dirname "$lock")"
+          done
       - name: Install
         run: uv sync --locked --only-group dev
       - name: Lint new files
