@@ -23,16 +23,18 @@ These items are also out of scope:
 
 ## Requirements
 
-OpenArm actions and joint states have 16 values in this order: 7 left arm joints, the left finger, 7 right arm joints, and the right finger. Arm joints are in radians. Fingers are in meters, where 0 is closed and a larger value is more open.
+OpenArm actions and policy observations use the same joint order. Each arm contributes seven joint angles in radians followed by one finger position in meters. The left arm comes first. A finger position of 0 means closed. Larger values mean a wider opening.
+
+Actions and policy joint states each have 16 values for OpenArm or 14 for YAM. This count excludes the full simulator state used to restore a scene.
 
 | ID | Acceptance criterion |
 | --- | --- |
 | R1 | Given `--robot openarm`, each script that records, replays, annotates, generates, or evaluates in the simulator uses OpenArm, within the scope above. Without `--robot`, it uses the robot named in its input recording. If there is no input, or the input names no robot, it uses YAM. |
-| R2 | Every new recording names its robot. Annotation and generation keep that name in their output. |
-| R3 | A script stops before the simulator starts if the robot name is unknown or if `--robot` differs from the robot of the input recording. A recording that names no robot counts as YAM. The error names the bad value and the valid values. |
+| R2 | Every new HDF5 recording and LeRobot dataset names its robot. Replay, annotation, and generation write the resolved robot name to their outputs. |
+| R3 | Before simulator startup, reject an unknown robot, a conflict between `--robot` and the recording, or a recording whose action or policy state size disagrees with its robot. Treat an unnamed recording as YAM. Report the invalid value and the expected values. |
 | R4 | Given each of the three tasks and 20 different seeds, OpenArm resets with no contact between the robot and the table or any task object. |
-| R5 | Given the same start state and actions as a stored reference run, OpenArm stays within 0.01 rad of each reference arm joint position and 2 mm of each reference end-effector position at every control step. The run moves every joint and both grippers without contact, then holds its pose for 10 seconds. |
-| R6 | The robot's position, home pose, finger range, camera poses, camera lenses, contact settings, and task settings equal the reference. The design lists and explains each difference. |
+| R5 | Repeat a stored reference run from the same start state with the same actions. Move every arm joint and both grippers without contact, then hold the pose for 10 seconds. At every control step, the error from the reference is at most 0.01 rad per arm joint, 1 mm per finger position, and 2 mm in Euclidean distance per end effector. |
+| R6 | The robot's position, home pose, finger range, camera poses, camera lenses, contact settings, and task settings match the reference exactly in the same units and coordinate conventions. The design documents any conversions needed to compare these values. |
 | R7 | An OpenArm LeRobot dataset has 16 values in `action` and in `observation.state`, in the order above, with a name for each joint. It has the videos `observation.images.top_rgb`, `observation.images.left_rgb`, and `observation.images.right_rgb`. Its frame rate is 40 frames per second, the OpenArm control rate. |
 | R8 | Both fingers of an arm are visible in its wrist camera. At reset, both grippers and all task objects are visible in the top camera. |
 | R9 | For the pot task, a scripted OpenArm recording passes through annotation, generation, and LeRobot export. The HDF5 file and the LeRobot dataset each contain the 10 requested successful episodes. In the last frame of each episode, the pot rests on the cooktop. |
@@ -40,4 +42,12 @@ OpenArm actions and joint states have 16 values in this order: 7 left arm joints
 | R11 | Without a device option, OpenArm uses CPU physics in every script. If the user asks for GPU physics, the script stops before the simulator starts and says that OpenArm needs CPU physics. Cameras may still render on a GPU. The README states this limit. |
 | R12 | A user without access to a private repo can get every file that OpenArm needs. If a file is missing or differs from the expected version, a script stops before the simulator starts. The error names the file and says how to get it. |
 | R13 | The owner approves each OpenArm file for public release before it enters this repo or its downloads. This includes the model, meshes, calibration, code, and stored reference runs. The repo states the license of each third-party file. |
-| R14 | YAM keeps its task IDs, action order, recorded fields, frame rate, and settings. For each of the three tasks, a YAM action sequence from the same start state gives the same joint and object positions as before this feature. The two results differ by no more than two runs of the old code do. |
+| R14 | YAM keeps its task IDs, action order, existing recorded fields, frame rate, and settings. Its motion passes the YAM regression check below for each of the three tasks in each supported compute mode. |
+| R15 | On resume, replay and generation require every existing HDF5 and LeRobot output to match the selected robot. Check the robot name and the size of every saved action and policy joint state. Treat unnamed outputs with episodes as YAM. On any mismatch, report the output and the expected and actual values. Exit with an error before starting the simulator or changing any output, even if the run is complete. A compatible resume preserves completed episodes and adds only missing ones. |
+| R16 | For each task, replay a scripted OpenArm recording with frame trimming off. State replay exports one LeRobot frame per action, pairing the recorded action and joint values with images of the corresponding pre-action state. Action replay restores the start state once, applies each recorded action in order, and reports success or failure. Neither mode changes the recording. |
+
+### YAM regression check
+
+1. Use action replay to run the same sequence five times before the change and once after it. Use the same recorded start state, seed, settings, assets, hardware, and simulator versions for these baseline runs and the new run.
+2. At each control step, compare the new run with the first baseline run. Measure absolute differences in joint angles and finger positions. Use Euclidean distance for the position of each task object.
+3. For each measurement at each step, the error must stay within the largest pairwise difference across the five baseline runs. It must also stay within 0.01 rad per arm joint, 1 mm per finger, and 2 mm per object.
