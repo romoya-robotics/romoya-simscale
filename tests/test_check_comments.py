@@ -10,6 +10,7 @@ EDIT = "speed = 2  # Old\n"
 COPY = "mass = 4  # Old\n"
 OLD_CONFIG = "# Old heading.\nname: pot\n"
 PIN = "actions/checkout@3d3c42e"
+ALIAS = f"env:\n  tool: &ref {PIN} # v7\njobs:\n  x:\n    uses: *ref\n"
 WORKFLOW = ".github/workflows/build.yml"
 YAMLLINT = "# yamllint disable-line rule:line-length"
 
@@ -45,11 +46,7 @@ def repo(tmp_path: Path) -> Path:
 @pytest.mark.parametrize(
     ("name", "text", "expected"),
     [
-        (
-            WORKFLOW,
-            f"env:\n  tool: &ref {PIN} # v7\njobs:\n  x:\n    uses: *ref\n",
-            "2: # v7",
-        ),
+        (WORKFLOW, ALIAS, "2: # v7"),
         (WORKFLOW, f"env:\n  uses: {PIN} # v7\n", "2: # v7"),
         ("old.py", OLD_CODE + "# New\nmass = 2\n", "2: # New"),
         ("new.py", "mass = 2  # New\n", "1: # New"),
@@ -97,9 +94,37 @@ def repo(tmp_path: Path) -> Path:
         ("action.yml", f"runs:\n  steps:\n    - uses: '{PIN}' # v7\n", ""),
         ("a.yml", "x: >- # A\n  # x\n---\ny: !t z # B", "1: # A\n4: # B"),
         ("b.yml", "x: |\u2028  # x\ny: 1 # A\u0085z: 2 # B", "2: # A\n2: # B"),
+        ("new.py", "# encoding: latin-1\n", ""),
+        ("new.py", "# vim: set fileencoding=latin-1 :\n", ""),
+        ("new.py", "import os  # noqa: F401  # fmt: skip\n", ""),
+        ("new.py", "import os  # fmt: skip  # noqa: F401\n", ""),
+        ("new.py", "x = 1  # noqa  # fmt: skip  # why\n", None),
+        ("new.py", "x = 1  # noqa  # ruff: noqa\n", None),
+        ("new.py", "# encoding: utf-8 because we need it\n", None),
+        ("new.py", "import os  # noqa: F401 because it starts first\n", None),
+        ("new.py", "import os  # noqa: F401  # The app starts first.\n", None),
+        ("new.py", "import sys  # ruff: noqa: E402\n", None),
+        ("new.py", "import sys  #NOQA: E402 because\n", None),
+        ("new.py", "import sys  # noqa: e402\n", None),
+        ("new.py", "speed = 1  #! Keep this small.\n", None),
+        ("new.py", "speed = 1  # v1.2.3\n", None),
+        ("new.py", "speed = 1  # pragma: this is prose\n", None),
+        ("new.py", "# coding: utf-8 because we need it\n", None),
+        ("new.py", "#! Keep this small.\n", None),
+        ("new.py", "#!/usr/bin/env python3 because we need it\n", None),
+        ("new.py", "x = 1  # pyright: reportWhatever=false\n", None),
+        ("settings.yml", "uses: vendor/config@abcdef0 # v2\n", None),
+        ("settings.yaml", "uses: physics # v1\n", None),
+        ("settings.yml", "uses: someone/tool@main # v2\n", None),
+        ("new.py", "x = 1  # isort: whatever\n", None),
+        ("new.py", "x = 1  # type: ignore[keep this small]\n", None),
+        ("new.py", "x = 1  # pyright: ignore[keep this small]\n", None),
+        ("new.py", "x = 1  # pyright: hello=world\n", None),
     ],
 )
-def test_files(repo: Path, name: str, text: str, expected: str) -> None:
+def test_files(repo: Path, name: str, text: str, expected: str | None) -> None:
+    if expected is None:
+        expected = "1: " + text[text.index("#") :].rstrip()
     (repo / name).parent.mkdir(parents=True, exist_ok=True)
     (repo / name).write_text(text)
     check(repo, *(f"{name}:{error}" for error in expected.splitlines()))
@@ -185,33 +210,3 @@ def test_reports_new_copies(
     git(repo, "commit", "-qm", "Before edit")
     (repo / name).write_text(after)
     check(repo, f"{name}:{line}: # Old")
-
-
-@pytest.mark.parametrize(
-    ("name", "text"),
-    [
-        ("new.py", "import os  # noqa: F401 because the app starts first\n"),
-        ("new.py", "import os  # noqa: F401  # The app starts first.\n"),
-        ("new.py", "import sys  # ruff: noqa: E402\n"),
-        ("new.py", "import sys  #NOQA: E402 because\n"),
-        ("new.py", "import sys  # noqa: e402\n"),
-        ("new.py", "speed = 1  #! Keep this small.\n"),
-        ("new.py", "speed = 1  # v1.2.3\n"),
-        ("new.py", "speed = 1  # pragma: this is prose\n"),
-        ("new.py", "# coding: utf-8 because we need it\n"),
-        ("new.py", "#! Keep this small.\n"),
-        ("new.py", "#!/usr/bin/env python3 because we need it\n"),
-        ("new.py", "x = 1  # pyright: reportWhatever=false\n"),
-        ("settings.yml", "uses: vendor/config@abcdef0 # v2\n"),
-        ("settings.yaml", "uses: physics # v1\n"),
-        ("settings.yml", "uses: someone/tool@main # v2\n"),
-        ("new.py", "x = 1  # isort: whatever\n"),
-        ("new.py", "x = 1  # type: ignore[keep this small]\n"),
-        ("new.py", "x = 1  # pyright: ignore[keep this small]\n"),
-        ("new.py", "x = 1  # pyright: hello=world\n"),
-    ],
-)
-def test_rejects_fake_directives(repo: Path, name: str, text: str) -> None:
-    (repo / name).write_text(text)
-    comment = text[text.index("#") :].rstrip()
-    check(repo, f"{name}:1: {comment}")
