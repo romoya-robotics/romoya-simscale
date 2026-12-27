@@ -18,11 +18,13 @@ def test_reads_each_label_by_semantic_id() -> None:
     entries = [
         (2, "class: pot;"),
         (7, "class: café;color: red;"),
+        (2**32 - 1, "class: cooktop;"),
         (3, "class: table;\0"),
     ]
     assert decode_semantic_labels(id_map(entries)) == {
         2: {"class": "pot"},
         7: {"class": "café", "color": "red"},
+        2**32 - 1: {"class": "cooktop"},
         3: {"class": "table"},
     }
 
@@ -39,6 +41,14 @@ def test_rejects_invalid_offsets(offsets: list[float]) -> None:
     fields = id_map([(2, "class: pot;"), (3, "class: ground;")])
     fields["label_offsets"] = np.array(offsets)
     with pytest.raises(ValueError, match="SemanticIdMap"):
+        decode_semantic_labels(fields)
+
+
+@pytest.mark.parametrize("semantic_id", [-1, 0, 1, 2**32, 2**32 + 1])
+def test_rejects_invalid_semantic_id(semantic_id: int) -> None:
+    fields = id_map([(2, "class: ground;")])
+    fields["id"] = np.array([[semantic_id, 0, 0, 0]], dtype=np.int64)
+    with pytest.raises(ValueError, match=str(semantic_id)):
         decode_semantic_labels(fields)
 
 
