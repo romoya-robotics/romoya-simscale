@@ -3827,6 +3827,7 @@ ci = [
     { name = "pytest" },
     { name = "pyyaml" },
     { name = "ruff" },
+    { name = "torch" },
     { name = "types-usd" },
 ]
 dev = [
@@ -3876,6 +3877,7 @@ ci = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pyyaml" },
     { name = "ruff", specifier = ">=0.17.8" },
+    { name = "torch", index = "https://download.pytorch.org/whl/cu130" },
     { name = "types-usd", specifier = "==24.5.2" },
 ]
 dev = [

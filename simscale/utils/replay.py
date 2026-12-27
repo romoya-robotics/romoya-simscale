@@ -1,7 +1,8 @@
 """Replay recorded states and actions, export observations and resume saved episodes."""
 
 import json
-from collections.abc import Callable, Sequence
+import logging
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -46,16 +47,32 @@ def restore_action_initial_state(scene, state, env_ids):
     scene.write_data_to_sim()
 
 
+def _same_state(initial: object, first: object) -> bool:
+    if isinstance(initial, dict):
+        return (
+            isinstance(first, dict)
+            and initial.keys() == first.keys()
+            and all(_same_state(initial[key], first[key]) for key in initial)
+        )
+    if isinstance(initial, torch.Tensor):
+        return isinstance(first, torch.Tensor) and torch.equal(initial, first)
+    return (
+        isinstance(initial, (int, float))
+        and isinstance(first, (int, float))
+        and initial == first
+    )
+
+
 class ReplayTimeline:
     """Align a source episode's simulator states with its policy actions.
 
     Isaac Lab normally records a post-step state. Some collection tools store
-    pre-step states, sometimes including one extra terminal state. The saved
-    policy joint observations distinguish these formats even at equal lengths.
+    pre-step states, sometimes including one extra terminal state. At equal
+    lengths, compare arm and gripper observations, then the initial snapshot.
     Timing is resolved per episode because one HDF5 can contain both layouts.
     """
 
-    def __init__(self, episode):
+    def __init__(self, episode: Any, *, episode_name: str = "unnamed") -> None:
         self.episode = episode
         self.states_before_actions = False
         obs = episode.data.get("obs", {})
@@ -65,7 +82,8 @@ class ReplayTimeline:
             return
         same_index = []
         previous_index = []
-        includes_terminal = False
+        state_counts: set[int] = set()
+        grippers: list[tuple[torch.Tensor, torch.Tensor]] = []
         for side in ("left", "right"):
             joints = obs.get(f"{side}_arm_joint_pos")
             states = arms.get(f"{side}_arm", {}).get("joint_position")
@@ -76,10 +94,39 @@ class ReplayTimeline:
             positions = states[:, :joints.shape[1]]
             same_index.append(torch.equal(joints, positions[:count]))
             previous_index.append(torch.equal(joints[1:], positions[:count - 1]))
-            includes_terminal |= len(states) == count + 1
-        self.states_before_actions = bool(same_index) and all(same_index) and (includes_terminal or not all(previous_index))
+            state_counts.add(len(states))
+            finger = obs.get(f"{side}_gripper_state")
+            width = joints.shape[1]
+            if (
+                finger is not None
+                and finger.shape == (count, 1)
+                and states.shape[1] > width
+            ):
+                grippers.append((finger, states[:, width : width + 1]))
 
-    def before_action(self, index):
+        if not same_index or not all(same_index):
+            return
+        if count + 1 in state_counts or not all(previous_index):
+            self.states_before_actions = True
+            return
+        if count == 1 or state_counts != {count}:
+            return
+
+        if not all(torch.equal(finger, saved) for finger, saved in grippers):
+            return
+        if not all(
+            torch.equal(finger[1:], saved[:-1]) for finger, saved in grippers
+        ):
+            self.states_before_actions = True
+        elif _same_state(episode.get_initial_state(), episode.get_state(0)):
+            logging.getLogger(__name__).warning(
+                "Replay timing is ambiguous for %s. Assuming pre-step states "
+                "because the first state matches the initial state.",
+                episode_name,
+            )
+            self.states_before_actions = True
+
+    def before_action(self, index: int) -> dict[str, Any]:
         """Return the complete simulator state before action index."""
         if not self.states_before_actions and index == 0:
             state = self.episode.get_initial_state()
@@ -89,11 +136,13 @@ class ReplayTimeline:
             raise ValueError(f"Missing recorded state before action {index}")
         return state
 
-    def after_action(self, index):
+    def after_action(self, index: int) -> dict[str, Any] | None:
         """Return the expected result state, or None for an unsaved terminal state."""
         return self.episode.get_state(index + int(self.states_before_actions))
 
-    def steps(self, mode="state"):
+    def steps(
+        self, mode: str = "state"
+    ) -> Iterator[tuple[dict[str, Any] | None, torch.Tensor]]:
         """Yield the initial or per-frame restore and every source action in order."""
         if mode not in ("state", "action"):
             raise ValueError(f"Unknown replay mode: {mode}")
@@ -226,7 +275,10 @@ def replay_state_batches(
             discard = recorder._discard_first_n_frames + recorder._discard_last_n_frames
             if any(count <= discard for count in lengths):
                 raise ValueError("Every replay episode must retain frames after trimming")
-            timelines = [ReplayTimeline(episode) for episode in episodes]
+            timelines = [
+                ReplayTimeline(episode, episode_name=episode_names[source_id])
+                for episode, source_id in zip(episodes, selected, strict=True)
+            ]
 
             env.reset(seed=seed + selected[0], warm_up=False)
             recorder._recording_active = False

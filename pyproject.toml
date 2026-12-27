@@ -51,6 +51,7 @@ ci = [
     "lerobot",
     "portal",
     "PyYAML",
+    "torch",
 ]
 
 [tool.setuptools.packages.find]

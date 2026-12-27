@@ -324,6 +324,8 @@ The YAM leader polls both arms at 50 Hz by default. Use `--hz` to change the pol
 
 State replay renders each pose and writes a LeRobot dataset. The example keeps every frame, preserves recorded actions and proprioception, and produces new top and wrist camera videos. Use a fresh output directory for each export.
 
+Replay and annotation pair each action with the scene just before it. When the arms stay still, replay checks finger motion to tell when the recorder saved each state. If you see a timing warning, the joint observations fit both layouts and the first saved state matches the initial scene. Replay assumes the recorder saved states before each action. A recorder that saves them afterward can produce the same data if the first step changes nothing. Check the first moving frame against the source before using that export.
+
 To watch the replay on a machine with a display, omit `--headless`. Keep `--enable_cameras` to record the camera views.
 
 ```bash
