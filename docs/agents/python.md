@@ -38,7 +38,9 @@ uv run --no-sync pytest tests
 Run `scripts/check_comments.py` from the repo root as shown above. Stage new files first. The script compares tracked files in your working tree with the merge base of `HEAD` and `origin/main`. In CI, it compares the pull request merge commit with its first parent.
 
 - The script checks `.py`, `.toml`, `.yaml`, and `.yml` files. The [comment rule](../../AGENTS.md#design-and-write-code) also applies to other code and configuration files.
-- You can move existing comments, including between files. Editing one or adding a copy counts as a new comment. Delete outdated comments and any new comments from upstream merges.
+- You can move existing comments, including between files. Edits and extra copies count as new comments. Delete outdated comments and any new comments from upstream merges.
+- For repeated comments, the checker matches unchanged lines first, then compares the code beside each comment. If the copies look alike, check every occurrence before deleting one.
+- The checker accepts Python interpreter lines such as `#!/usr/bin/env python3` on the first line. It accepts version notes on pinned actions in GitHub workflows and action metadata.
 - If a tool needs an unrecognized directive, add a test and extend the check for that file format in `scripts/check_comments.py`. Keep the explanation in the commit message and PR.
 
 ## Code

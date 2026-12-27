@@ -226,3 +226,15 @@ def test_reports_yaml_header_but_not_scalar_content(repo: Path) -> None:
         "text.yml:1: # Heading",
         "text.yml:4: # End",
     ]
+
+
+def test_yaml_separators_preserve_git_lines(repo: Path) -> None:
+    (repo / "notes.yml").write_text(
+        "a: |\u2028  # literal\nb: 1 # first\u0085c: 2 # second\n"
+    )
+    result = check(repo)
+    assert result.returncode == 1
+    assert result.stderr.splitlines()[:-1] == [
+        "notes.yml:2: # first",
+        "notes.yml:2: # second",
+    ]

@@ -9,6 +9,7 @@ import tokenize
 import tomllib
 from collections import Counter
 from collections.abc import Iterable
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Protocol
 
@@ -16,13 +17,20 @@ import yaml
 from yaml.tokens import ScalarToken, Token
 
 CHECKED_FILES = ("*.py", "*.toml", "*.yaml", "*.yml")
-HUNK = re.compile(r"^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+SHEBANG = re.compile(
+    r"#![ \t]*/(?:[\w.+-]+/)*(?:env (?:-S )?)?"
+    r"python(?:\d+(?:\.\d+)*)?(?: -[a-zA-Z0-9]+)*"
+)
+ENCODING = re.compile(r"# (?:-\*- )?coding[:=] *utf-?8(?: -\*-)?", re.I)
+PYRIGHT_SETTING = re.compile(
+    r"# pyright: (basic|strict|standard"
+    r"|report[A-Z]\w*=(true|false|error|warning|information|none))"
+)
 CODES = r"[A-Z]+\d+(, ?[A-Z]+\d+)*"
 RULES = r"\[[\w-]+(, ?[\w-]+)*\]"
 TOOL_COMMENT = re.compile(
-    rf"# ((ruff: )?noqa(: {CODES})?|type: ignore({RULES})?"
-    rf"|pyright: (basic|strict|standard|ignore({RULES})?"
-    r"|report[A-Z]\w*=(true|false|error|warning|information|none))"
+    rf"# ((ruff: )?noqa(: ?{CODES})?|type: ignore({RULES})?"
+    rf"|pyright: ignore({RULES})?"
     r"|fmt: (off|on|skip)"
     r"|isort: (off|on|skip|skip_file|split|dont-add-imports)"
     r"|pragma: no cover)"
@@ -30,6 +38,7 @@ TOOL_COMMENT = re.compile(
 ACTION_VERSION = re.compile(
     r"\s*(-\s+)?uses:\s+[\w.-]+/[\w./-]+@[a-fA-F0-9]{7,40}\s+# v\d+(\.\d+)*"
 )
+YAML_SEPARATOR = re.compile(r"[\x85\u2028\u2029]")
 YAML_COMMENT = re.compile(r"#[^\n]*")
 YAMLLINT = re.compile(r"# yamllint (disable(-line)?|enable)( rule:[\w-]+)*")
 TOML_TOKEN = re.compile(
@@ -49,13 +58,22 @@ def git(*args: str) -> str:
 
 def python_comments(text: str) -> dict[int, str]:
     """Map line numbers to the comments in Python code."""
-    return {
-        token.start[0]: token.string
-        for token in tokenize.generate_tokens(io.StringIO(text).readline)
-        if token.type == tokenize.COMMENT
-        and not TOOL_COMMENT.fullmatch(token.string)
-        and not (token.start == (1, 0) and token.string.startswith("#!"))
-    }
+    comments: dict[int, str] = {}
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type != tokenize.COMMENT:
+            continue
+        line, column = token.start
+        value = token.string
+        if token.start == (1, 0) and SHEBANG.fullmatch(value):
+            continue
+        if not token.line[:column].strip():
+            if line <= 2 and ENCODING.fullmatch(value):
+                continue
+            if PYRIGHT_SETTING.fullmatch(value):
+                continue
+        if not TOOL_COMMENT.fullmatch(value):
+            comments[line] = value
+    return comments
 
 
 def toml_comments(text: str) -> dict[int, str]:
@@ -82,11 +100,18 @@ class YamlParser(Protocol):
     ) -> Iterable[object]: ...
 
 
-def yaml_comments(text: str, parser: YamlParser = yaml) -> dict[int, str]:
+def yaml_comments(
+    path: str, text: str, parser: YamlParser = yaml
+) -> dict[int, str]:
     """Find comments between YAML tokens and on block scalar headers."""
     for _ in parser.compose_all(text, yaml.SafeLoader):
         pass
     tokens = parser.scan(text, yaml.SafeLoader)
+    is_action = path.startswith(".github/workflows/") or Path(path).name in {
+        "action.yml",
+        "action.yaml",
+    }
+    text = YAML_SEPARATOR.sub("\n", text)
     lines = text.split("\n")
     comments: dict[int, str] = {}
     start = 0
@@ -100,7 +125,7 @@ def yaml_comments(text: str, parser: YamlParser = yaml) -> dict[int, str]:
             line += text.count("\n", start, match.start())
             start = match.end()
             if not (
-                ACTION_VERSION.fullmatch(lines[line - 1])
+                (is_action and ACTION_VERSION.fullmatch(lines[line - 1]))
                 or YAMLLINT.fullmatch(match[0])
             ):
                 comments[line] = match[0]
@@ -116,28 +141,73 @@ def find_comments(path: str, text: str) -> dict[int, str]:
             return python_comments(text)
         if path.endswith(".toml"):
             return toml_comments(text)
-        return yaml_comments(text)
+        return yaml_comments(path, text)
     except (SyntaxError, ValueError, tokenize.TokenError, yaml.YAMLError) as e:
         sys.exit(f"Cannot parse {path}: {e}")
 
 
-def added_lines(base: str, path: str) -> set[int]:
-    """Locate new copies when a file contains identical comments."""
-    diff = git(
-        "--literal-pathspecs",
-        "diff",
-        "-U0",
-        "--no-renames",
-        "--no-ext-diff",
-        base,
-        "--",
-        path,
-    )
-    lines: set[int] = set()
-    for match in HUNK.finditer(diff):
-        start = int(match[1])
-        lines.update(range(start, start + int(match[2] or 1)))
-    return lines
+def git_locations(
+    path: str, text: str, comments: dict[int, str]
+) -> Iterable[tuple[str, int, str]]:
+    """Map multiple YAML lines to one Git line when separators are Unicode."""
+    physical = None
+    if (
+        comments
+        and path.endswith((".yaml", ".yml"))
+        and YAML_SEPARATOR.search(text)
+    ):
+        physical = [
+            number
+            for number, line in enumerate(text.split("\n"), 1)
+            for _ in YAML_SEPARATOR.split(line)
+        ]
+    for line, comment in comments.items():
+        yield path, physical[line - 1] if physical else line, comment
+
+
+def comment_changes(
+    path: str, before: str, after: str
+) -> tuple[Counter[str], dict[int, str]]:
+    """Return removed comment counts and the locations of extra copies."""
+    old = find_comments(path, before)
+    new = find_comments(path, after)
+    previous = Counter(old.values())
+    current = Counter(new.values())
+    removed = previous - current
+    extra = current - previous
+    if not extra:
+        return removed, {}
+    candidates = {i: c for i, c in new.items() if c in extra}
+    originals = {i: c for i, c in old.items() if c in extra}
+    if not originals:
+        return removed, candidates
+
+    if path.endswith((".yaml", ".yml")):
+        before = YAML_SEPARATOR.sub("\n", before)
+        after = YAML_SEPARATOR.sub("\n", after)
+    left = before.split("\n")
+    right = after.split("\n")
+    blocks = SequenceMatcher(None, left, right).get_matching_blocks()
+    for a, b, size in blocks:
+        for i in range(a + 1, a + size + 1):
+            j = i + b - a
+            if i in originals and candidates.get(j) == originals[i]:
+                del originals[i]
+                del candidates[j]
+
+    def similarity(i: int, j: int) -> tuple[float, int]:
+        source = left[i - 1].removesuffix(old[i]).strip()
+        target = right[j - 1].removesuffix(new[j]).strip()
+        return SequenceMatcher(None, source, target).ratio(), -abs(i - j)
+
+    for i, comment in originals.items():
+        _, retained = max(
+            (similarity(i, j), j)
+            for j, value in candidates.items()
+            if value == comment
+        )
+        del candidates[retained]
+    return removed, candidates
 
 
 def main() -> None:
@@ -153,24 +223,12 @@ def main() -> None:
     for status, path in zip(diff[::2], diff[1::2], strict=True):
         before = "" if status == "A" else git("show", f"{base}:{path}")
         after = "" if status == "D" else Path(path).read_text(encoding="utf-8")
-        old = Counter(find_comments(path, before).values())
-        new = find_comments(path, after)
-        current = Counter(new.values())
-        moved.update(old - current)
-        extra = current - old
-        if not extra:
-            continue
-        changed: set[int] = set()
-        if old.keys() & extra.keys():
-            changed = added_lines(base, path)
-        for line in sorted(new, key=lambda n: n not in changed):
-            comment = new[line]
-            if extra[comment]:
-                added.append((path, line, comment))
-                extra[comment] -= 1
+        removed, extra = comment_changes(path, before, after)
+        moved.update(removed)
+        added.extend(git_locations(path, after, extra))
 
     errors: list[str] = []
-    for path, line, comment in sorted(added):
+    for path, line, comment in added:
         if moved[comment]:
             moved[comment] -= 1
         else:
