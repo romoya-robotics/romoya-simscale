@@ -37,9 +37,9 @@ FILE_DIRECTIVE = re.compile(
     r"|report[A-Z]\w*=(true|false|error|warning|information|none))"
 )
 RULES = r"\[[\w-]+(, ?[\w-]+)*\]"
+FMT = r"[ \t\f]*fmt:[ \t\f]*"
 INLINE_DIRECTIVE = re.compile(
-    rf"#[ \t]*{NOQA}|# ((type|pyright): ignore({RULES})?"
-    r"|fmt: skip"
+    rf"[ \t]*{NOQA}|{FMT}skip[ \t\f]*| ((type|pyright): ignore({RULES})?"
     r"|isort: (off|on|skip|skip_file|split|dont-add-imports)"
     r"|pragma: no cover)[ \t]*"
 )
@@ -58,12 +58,10 @@ TOML_TOKEN = re.compile(
 
 
 def git(*args: str) -> bytes:
-    """Return the output of a Git command."""
     return subprocess.check_output(["git", *args])
 
 
 def python_comments(text: str, cookie_line: int) -> dict[int, str]:
-    """Map line numbers to the comments in Python code."""
     comments: dict[int, str] = {}
     for token in generate_tokens(io.StringIO(text).readline):
         if token.type != COMMENT:
@@ -77,16 +75,14 @@ def python_comments(text: str, cookie_line: int) -> dict[int, str]:
                 continue
             if FILE_DIRECTIVE.fullmatch(value):
                 continue
-        if value in {"# fmt: off", "# fmt: on"}:
+        if re.fullmatch(rf"#{FMT}(on|off)[ \t\f]*", value):
             continue
-        parts = re.split(r"[ \t](?=#)", value)
-        if not all(map(INLINE_DIRECTIVE.fullmatch, parts)):
+        if not all(map(INLINE_DIRECTIVE.fullmatch, value[1:].split("#"))):
             comments[line] = value
     return comments
 
 
 def toml_comments(text: str) -> dict[int, str]:
-    """Skip quoted values and keys after validating the document."""
     tomllib.loads(text)
     comments: dict[int, str] = {}
     start = 0
@@ -250,7 +246,6 @@ def comment_changes(
 
 
 def main() -> None:
-    """Compare the checkout with the commit where it left the base."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="branch or commit to compare with")
     base = git("merge-base", parser.parse_args().base, "HEAD").decode().strip()

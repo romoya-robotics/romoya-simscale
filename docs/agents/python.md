@@ -40,7 +40,7 @@ uv run --no-sync pytest tests
 - You can move existing comments, including between files. Edits and extra copies count as new comments. Remove outdated comments and new comments from upstream merges. The checker follows Git renames and compares the code beside repeated comments. If Git misses a rename or copies look alike, check every occurrence before deleting one.
 - The checker reads TOML and YAML as UTF-8. If it cannot parse the original, it warns and counts comments in the repaired file as new. You can still delete the malformed file.
 - Put an optional Python encoding header such as `# encoding: latin-1` or `# vim: set fileencoding=latin-1 :` on the first line. If you use `#!/usr/bin/env python3`, put it first and the encoding header second.
-- Use `# ruff: noqa: E402` on its own line for a file or `# noqa: E402` on one import. The checker accepts `#noqa` and `# NOQA` too. Keep rule codes uppercase. You can combine inline directives as in `# noqa: F401  # fmt: skip`. Keep `# fmt: off` and `# fmt: on` separate.
+- Use `# ruff: noqa: E402` on its own line for a file or `# noqa: E402` on one import. The checker accepts `#noqa` and `# NOQA` too. Keep rule codes uppercase. You can combine `# noqa: F401` with `# fmt: skip` in either order. Ruff also accepts compact forms such as `#fmt:skip`. Keep `fmt:` together and use `# fmt: off` and `# fmt: on` separately.
 - In GitHub workflows and action metadata, place a version note such as `# v7` after the pinned `uses` value, before any other field. For a multiline quoted value, put the note on the line with the closing quote.
 - If a tool needs an unrecognized directive, add a test and extend `scripts/check_comments.py`. Explain why in the commit message and PR.
 
