@@ -84,6 +84,7 @@ override-dependencies = [
     "usd-exchange==3.0.1", "usd-optimize~=1.3.1",
     "torch==2.11.0", "torchvision==0.26.0", "fsspec>=2026.6.0",
     "packaging>=20,<27", "urllib3>=2.8.0",
+    "ovrtx==0.7.0.1794596436", "ovstage==0.4.0.1794520352",
     # SimScale uses the LeRobot dataset writer; its old Gym training pin is
     # incompatible with Isaac Lab. The writer does not depend on that Gym API.
     { package = { name = "lerobot" }, dependencies = ["gymnasium>=1.2.0"] },
@@ -99,8 +100,8 @@ simscale-teleop = { path = "packages/simscale_teleop", editable = true }
 torch = { index = "pytorch-cu130" }
 torchvision = { index = "pytorch-cu130" }
 omniverseclient = { index = "pypi-public" }
-ovrtx = { index = "pypi-public" }
-ovstage = { index = "pypi-public" }
+ovrtx = { index = "nvidia" }
+ovstage = { index = "nvidia" }
 
 [[tool.uv.index]]
 name = "nvidia"

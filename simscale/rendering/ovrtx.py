@@ -21,6 +21,8 @@ from isaaclab_ov.renderers.ovrtx_usd import build_render_product_as_string
 from pxr import Tf, Usd, UsdGeom
 from torch.multiprocessing.reductions import reduce_tensor
 
+from .camera_products import LENS_ATTRIBUTES
+
 
 @dataclass
 class _Camera:
@@ -73,15 +75,7 @@ class PhysxOvrtxRenderer(BaseRenderer):
                 continue
             if path.name.startswith(
                 ("inputs:", "outputs:", "material:binding", "primvars:display", "collection:", "semantics:")
-            ) or path.name in {
-                "visibility",
-                "focalLength",
-                "horizontalAperture",
-                "verticalAperture",
-                "horizontalApertureOffset",
-                "verticalApertureOffset",
-                "clippingRange",
-            }:
+            ) or path.name == "visibility" or path.name in LENS_ATTRIBUTES:
                 self._dirty = True
                 return
             if path.IsPrimPath() or path.name.startswith("xformOp"):
