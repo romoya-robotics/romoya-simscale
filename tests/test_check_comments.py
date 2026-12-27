@@ -101,6 +101,11 @@ def test_names_a_file_that_it_cannot_parse(repo: Path) -> None:
         ("new.toml", 'a = """\n# Title\n"""\n'),
         ("new.yml", "text: |\n  # Title\n  body\n"),
         ("new.yml", "- uses: actions/checkout@3d3c42e # v7.0.1\n"),
+        ("new.yml", "---\na: 1\n---\nb: 2\n"),
+        ("new.yml", "name: !custom a\n"),
+        ("new.yml", "x: 1  # yamllint disable-line rule:line-length\n"),
+        ("new.py", "import os  # isort: skip\n"),
+        ("new.py", "x = 1  # type: ignore[attr-defined, name-defined]\n"),
         ("new.md", "# Title\n"),
     ],
 )
@@ -117,3 +122,70 @@ def test_accepts_a_moved_or_deleted_comment(repo: Path) -> None:
     (repo / "old.yaml").unlink()
     result = check(repo)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "before", "after", "line"),
+    [
+        ("note.py", '"""\n# Title\n"""\n', "# Title\n", 1),
+        ("note.toml", 's = """\n# Title\n"""\n', "# Title\n", 1),
+        ("note.yml", "s: |\n  # Title\n", "s: null\n  # Title\n", 2),
+    ],
+)
+def test_reports_text_that_becomes_a_comment(
+    repo: Path, name: str, before: str, after: str, line: int
+) -> None:
+    (repo / name).write_text(before)
+    git(repo, "add", name)
+    git(repo, "commit", "-qm", "String value")
+    (repo / name).write_text(after)
+    result = check(repo)
+    assert result.returncode == 1
+    assert f"{name}:{line}: # Title" in result.stderr
+
+
+def test_copy_does_not_claim_a_retained_comment(repo: Path) -> None:
+    (repo / "copy.py").write_text(OLD_CODE)
+    (repo / "old.py").write_text("speed = 2  # Old reason.\n")
+    result = check(repo)
+    assert result.returncode == 1
+    assert "copy.py:1: # Old reason." in result.stderr
+    assert "old.py" not in result.stderr
+
+
+def test_reports_copy_inserted_before_the_original(repo: Path) -> None:
+    (repo / "old.py").write_text("mass = 1  # Old reason.\n" + OLD_CODE)
+    result = check(repo)
+    assert result.returncode == 1
+    assert "old.py:1: # Old reason." in result.stderr
+    assert "old.py:2:" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("settings.yaml", "uses: physics # v1\n"),
+        ("settings.yml", "uses: someone/tool@main # v2\n"),
+        ("new.py", "x = 1  # isort: whatever\n"),
+        ("new.py", "x = 1  # type: ignore[keep this small]\n"),
+        ("new.py", "x = 1  # pyright: ignore[keep this small]\n"),
+        ("new.py", "x = 1  # pyright: hello=world\n"),
+    ],
+)
+def test_rejects_fake_directives(repo: Path, name: str, text: str) -> None:
+    (repo / name).write_text(text)
+    result = check(repo)
+    assert result.returncode == 1
+    assert f"{name}:1: #" in result.stderr
+
+
+def test_reports_yaml_header_but_not_scalar_content(repo: Path) -> None:
+    (repo / "text.yml").write_text(
+        "text: >- # Heading\n  # Data\n---\nname: !custom a # End\n"
+    )
+    result = check(repo)
+    assert result.returncode == 1
+    assert "text.yml:1: # Heading" in result.stderr
+    assert "text.yml:3:" not in result.stderr
+    assert "# Data" not in result.stderr
+    assert "text.yml:4: # End" in result.stderr
