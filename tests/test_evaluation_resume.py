@@ -253,3 +253,61 @@ class TestResume:
             _run(self.out, [PAIR, OTHER])
         self.job.assert_called_once()
         assert not list(self.out.rglob("eval_metadata.json"))
+
+    @mark.parametrize("change", ["size", "mesh", "add", "remove"])
+    def test_asset_change(self, change: str) -> None:
+        asset = self.out / "pot"
+        mesh = asset / "meshes/pot.usd"
+        mesh.parent.mkdir(parents=True)
+        mesh.write_bytes(b"original")
+        size = asset / "asset_size.json"
+        size.write_text('{"size":{"z":1}}')
+        pair = Pair("pair", {"pot": str(asset)})
+        assert _run(self.out, [pair]) == 0
+        if change == "size":
+            size.write_text('{"size":{"z":2}}')
+        elif change == "mesh":
+            mesh.write_bytes(b"modified")
+        elif change == "add":
+            (asset / "texture.png").touch()
+        else:
+            mesh.unlink()
+        self.reject([OTHER, pair], "settings")
+
+    def test_asset_edit_during_worker(self) -> None:
+        asset = self.out / "pot"
+        asset.mkdir()
+        pair = Pair("pair", {"pot": str(asset)})
+        self.job.edit = lambda: (asset / "new.usd").touch()
+        with raises(ValueError, match="asset changed"):
+            _run(self.out, [pair, OTHER])
+        self.job.assert_called_once()
+        assert not self.result.exists()
+
+    def test_unchanged_pair_can_be_reused(self) -> None:
+        asset = self.out / "pot"
+        asset.mkdir()
+        pair = Pair("pair", {"pot": str(asset)})
+        assert _run(self.out, [OTHER]) == 0
+        (asset / "object.usd").touch()
+        self.job.reset_mock()
+        assert _run(self.out, [OTHER, pair], "--resume") == 0
+        self.job.assert_called_once()
+
+    def test_failed_summary(self) -> None:
+        def fail(path: Path, _text: str) -> None:
+            path.write_bytes(b"")
+            raise OSError("disk full")
+
+        assert _run(self.out, [PAIR]) == 0
+        summary = self.out / "evaluation_summary.json"
+        before = summary.read_bytes()
+        with (
+            patch.object(Path, "write_text", fail),
+            raises(OSError, match="disk full"),
+        ):
+            _run(self.out, [PAIR], "--resume")
+        assert summary.read_bytes() == before
+        self.job.assert_called_once()
+        assert _run(self.out, [PAIR], "--resume") == 0
+        assert summary.read_bytes() == before
