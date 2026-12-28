@@ -20,6 +20,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from typing import Any
+from zipimport import zipimporter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -29,6 +30,8 @@ from simscale.evaluation.protocol import episode_targets, result_checksum, summa
 from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
+type InputFiles = dict[Path, list[tuple[str, str]]]
+
 
 def _asset_category(value: str) -> tuple[str, str]:
     role, separator, category = value.partition("=")
@@ -37,11 +40,16 @@ def _asset_category(value: str) -> tuple[str, str]:
     return role, category
 
 
-def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path) -> set[Path]:
+def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path) -> InputFiles:
     roots = sys.path.copy()
     if roots[1:2] == [str(Path(__file__).resolve().parent)]:
         roots[1] = str(worker.parent)
-    paths: set[Path] = set()
+    paths: InputFiles = {}
+    for key in ("model_path", "checkpoint"):
+        if isinstance(value := config.get(key), str) and value:
+            root = Path(value).expanduser().absolute()
+            files = root.rglob("*") if root.is_dir() else (root,)
+            paths.update((path, []) for path in files if path.is_file())
     for module in (args.policy, config.get("model")):
         if not isinstance(module, str) or not module:
             continue
@@ -49,14 +57,10 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
         for part in module.partition(":")[0].split("."):
             if (spec := PathFinder.find_spec(part, search)) is None:
                 break
-            if spec.origin and Path(spec.origin).is_file():
-                paths.add(Path(spec.origin))
+            if spec.origin:
+                path = Path(spec.loader.archive if isinstance(spec.loader, zipimporter) else spec.origin)
+                paths.setdefault(path.absolute(), []).append((module, spec.origin))
             search = spec.submodule_search_locations or ()
-    for key in ("model_path", "checkpoint"):
-        if isinstance(value := config.get(key), str) and value:
-            root = Path(value).expanduser()
-            files = root.rglob("*") if root.is_dir() else (root,)
-            paths.update(path for path in files if path.is_file())
     return paths
 
 
@@ -65,7 +69,7 @@ def _version(path: Path) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _run_signature(args: argparse.Namespace, files: set[Path], policy_config: dict, task_overrides: dict) -> str:
+def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: dict, task_overrides: dict) -> str:
     excluded = {
         "asset_category", "assets_root", "devices", "dry_run", "output_root",
         "pairing", "policy_config", "resume", "task_overrides",
@@ -76,11 +80,10 @@ def _run_signature(args: argparse.Namespace, files: set[Path], policy_config: di
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings["signature_version"] = 2
-    settings["files"] = {}
-    for path in files:
+    settings.update(signature_version=3, files={})
+    for path, bindings in files.items():
         with path.open("rb") as stream:
-            settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest()
+            settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
     encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
 
@@ -235,9 +238,9 @@ def main() -> int:
     settings_digest = _run_signature(args, files, policy_config, task_overrides)
 
     def check_inputs() -> None:
-        current = _input_files(args, policy_config, worker).union(configs)
-        for path in current | versions.keys():
-            if path not in current or _version(path) != versions.get(path):
+        current = _input_files(args, policy_config, worker)
+        for path in current.keys() | versions.keys():
+            if current.get(path) != files.get(path) or _version(path) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
 
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()

@@ -480,11 +480,11 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 The evaluator checks every selected pair before starting workers or changing saved files. It skips completed pairs with matching results. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory. Missing or empty pair directories start fresh.
 
-Keep policy and model code, configuration, task overrides, and checkpoints unchanged until the run stops. The evaluator tracks local policy and model modules, their package initializers, and files under `checkpoint` or `model_path`. For standard Python imports, it follows the worker's search order. Each worker starts with an empty bytecode cache and disables automatic bytecode writes.
+Keep the import search path, policy and model code, configuration, task overrides, and checkpoints unchanged until the run stops. The evaluator records which local policy and model modules Python selects, including their package initializers. For ZIP imports, it records the selected member and hashes the entire archive. It also tracks files under `checkpoint` or `model_path`. Each worker starts with an empty bytecode cache and disables automatic bytecode writes.
 
-The evaluator hashes tracked code and checkpoints once per run. It checks file metadata and the list of checkpoint files before and after each worker. If a tracked input changes, that queue stops without publishing the affected result. Other workers may finish. Keep outputs outside checkpoint directories.
+The evaluator hashes each tracked file once per run. Before and after each worker, it checks module paths, file metadata, and the list of checkpoint files. If a tracked input changes, that queue stops without publishing the affected result. Other workers may finish. Keep outputs outside checkpoint directories.
 
-Use immutable versions for remote models. If you change other imported dependencies or use custom import hooks, choose a new output root. The evaluator cannot verify those changes.
+Keep other directories and ZIP archives on the import path unchanged during a run. Python can cache which modules they contain. Use immutable versions for remote models. If you change other imported dependencies or use custom import hooks, choose a new output root. The evaluator cannot verify those changes.
 
 A custom policy can set `n_action_steps` on the policy object. If you also set it in the configuration, the values must match. All pairs must use the same count.
 
