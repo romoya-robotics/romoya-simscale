@@ -14,7 +14,7 @@ from pytest import MonkeyPatch, fixture, mark, raises
 
 from scripts.eval import evaluate as cli
 from simscale.evaluation.assets import AssetSelection as Pair
-from simscale.evaluation.protocol import Episode, Evaluation
+from simscale.evaluation.protocol import Episode, Evaluation, result_checksum
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
 
 DURATIONS = (np.timedelta64(2, "ns"), np.timedelta64(2, "s"))
@@ -55,6 +55,7 @@ class TestResume:
                 timeout_steps=540,
                 n_action_steps=self.job(command, **options),
             )
+            self.job.written(output)
             return Mock(returncode=0)
 
         monkeypatch.setattr(cli.subprocess, "run", finish)
@@ -234,13 +235,85 @@ class TestResume:
                     sys.path.insert(0, str(archive / "alt"))
                 self.reject([self.pair], "settings")
 
+    def test_worker_local_policy(self) -> None:
+        launcher = self.out / "scripts/eval/evaluate.py"
+        policy = self.out / "simscale/evaluation/test_policy.py"
+        policy.parent.mkdir(parents=True)
+        policy.write_text("gain = 1")
+        with patch.object(cli, "__file__", str(launcher)):
+            assert _run(self.out, [self.pair]) == 0
+            policy.write_text("gain = 2")
+            self.reject([self.pair], "settings or inputs")
+
+    def test_linked_checkpoint_directory(self) -> None:
+        checkpoint = self.out / "checkpoint"
+        checkpoint.mkdir()
+        (checkpoint / "latest").symlink_to(self.asset)
+        config = self.out / "policy.json"
+        config.write_text(json.dumps({"checkpoint": str(checkpoint)}))
+        self.reject([self.pair], "latest", f"--policy-config={config}")
+
+    def test_balance_pending_pairs(self) -> None:
+        pairs = [Pair(f"pair{i}", self.pair.assets) for i in range(6)]
+        assert _run(self.out, pairs[::2], "--devices=0") == 0
+        self.job.reset_mock()
+        assert _run(self.out, pairs, "--devices=4,7", "--resume") == 0
+        devices = [
+            call.kwargs["env"]["CUDA_VISIBLE_DEVICES"]
+            for call in self.job.call_args_list
+        ]
+        assert len(devices) == 3 and set(devices) == {"4", "7"}
+
+    @mark.parametrize(
+        ("field", "wrong"),
+        [
+            ("n_episodes", 2),
+            ("timeout_steps", 1),
+            ("assets_instance_paths", {}),
+            ("model_path", "other"),
+        ],
+    )
+    def test_wrong_worker_result(self, field: str, wrong: object) -> None:
+        def change(output: Path) -> None:
+            saved = json.loads(output.read_text())
+            saved[field] = wrong
+            saved["result_sha256"] = result_checksum(saved)
+            output.write_text(json.dumps(saved))
+
+        self.job.written.side_effect = change
+        with raises(ValueError, match="result"):
+            _run(self.out, [self.pair])
+        assert not self.result.exists()
+        assert not (self.out / "evaluation_summary.json").exists()
+        self.job.written.side_effect = None
+        assert _run(self.out, [self.pair], "--resume") == 0
+
+    def test_unusable_worker_videos(self) -> None:
+        videos = self.result.parent / "videos"
+
+        def corrupt() -> None:
+            videos.mkdir()
+            (videos / "env_00000_episode_00001_success_20261201.mp4").touch()
+
+        for edit in (None, corrupt):
+            self.job.edit.side_effect = edit
+            with raises(ValueError, match="video"):
+                _run(self.out, [self.pair], "--record-video", "--resume")
+            assert not self.result.exists()
+            assert not (self.out / "evaluation_summary.json").exists()
+
     @mark.parametrize("damage", ["partial", "slot", "empty", "corrupt"])
     def test_recordings(self, damage: str) -> None:
+        videos = self.result.parent / "videos"
+
+        def record() -> None:
+            rec = Recorder(videos, environments=1, fps=30, camera="rgb")
+            rec.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
+            rec.finish(0, 1, success=True, q_score=None)
+
+        self.job.edit.side_effect = record
         assert _run(self.out, [self.pair], "--record-video") == 0
-        videos = self.out / self.pair.name / "videos"
-        rec = Recorder(videos, environments=1, fps=30, camera="rgb")
-        rec.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
-        clip = rec.finish(0, 1, success=True, q_score=None)
+        (clip,) = videos.glob("*.mp4")
         assert _run(self.out, [self.pair], "--record-video", "--resume") == 0
         self.job.assert_called_once()
         if damage == "partial":
