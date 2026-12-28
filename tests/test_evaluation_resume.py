@@ -3,10 +3,12 @@ import os
 import sys
 from contextlib import nullcontext
 from functools import partial
+from itertools import product
 from pathlib import Path
 from subprocess import CompletedProcess as Result
 from subprocess import check_call
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
@@ -40,8 +42,7 @@ def _run(root: Path, pairs: list[Pair], *args: str) -> int:
 def _finish(command: list[str], steps: int = 1, **_: object) -> Result[str]:
     output = Path(command[command.index("--output") + 1])
     asset = command[command.index("--asset") + 1].split("=", 1)[1]
-    episode = Episode(0, 1, True, None, 1)
-    Evaluation(17, 1, 1, (episode,)).save(
+    Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
         output,
         assets_instance_paths={"pot": asset},
         model_path=None,
@@ -51,40 +52,31 @@ def _finish(command: list[str], steps: int = 1, **_: object) -> Result[str]:
     return Result(command, 0)
 
 
-def _snapshot(root: Path) -> dict[Path, bytes | None]:
-    return {
-        path: path.read_bytes() if path.is_file() else None
-        for path in root.rglob("*")
-    }
-
-
 def _reject(
     root: Path, worker: Mock, pairs: list[Pair], error: str, *args: str
 ) -> None:
+    def snapshot() -> dict[Path, bytes | None]:
+        paths = root.rglob("*")
+        return {p: p.read_bytes() if p.is_file() else None for p in paths}
+
     worker.reset_mock()
-    before = _snapshot(root)
+    before = snapshot()
     with pytest.raises(ValueError, match=error):
         _run(root, pairs, "--resume", *args)
     worker.assert_not_called()
-    assert _snapshot(root) == before
+    assert snapshot() == before
 
 
 @pytest.mark.parametrize("devices", ["0", "0,1", "cpu"])
-@pytest.mark.parametrize("first", [True, False])
-@pytest.mark.parametrize("prior", [True, False])
-@pytest.mark.parametrize("completed", [True, False])
+@pytest.mark.parametrize("case", list(product((True, False), repeat=3)))
 def test_resume_mode(
-    tmp_path: Path,
-    worker: Mock,
-    devices: str,
-    first: bool,
-    prior: bool,
-    completed: bool,
+    tmp_path: Path, worker: Mock, devices: str, case: tuple[bool, bool, bool]
 ) -> None:
+    first, prior, completed = case
     mode = f"--devices={devices}"
-    previous = "gpu" if devices == "cpu" else "cpu"
-    initial = "--devices=0" if devices == "cpu" else "--devices= cpu "
-    retry = "--devices=1,2" if devices == "cpu" else "--devices=cpu"
+    gpu = ("gpu", "--devices=0", "--devices=1,2")
+    cpu = ("cpu", "--devices= cpu ", "--devices=cpu")
+    previous, initial, retry = gpu if devices == "cpu" else cpu
     if prior:
         worker.side_effect = InterruptedError
         with pytest.raises(InterruptedError):
@@ -209,6 +201,19 @@ def test_resume_checks_weights(
     weights.write_bytes(b"old")
     with pytest.raises(InterruptedError):
         _run(tmp_path, [PAIR], flag, "--resume")
+
+
+def test_zip_import(tmp_path: Path, worker: Mock) -> None:
+    archive = tmp_path / "policy.zip"
+    for gain in (1, 2):
+        with ZipFile(archive, "w") as policy:
+            policy.writestr("test_policy.py", f"gain = {gain}")
+            policy.writestr("alt/test_policy.py", "gain = 3")
+        with patch.object(sys, "path", [str(archive), *sys.path]):
+            if gain == 1:
+                assert _run(tmp_path, [PAIR]) == 0
+                sys.path.insert(0, str(archive / "alt"))
+            _reject(tmp_path, worker, [PAIR], "settings")
 
 
 @pytest.mark.parametrize("damage", ["partial", "slot", "empty", "corrupt"])

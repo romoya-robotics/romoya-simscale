@@ -26,16 +26,12 @@ def validate_episode_videos(directory: Path, targets: tuple[int, ...]) -> None:
     """Require one finalized, readable clip for each assigned episode."""
     import av
 
-    pending = {
-        f"env_{slot:05d}_episode_{index:05d}"
-        for slot, count in enumerate(targets)
-        for index in range(1, count + 1)
-    }
+    pending = {f"env_{slot:05d}_episode_{index:05d}"
+               for slot, count in enumerate(targets) for index in range(1, count + 1)}
+    name = re.compile(r"(env_[0-9]+_episode_[0-9]+)_(?:success|failure)_"
+                      r"[0-9]{8}(?:_reward(?:[0-9]{3,}|-[0-9]{2,}))?\.mp4")
     for path in directory.glob("*.mp4"):
-        match = re.fullmatch(
-            r"(env_[0-9]+_episode_[0-9]+)_(?:success|failure)_"
-            r"[0-9]{8}(?:_reward(?:[0-9]{3,}|-[0-9]{2,}))?\.mp4", path.name,
-        )
+        match = name.fullmatch(path.name)
         if not match or match[1] not in pending or not path.is_file():
             raise ValueError(f"Unexpected episode video: {path}")
         try:

@@ -95,11 +95,9 @@ def _read_result(output: Path, expected_steps: int | None) -> dict[str, Any]:
     if missing := {"assets_instance_paths", "model_path", "success_rate", "q_score"} - result.keys():
         raise ValueError(f"Missing {sorted(missing)} in {output}")
     for key in ("n_episodes", "n_action_steps", "timeout_steps"):
-        value = result.get(key)
-        if type(value) is not int or value <= 0:
+        if type(value := result.get(key)) is not int or value <= 0:
             raise ValueError(f"Invalid {key} in {output}: {value!r}")
-    rate = result["success_rate"]
-    if type(rate) not in (int, float) or not 0 <= rate <= 1:
+    if type(rate := result["success_rate"]) not in (int, float) or not 0 <= rate <= 1:
         raise ValueError(f"Invalid success_rate in {output}: {rate!r}")
     score = result["q_score"]
     if score is not None and (type(score) not in (int, float) or not math.isfinite(score)):
@@ -260,8 +258,7 @@ def main() -> int:
             stored = signature_file.read_text().strip() if signature_file.is_file() else ""
             previous = stored.rpartition(":")[0] or "unknown"
             if previous != physics_mode:
-                raise ValueError(f"Cannot resume {output.parent}: saved physics mode is {previous}, "
-                                 f"requested {physics_mode}. Choose a new output root.")
+                raise ValueError(f"{output.parent}: saved physics mode is {previous}, requested {physics_mode}. Use a new output root.")
             if stored != signature:
                 raise ValueError(f"Evaluation has different run settings: {output.parent}. Choose a new output root.")
             if output.exists():
@@ -287,12 +284,11 @@ def main() -> int:
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
             signature_file.write_text(signature + "\n")
             environment = os.environ.copy()
-            environment["PYTHONDONTWRITEBYTECODE"] = "1"
             if device != "cpu":
                 environment["CUDA_VISIBLE_DEVICES"] = device
             command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
             with TemporaryDirectory(dir=output.parent) as directory, (output.parent / "worker.log").open("w") as log:
-                environment["PYTHONPYCACHEPREFIX"] = directory
+                environment.update(PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
                 staged = Path(directory) / output.name
                 command[command.index("--output") + 1] = str(staged)
                 execution = subprocess.run(command, env=environment, stdout=log,
