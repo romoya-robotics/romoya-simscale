@@ -1,15 +1,17 @@
 import json
+import os
 import sys
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
-from subprocess import CompletedProcess, check_call
+from subprocess import CompletedProcess as Result
+from subprocess import check_call
 from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 
-from scripts.eval import evaluate
+from scripts.eval import evaluate as cli
 from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation
 from simscale.evaluation.video import EpisodeVideoRecorder
@@ -19,26 +21,23 @@ OTHER = Pair("other", {"pot": str(Path("other").resolve())})
 
 
 @pytest.fixture
-def worker(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    worker = Mock(side_effect=_finish)
-    monkeypatch.setattr(evaluate.subprocess, "run", worker)
-    return worker
+def worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mock:
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    run = Mock(side_effect=_finish)
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    return run
 
 
 def _run(root: Path, pairs: list[Pair], *args: str) -> int:
     argv = ["evaluate", "--task=PutPotOnCooktop-v0", "--policy=test_policy:p"]
     argv += ["--episodes=1", "--num-envs=1", "--seed=17", "--devices=cpu"]
     argv += [f"--output-root={root}", *args]
-    discover = patch.object(
-        evaluate, "discover_asset_selections", return_value=pairs
-    )
-    with patch.object(sys, "argv", argv), discover:
-        return evaluate.main()
+    find = patch.object(cli, "discover_asset_selections", return_value=pairs)
+    with patch.object(sys, "argv", argv), find:
+        return cli.main()
 
 
-def _finish(
-    command: list[str], *, steps: int = 1, **_kwargs: object
-) -> CompletedProcess[str]:
+def _finish(command: list[str], steps: int = 1, **_: object) -> Result[str]:
     output = Path(command[command.index("--output") + 1])
     asset = command[command.index("--asset") + 1].split("=", 1)[1]
     episode = Episode(0, 1, True, None, 1)
@@ -49,7 +48,7 @@ def _finish(
         timeout_steps=540,
         n_action_steps=steps,
     )
-    return CompletedProcess(command, 0)
+    return Result(command, 0)
 
 
 def _snapshot(root: Path) -> dict[Path, bytes | None]:
@@ -83,6 +82,7 @@ def test_resume_mode(
     completed: bool,
 ) -> None:
     mode = f"--devices={devices}"
+    previous = "gpu" if devices == "cpu" else "cpu"
     initial = "--devices=0" if devices == "cpu" else "--devices= cpu "
     retry = "--devices=1,2" if devices == "cpu" else "--devices=cpu"
     if prior:
@@ -97,7 +97,6 @@ def test_resume_mode(
     with outcome:
         assert _run(tmp_path, [PAIR], initial) == 0
     pairs = [PAIR, OTHER] if first else [OTHER, PAIR]
-    previous = "gpu" if devices == "cpu" else "cpu"
     _reject(tmp_path, worker, pairs, f"saved physics mode is {previous}", mode)
     with outcome:
         assert _run(tmp_path, [PAIR], retry, "--resume") == 0
@@ -150,8 +149,7 @@ def test_device_and_steps(tmp_path: Path, worker: Mock, steps: int) -> None:
     assert _run(tmp_path, [PAIR], "--devices=0") == 0
     (tmp_path / OTHER.name).mkdir()
     worker.reset_mock()
-    pairs = [PAIR, OTHER]
-    assert _run(tmp_path, pairs, "--devices=4,7", "--resume") == 0
+    assert _run(tmp_path, [PAIR, OTHER], "--devices=4,7", "--resume") == 0
     worker.assert_called_once()
     assert worker.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "7"
     summary = json.loads((tmp_path / "evaluation_summary.json").read_text())
@@ -182,6 +180,7 @@ def test_resume_checks_weights(
     worker.side_effect = InterruptedError
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
     folder = tmp_path / "model"
     folder.mkdir()
     weights = folder / "latest"
@@ -190,14 +189,21 @@ def test_resume_checks_weights(
     settings = {key: str(weights)}
     if key == "directory":
         settings = {"checkpoint": str(folder), "model_path": "model-id"}
-        (folder / "model.py").write_text("offset = 0")
+        source = folder / "model.py"
+        source.write_text("offset = 0")
+        os.utime(source, (1, 1))
+        check_call([sys.executable, "-m", "py_compile", source])
+        source.write_text("offset = 1")
+        os.utime(source, (1, 1))
+        (folder / "fresh.py").touch()
     config.write_text(json.dumps(settings))
     flag = f"--policy-config={config}"
     with pytest.raises(InterruptedError):
         _run(tmp_path, [PAIR], flag)
     if key == "directory":
         env = worker.call_args.kwargs["env"]
-        check_call([sys.executable, "-c", "import model"], cwd=folder, env=env)
+        code = "import fresh, model; assert model.offset == 1"
+        check_call([sys.executable, "-c", code], cwd=folder, env=env)
     weights.write_bytes(b"new")
     _reject(tmp_path, worker, [PAIR], "settings", flag)
     weights.write_bytes(b"old")
@@ -209,11 +215,9 @@ def test_resume_checks_weights(
 def test_recordings(tmp_path: Path, worker: Mock, damage: str) -> None:
     assert _run(tmp_path, [PAIR], "--record-video") == 0
     videos = tmp_path / PAIR.name / "videos"
-    recorder = EpisodeVideoRecorder(
-        videos, environments=1, fps=30, camera="rgb"
-    )
-    recorder.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
-    clip = recorder.finish(0, 1, success=True, q_score=None)
+    rec = EpisodeVideoRecorder(videos, environments=1, fps=30, camera="rgb")
+    rec.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
+    clip = rec.finish(0, 1, success=True, q_score=None)
     worker.reset_mock()
     assert _run(tmp_path, [PAIR], "--record-video", "--resume") == 0
     worker.assert_not_called()
@@ -236,14 +240,14 @@ def test_swapped_result(tmp_path: Path, worker: Mock) -> None:
     _reject(tmp_path, worker, [OTHER, PAIR], "result")
 
 
-def test_policy_edit_during_rollout(
-    tmp_path: Path, worker: Mock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
-    source = tmp_path / "test_policy.py"
+@pytest.mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py"])
+def test_live_edit(tmp_path: Path, worker: Mock, file: str) -> None:
+    (tmp_path / "test_policy.py").touch()
+    source = tmp_path / file
+    source.parent.mkdir(exist_ok=True)
     source.write_text("gain = 1")
 
-    def change(command: list[str], **_kwargs: object) -> CompletedProcess[str]:
+    def change(command: list[str], **_: object) -> Result[str]:
         source.write_text("gain = 2")
         return _finish(command)
 
