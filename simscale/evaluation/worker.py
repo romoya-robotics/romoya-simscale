@@ -122,7 +122,7 @@ def main() -> int:
         policy = None
         recorder = None
         try:
-            policy = _factory(args.policy)(env=env, assets=assets, config=policy_config)
+            policy = _factory(args.policy)(env=env, assets=assets.copy(), config=policy_config.copy())
             act = policy.act if hasattr(policy, "act") else policy
             if not callable(act):
                 raise TypeError("Policy factory must return a callable or an object with act(observations)")
@@ -167,8 +167,7 @@ def main() -> int:
             model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
             if model_path is not None and not isinstance(model_path, str):
                 raise TypeError("model_path or checkpoint in policy config must be a string")
-            n_action_steps = int(getattr(policy, "n_action_steps",
-                                         policy_config.get("n_action_steps", 1)))
+            n_action_steps = getattr(policy, "n_action_steps", policy_config.get("n_action_steps", 1))
             result.save(
                 args.output, assets_instance_paths=assets, model_path=model_path,
                 timeout_steps=args.timeout_steps, n_action_steps=n_action_steps,

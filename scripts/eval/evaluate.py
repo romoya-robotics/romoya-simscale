@@ -14,6 +14,7 @@ from hashlib import file_digest, sha256
 from importlib.machinery import PathFinder
 import json
 import math
+from operator import attrgetter
 import os
 from pathlib import Path
 import subprocess
@@ -31,6 +32,7 @@ from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
 type InputFiles = dict[Path, list[tuple[str, str]]]
+_file_version = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
 
 def _asset_category(value: str) -> tuple[str, str]:
@@ -62,11 +64,6 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
                 paths.setdefault(path.absolute(), []).append((module, spec.origin))
             search = spec.submodule_search_locations or ()
     return paths
-
-
-def _version(path: Path) -> tuple[int, ...]:
-    info = path.stat()
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: dict, task_overrides: dict) -> str:
@@ -224,7 +221,7 @@ def main() -> int:
             print(" ".join(command))
         return 0
 
-    configs = {p: _version(p) for p in (args.policy_config, args.task_overrides) if p}
+    configs = {p: _file_version(p.stat()) for p in (args.policy_config, args.task_overrides) if p}
     policy_config = json.loads(args.policy_config.read_text()) if args.policy_config else {}
     task_overrides = json.loads(args.task_overrides.read_text()) if args.task_overrides else {}
     if not isinstance(policy_config, dict):
@@ -232,15 +229,17 @@ def main() -> int:
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
-    expected_steps = int(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
+    expected_steps = policy_config.get("n_action_steps")
+    if "n_action_steps" in policy_config and (type(expected_steps) is not int or expected_steps <= 0):
+        raise ValueError(f"n_action_steps must be a positive integer, got {expected_steps!r}")
     files = _input_files(args, policy_config, worker)
-    versions = {path: _version(path) for path in files} | configs
+    versions = {path: _file_version(path.stat()) for path in files} | configs
     settings_digest = _run_signature(args, files, policy_config, task_overrides)
 
     def check_inputs() -> None:
         current = _input_files(args, policy_config, worker)
         for path in current.keys() | versions.keys():
-            if current.get(path) != files.get(path) or _version(path) != versions.get(path):
+            if current.get(path) != files.get(path) or _file_version(path.stat()) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
 
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()

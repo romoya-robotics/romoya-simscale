@@ -1,5 +1,4 @@
 import json
-import os
 import sys
 from contextlib import nullcontext
 from functools import partial
@@ -127,9 +126,8 @@ def test_invalid_result_blocks_other_workers(
     assert _run(tmp_path, [PAIR]) == 0
     output = tmp_path / PAIR.name / "eval_metadata.json"
     metadata = json.loads(output.read_text())
-    if invalid is None:
-        del metadata[field]
-    else:
+    metadata.pop(field)
+    if invalid is not None:
         metadata[field] = invalid
     output.write_text(json.dumps(metadata))
     _reject(tmp_path, worker, [OTHER, PAIR], error)
@@ -149,12 +147,20 @@ def test_device_and_steps(tmp_path: Path, worker: Mock, steps: int) -> None:
     assert summary["n_total_episodes"] == len(summary["results"]) == 2
 
 
-def test_mixed_action_counts(tmp_path: Path, worker: Mock) -> None:
-    for steps, pair in enumerate([PAIR, OTHER], start=1):
-        worker.side_effect = partial(_finish, steps=steps)
-        assert _run(tmp_path, [pair]) == 0
-    fresh = Pair("fresh", {"pot": "pot3"})
-    _reject(tmp_path, worker, [fresh, PAIR, OTHER], "does not match")
+@pytest.mark.parametrize("swap", [True, False])
+def test_mixed_results(tmp_path: Path, worker: Mock, swap: bool) -> None:
+    assert _run(tmp_path, [PAIR]) == 0
+    worker.side_effect = partial(_finish, steps=2)
+    if swap:
+        other = tmp_path / "other-run"
+        assert _run(other, [PAIR], "--devices=0") == 0
+        result = Path(PAIR.name, "eval_metadata.json")
+        (tmp_path / result).write_bytes((other / result).read_bytes())
+        _reject(tmp_path, worker, [OTHER, PAIR], "result")
+    else:
+        assert _run(tmp_path, [OTHER]) == 0
+        fresh = Pair("fresh", {"pot": "pot3"})
+        _reject(tmp_path, worker, [fresh, PAIR, OTHER], "does not match")
 
 
 def test_duplicate_output(tmp_path: Path, worker: Mock) -> None:
@@ -166,13 +172,12 @@ def test_duplicate_output(tmp_path: Path, worker: Mock) -> None:
 
 
 @pytest.mark.parametrize("key", ["checkpoint", "model_path", "directory"])
-def test_resume_checks_weights(
+def test_policy_config(
     tmp_path: Path, worker: Mock, key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     worker.side_effect = InterruptedError
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
-    monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
     folder = tmp_path / "model"
     folder.mkdir()
     weights = folder / "latest"
@@ -183,13 +188,14 @@ def test_resume_checks_weights(
         settings = {"checkpoint": str(folder), "model_path": "model-id"}
         source = folder / "model.py"
         source.write_text("offset = 0")
-        os.utime(source, (1, 1))
-        check_call([sys.executable, "-m", "py_compile", source])
+        mode = "--invalidation-mode=unchecked-hash"
+        check_call([sys.executable, "-m", "compileall", "-q", mode, source])
         source.write_text("offset = 1")
-        os.utime(source, (1, 1))
         (folder / "fresh.py").touch()
-    config.write_text(json.dumps(settings))
     flag = f"--policy-config={config}"
+    config.write_text(json.dumps(settings | {"n_action_steps": 2.9}))
+    _reject(tmp_path, worker, [PAIR], "n_action_steps", flag)
+    config.write_text(json.dumps(settings))
     with pytest.raises(InterruptedError):
         _run(tmp_path, [PAIR], flag)
     if key == "directory":
@@ -233,16 +239,6 @@ def test_recordings(tmp_path: Path, worker: Mock, damage: str) -> None:
     else:
         clip.write_bytes(b"" if damage == "empty" else b"invalid")
     _reject(tmp_path, worker, [PAIR], "video", "--record-video")
-
-
-def test_swapped_result(tmp_path: Path, worker: Mock) -> None:
-    other = tmp_path / "other-run"
-    assert _run(tmp_path, [PAIR]) == 0
-    worker.side_effect = partial(_finish, steps=2)
-    assert _run(other, [PAIR], "--devices=0") == 0
-    result = Path(PAIR.name, "eval_metadata.json")
-    (tmp_path / result).write_bytes((other / result).read_bytes())
-    _reject(tmp_path, worker, [OTHER, PAIR], "result")
 
 
 @pytest.mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py"])

@@ -486,7 +486,7 @@ The evaluator hashes each tracked file once per run. Before and after each worke
 
 Keep other directories and ZIP archives on the import path unchanged during a run. Python can cache which modules they contain. Use immutable versions for remote models. If you change other imported dependencies or use custom import hooks, choose a new output root. The evaluator cannot verify those changes.
 
-A custom policy can set `n_action_steps` on the policy object. If you also set it in the configuration, the values must match. All pairs must use the same count.
+Use a positive integer for `n_action_steps`. A custom policy can set this count on the policy object. If you also set it in the configuration, the values must match. All pairs must use the same count. The worker passes copies of the asset and configuration dictionaries to the policy factory. Removing a key inside the factory leaves the original checkpoint and asset paths in the saved result.
 
 Each completed `eval_metadata.json` includes the pair's `run_signature` and a `result_sha256` checksum that covers the signature and the result. Resume verifies the checksum and compares the signature with both the requested run and `.eval_run_signature`. Use a new `--output-root` for runs from earlier versions, or if you change the weights, module paths, or physics mode.
 
