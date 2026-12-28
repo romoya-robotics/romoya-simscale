@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
 from simscale.evaluation.assets import discover_asset_selections, task_roles
-from simscale.evaluation.protocol import episode_targets, result_checksum, summarize_results
+from simscale.evaluation.protocol import action_steps, episode_targets, result_checksum, summarize_results
 from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
@@ -58,8 +58,11 @@ def _directory_files(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
 
 
 def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path) -> InputFiles:
-    launcher = str(Path(__file__).resolve().parent)
-    roots = [str(worker.parent) if i == 1 and p == launcher else p for i, p in enumerate(sys.path)]
+    roots = [str(worker.parents[2])]
+    if not os.environ.get("PYTHONSAFEPATH"):
+        roots.append(str(worker.parent))
+    inherited = sys.path[2:] if __name__ == "__main__" and not sys.flags.safe_path else sys.path
+    roots.extend(inherited)
     paths: InputFiles = {}
     for key in ("model_path", "checkpoint"):
         if isinstance(value := config.get(key), str) and value:
@@ -101,7 +104,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     return sha256(encoded.encode()).hexdigest()
 
 
-def _read_result(output: Path, expected_steps: int | None) -> dict[str, Any]:
+def _read_result(output: Path) -> dict[str, Any]:
     try:
         result = json.loads(output.read_text())
     except json.JSONDecodeError as exc:
@@ -119,8 +122,6 @@ def _read_result(output: Path, expected_steps: int | None) -> dict[str, Any]:
         raise ValueError(f"Invalid q_score in {output}: {score!r}")
     if result.get("result_sha256") != result_checksum(result):
         raise ValueError(f"Invalid result checksum in {output}")
-    if expected_steps is not None and result["n_action_steps"] != expected_steps:
-        raise ValueError(f"n_action_steps {result['n_action_steps']} does not match {expected_steps} in {output}")
     return result
 
 
@@ -231,7 +232,8 @@ def main() -> int:
 
     if args.dry_run:
         for index, (pair, output, command) in enumerate(records):
-            print(f"{pair.name}: device={devices[index % len(devices)]} "
+            device = "pending resume checks" if args.resume else devices[index % len(devices)]
+            print(f"{pair.name}: device={device} "
                   f"assets={pair.assets} output={output}")
             print(" ".join(command))
         return 0
@@ -244,9 +246,7 @@ def main() -> int:
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
-    expected_steps = policy_config.get("n_action_steps")
-    if "n_action_steps" in policy_config and (type(expected_steps) is not int or expected_steps <= 0):
-        raise ValueError(f"n_action_steps must be a positive integer, got {expected_steps!r}")
+    expected_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
     files = _input_files(args, policy_config, worker)
     versions = {path: _file_version(path.stat()) for path in files} | configs
     settings_digest = _run_signature(args, files, policy_config, task_overrides)
@@ -276,11 +276,38 @@ def main() -> int:
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
 
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
-    type Job = tuple[Path, list[str], Path, str]
+    type Job = tuple[Path, list[str], dict[str, str], str]
+
+    def checked_result(job: Job, *, staged: Path | None = None) -> dict[str, Any]:
+        output, _, assets, signature = job
+        path = staged or output
+        saved = _read_result(path)
+        expected: dict[str, object] = {
+            "n_episodes": args.episodes,
+            "assets_instance_paths": assets,
+            "model_path": expected_model_path,
+            "timeout_steps": args.timeout_steps,
+        }
+        if staged is None or "run_signature" in saved:
+            expected["run_signature"] = signature
+        for field, value in expected.items():
+            if saved.get(field) != value:
+                raise ValueError(f"Evaluation result {field}={saved.get(field)!r} does not match {value!r} in {path}")
+        if targets:
+            validate_episode_videos(output.parent / "videos", targets)
+        return saved
+
+    def result_steps(saved: dict[str, Any], output: Path) -> int:
+        steps = saved["n_action_steps"]
+        if expected_steps is not None and steps != expected_steps:
+            raise ValueError(f"n_action_steps {steps} does not match {expected_steps} in {output}")
+        return steps
+
     queues: list[list[Job]] = [[] for _ in devices]
     asset_roots: dict[Path, set[Path]] = {}
     completed: dict[Path, tuple[dict[str, Any], float]] = {}
     publication_lock = Lock()
+    next_queue: int | None = None
     physics_mode = "cpu" if devices == ["cpu"] else "gpu"
     for index, (pair, output, command) in enumerate(records):
         if output in asset_roots:
@@ -291,6 +318,7 @@ def main() -> int:
         content = {role: digests[root] for role, root in instances.items()}
         encoded = json.dumps([settings_digest, assets, content], sort_keys=True)
         signature = f"{physics_mode}:{sha256(encoded.encode()).hexdigest()}"
+        job: Job = (output, command, assets, signature)
         signature_file = output.parent / ".eval_run_signature"
         if output.parent.exists() and any(output.parent.iterdir()):
             if not args.resume:
@@ -301,23 +329,20 @@ def main() -> int:
             if stored != signature:
                 raise ValueError(f"Evaluation has different run settings or inputs: {output.parent}. Choose a new output root.")
             if output.exists():
-                saved = _read_result(output, expected_steps)
-                if (saved.get("n_episodes") != args.episodes
-                    or saved.get("assets_instance_paths") != assets
-                    or saved.get("model_path") != expected_model_path
-                    or saved.get("timeout_steps") != args.timeout_steps
-                    or saved.get("run_signature") != signature):
-                    raise ValueError(f"Existing result does not match this run: {output}")
+                saved = checked_result(job)
+                expected_steps = result_steps(saved, output)
                 completed[output] = saved, output.stat().st_mtime
-                expected_steps = saved["n_action_steps"]
-                if targets:
-                    validate_episode_videos(output.parent / "videos", targets)
                 continue
-        queues[index % len(devices)].append((output, command, signature_file, signature))
+        if next_queue is None:
+            next_queue = index % len(devices)
+        queues[next_queue].append(job)
+        next_queue = (next_queue + 1) % len(devices)
 
     def run_queue(device: str, jobs: list[Job]) -> None:
         nonlocal expected_steps
-        for output, command, signature_file, signature in jobs:
+        for job in jobs:
+            output, command, _, signature = job
+            signature_file = output.parent / ".eval_run_signature"
             check_inputs(asset_roots[output])
             output.parent.mkdir(parents=True, exist_ok=True)
             if any(output.parent.iterdir()) and (not signature_file.is_file() or output.exists()):
@@ -352,15 +377,16 @@ def main() -> int:
                     raise RuntimeError(f"{output.parent.name} failed on {device}. See {log.name}")
                 if not staged.is_file():
                     raise RuntimeError(f"{output.parent.name} exited without writing {output}")
+                saved = checked_result(job, staged=staged)
                 check_inputs(asset_roots[output])
                 with publication_lock:
-                    saved = _read_result(staged, expected_steps)
+                    steps = result_steps(saved, output)
                     saved["run_signature"] = signature
                     saved["result_sha256"] = result_checksum(saved)
                     staged.write_text(json.dumps(saved, indent=2) + "\n")
                     modified = staged.stat().st_mtime
                     staged.replace(output)
-                    expected_steps = saved["n_action_steps"]
+                    expected_steps = steps
                     completed[output] = saved, modified
                 print(f"[evaluation] Published {output}", file=log)
 

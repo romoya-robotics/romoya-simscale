@@ -93,10 +93,11 @@ def main() -> int:
         import numpy as np
         import torch
 
-        from simscale.evaluation.protocol import episode_targets, evaluate
+        from simscale.evaluation.protocol import action_steps, episode_targets, evaluate
         from simscale.evaluation.observations import downsample_policy_rgb
         from simscale.utils.task_creation import create_task_environment
 
+        configured_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
         random.seed(args.seed)
         np.random.seed(args.seed)
         torch.manual_seed(args.seed)
@@ -123,6 +124,7 @@ def main() -> int:
         recorder = None
         try:
             policy = _factory(args.policy)(env=env, assets=assets.copy(), config=policy_config.copy())
+            steps = action_steps(getattr(policy, "n_action_steps", configured_steps or 1), expected=configured_steps)
             act = policy.act if hasattr(policy, "act") else policy
             if not callable(act):
                 raise TypeError("Policy factory must return a callable or an object with act(observations)")
@@ -167,7 +169,7 @@ def main() -> int:
             model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
             if model_path is not None and not isinstance(model_path, str):
                 raise TypeError("model_path or checkpoint in policy config must be a string")
-            n_action_steps = getattr(policy, "n_action_steps", policy_config.get("n_action_steps", 1))
+            n_action_steps = action_steps(getattr(policy, "n_action_steps", configured_steps or 1), expected=steps)
             result.save(
                 args.output, assets_instance_paths=assets, model_path=model_path,
                 timeout_steps=args.timeout_steps, n_action_steps=n_action_steps,

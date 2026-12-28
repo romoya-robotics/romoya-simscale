@@ -15,7 +15,7 @@ def _simulation_args(parser: ArgumentParser) -> None:
 
 @pytest.mark.parametrize("count", [0, True, 1.0, 2])
 def test_invalid_count_stops_before_rollout(
-    tmp_path: Path, count: object
+    tmp_path: Path, count: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launcher = Mock(add_simulation_args=_simulation_args)
     environment = Mock()
@@ -44,8 +44,11 @@ def test_invalid_count_stops_before_rollout(
         "--seed=17",
         "--device=cpu",
     ]
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
     with (
-        patch.dict(sys.modules, modules),
+        patch("random.seed"),
+        patch("numpy.random.seed"),
         patch.object(sys, "argv", argv),
         patch.object(sys, "path", sys.path.copy()),
         pytest.raises(ValueError, match="n_action_steps"),

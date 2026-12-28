@@ -23,6 +23,17 @@ class Policy(Protocol):
     def __call__(self, observations: Any) -> Any: ...
 
 
+def action_steps(value: int | np.integer[Any], *, expected: int | None = None) -> int:
+    """Normalize the policy's action count and enforce any agreed count."""
+    if isinstance(value, np.integer) and value.dtype.kind in ("i", "u"):
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"n_action_steps must be a positive integer, got {value!r}")
+    if expected is not None and value != expected:
+        raise ValueError(f"n_action_steps {value} does not match {expected}")
+    return value
+
+
 @dataclass(frozen=True)
 class Episode:
     """Outcome and action count for one completed vector-environment episode."""
@@ -59,10 +70,7 @@ class Evaluation:
         model_path: str | None, timeout_steps: int, n_action_steps: int | np.integer[Any],
     ) -> None:
         """Write the per-asset rollout result without replacing an existing file."""
-        if isinstance(n_action_steps, np.integer) and n_action_steps.dtype.kind in ("i", "u"):
-            n_action_steps = int(n_action_steps)
-        if type(n_action_steps) is not int or n_action_steps <= 0:
-            raise ValueError(f"n_action_steps must be a positive integer, got {n_action_steps!r}")
+        n_action_steps = action_steps(n_action_steps)
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
