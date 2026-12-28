@@ -307,9 +307,10 @@ def main() -> int:
                     saved["run_signature"] = signature
                     saved["result_sha256"] = result_checksum(saved)
                     staged.write_text(json.dumps(saved, indent=2) + "\n")
+                    modified = staged.stat().st_mtime
                     staged.replace(output)
-                    completed[output] = saved, output.stat().st_mtime
                     expected_steps = saved["n_action_steps"]
+                    completed[output] = saved, modified
                 print(f"[evaluation] Published {output}", file=log)
 
     check_inputs()
