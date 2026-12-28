@@ -53,14 +53,14 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
             paths.update((path, []) for path in files if path.is_file())
     modules = (args.policy, config.get("model"))
     for module in (m for m in modules if isinstance(m, str) and m):
-        search = roots
+        search = list(dict.fromkeys(roots))
         for part in module.partition(":")[0].split("."):
-            if (spec := PathFinder.find_spec(part, search)) is None:
-                break
-            if spec.origin:
-                path = Path(getattr(spec.loader, "archive", spec.origin))
-                paths.setdefault(path.absolute(), []).append((module, spec.origin))
-            search = spec.submodule_search_locations or ()
+            specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
+            for rank, spec in enumerate(specs):
+                if spec.origin:
+                    path = Path(getattr(spec.loader, "archive", spec.origin))
+                    paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
+            search = [loc for spec in specs for loc in spec.submodule_search_locations or ()]
     return paths
 
 
