@@ -295,8 +295,12 @@ def main() -> int:
                         f"Interrupted evaluation has different run settings: {output.parent}. "
                         "Choose a new output root."
                     )
+            else:
+                with TemporaryDirectory(dir=args.output_root) as directory:
+                    pending = Path(directory) / signature_file.name
+                    pending.write_text(signature + "\n")
+                    pending.rename(signature_file)
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
-            signature_file.write_text(signature + "\n")
             environment = os.environ.copy()
             if device != "cpu":
                 environment["CUDA_VISIBLE_DEVICES"] = device

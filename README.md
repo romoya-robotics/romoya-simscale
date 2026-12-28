@@ -478,7 +478,9 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Resuming evaluation.** Once the run has stopped, pass `--resume` with the same output root, policy, seed, task settings, rollout settings, and physics mode. You can change GPU IDs or the number of GPUs.
 
-The evaluator checks every selected pair before starting workers or changing saved files. It skips completed pairs with matching results. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory. Missing or empty pair directories start fresh.
+The evaluator checks every selected pair before starting workers or changing saved files. It skips completed pairs with matching results. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory.
+
+Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
 Keep the import search path, policy and model code, configuration, task overrides, and checkpoints unchanged until the run stops. The evaluator tracks matching policy and model files and package initializers in Python’s search order. This includes packages split across search directories with `pkgutil.extend_path`. A change to a matching file can invalidate a run even when another file takes precedence. For ZIP imports, the evaluator records matching members and hashes the entire archive. It also tracks files under `checkpoint` or `model_path`. Each worker starts with an empty bytecode cache and disables automatic bytecode writes.
 
