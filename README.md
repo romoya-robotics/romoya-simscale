@@ -480,7 +480,9 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 The evaluator checks every selected pair before starting workers or changing saved files. It skips completed pairs with matching results. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory.
 
-Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
+Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
+
+The evaluator identifies assets by their directory paths. Use a new output root if you change any files in an asset directory. If a summary write fails, resume again to rebuild the summary from completed pairs.
 
 Keep the import search path, policy and model code, configuration, task overrides, and checkpoints unchanged until the run stops. The evaluator tracks matching policy and model files and package initializers in Python’s search order. This includes packages split across search directories with `pkgutil.extend_path`. A change to a matching file can invalidate a run even when another file takes precedence. For ZIP imports, the evaluator records matching members and hashes the entire archive. It also tracks files under `checkpoint` or `model_path`. Each worker starts with an empty bytecode cache and disables automatic bytecode writes.
 
