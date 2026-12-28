@@ -8,6 +8,7 @@ or per-episode model call is launched.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
@@ -17,6 +18,7 @@ import math
 from operator import attrgetter
 import os
 from pathlib import Path
+from stat import S_ISREG
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -42,6 +44,19 @@ def _asset_category(value: str) -> tuple[str, str]:
     return role, category
 
 
+def _directory_files(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
+    def fail(error: OSError) -> None:
+        raise error
+
+    for directory, _, names in root.walk(on_error=fail):
+        for name in names:
+            path = directory / name
+            info = path.stat()
+            if not S_ISREG(info.st_mode):
+                raise ValueError(f"Expected a regular evaluation input file: {path}")
+            yield path, info
+
+
 def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path) -> InputFiles:
     launcher = str(Path(__file__).resolve().parent)
     roots = [str(worker.parent) if i == 1 and p == launcher else p for i, p in enumerate(sys.path)]
@@ -49,8 +64,10 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
     for key in ("model_path", "checkpoint"):
         if isinstance(value := config.get(key), str) and value:
             root = Path(value).expanduser().absolute()
-            files = root.rglob("*") if root.is_dir() else (root,)
-            paths.update((path, []) for path in files if path.is_file())
+            if root.is_dir():
+                paths.update((path, []) for path, _ in _directory_files(root))
+            elif root.is_file():
+                paths[root] = []
     modules = (args.policy, config.get("model"))
     for module in (m for m in modules if isinstance(m, str) and m):
         search = list(dict.fromkeys(roots))
@@ -76,7 +93,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=3, files={})
+    settings.update(signature_version=4, files={})
     for path, bindings in files.items():
         with path.open("rb") as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -234,7 +251,25 @@ def main() -> int:
     versions = {path: _file_version(path.stat()) for path in files} | configs
     settings_digest = _run_signature(args, files, policy_config, task_overrides)
 
-    def check_inputs() -> None:
+    def asset_files(root: Path) -> dict[Path, tuple[int, ...]]:
+        return {path: _file_version(info) for path, info in _directory_files(root)}
+
+    paths = {path for pair in pairs for path in pair.assets.values()}
+    resolved = {path: Path(path).expanduser().resolve(strict=True) for path in paths}
+    roots = set(resolved.values())
+    versions_by_root = {root: asset_files(root) for root in roots}
+    digests = {}
+    for root, members in versions_by_root.items():
+        contents = {}
+        for member in members:
+            with member.open("rb") as stream:
+                contents[str(member.relative_to(root))] = file_digest(stream, "sha256").hexdigest()
+        digests[root] = sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
+
+    def check_inputs(roots: set[Path]) -> None:
+        for root in roots:
+            if asset_files(root) != versions_by_root[root]:
+                raise ValueError(f"Evaluation asset changed during this run: {root}")
         current = _input_files(args, policy_config, worker)
         for path in current.keys() | versions.keys():
             if current.get(path) != files.get(path) or _file_version(path.stat()) != versions.get(path):
@@ -243,16 +278,18 @@ def main() -> int:
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
     type Job = tuple[Path, list[str], Path, str]
     queues: list[list[Job]] = [[] for _ in devices]
-    seen: set[Path] = set()
+    asset_roots: dict[Path, set[Path]] = {}
     completed: dict[Path, tuple[dict[str, Any], float]] = {}
     publication_lock = Lock()
     physics_mode = "cpu" if devices == ["cpu"] else "gpu"
     for index, (pair, output, command) in enumerate(records):
-        if output in seen:
+        if output in asset_roots:
             raise ValueError(f"Duplicate evaluation output: {output}")
-        seen.add(output)
-        assets = {role: str(Path(path).expanduser().resolve()) for role, path in pair.assets.items()}
-        encoded = json.dumps([settings_digest, assets], sort_keys=True)
+        instances = {role: resolved[path] for role, path in pair.assets.items()}
+        asset_roots[output] = set(instances.values())
+        assets = {role: str(root) for role, root in instances.items()}
+        content = {role: digests[root] for role, root in instances.items()}
+        encoded = json.dumps([settings_digest, assets, content], sort_keys=True)
         signature = f"{physics_mode}:{sha256(encoded.encode()).hexdigest()}"
         signature_file = output.parent / ".eval_run_signature"
         if output.parent.exists() and any(output.parent.iterdir()):
@@ -262,7 +299,7 @@ def main() -> int:
             if (previous := stored.rpartition(":")[0] or "unknown") != physics_mode:
                 raise ValueError(f"{output.parent}: saved physics mode is {previous}, requested {physics_mode}. Use a new output root.")
             if stored != signature:
-                raise ValueError(f"Evaluation has different run settings: {output.parent}. Choose a new output root.")
+                raise ValueError(f"Evaluation has different run settings or inputs: {output.parent}. Choose a new output root.")
             if output.exists():
                 saved = _read_result(output, expected_steps)
                 if (saved.get("n_episodes") != args.episodes
@@ -281,7 +318,7 @@ def main() -> int:
     def run_queue(device: str, jobs: list[Job]) -> None:
         nonlocal expected_steps
         for output, command, signature_file, signature in jobs:
-            check_inputs()
+            check_inputs(asset_roots[output])
             output.parent.mkdir(parents=True, exist_ok=True)
             if any(output.parent.iterdir()) and (not signature_file.is_file() or output.exists()):
                 raise FileExistsError(f"Evaluation directory changed after preflight: {output.parent}")
@@ -292,7 +329,7 @@ def main() -> int:
                     )
                 if signature_file.read_text().strip() != signature:
                     raise ValueError(
-                        f"Interrupted evaluation has different run settings: {output.parent}. "
+                        f"Interrupted evaluation has different run settings or inputs: {output.parent}. "
                         "Choose a new output root."
                     )
             else:
@@ -315,7 +352,7 @@ def main() -> int:
                     raise RuntimeError(f"{output.parent.name} failed on {device}. See {log.name}")
                 if not staged.is_file():
                     raise RuntimeError(f"{output.parent.name} exited without writing {output}")
-                check_inputs()
+                check_inputs(asset_roots[output])
                 with publication_lock:
                     saved = _read_result(staged, expected_steps)
                     saved["run_signature"] = signature
@@ -327,7 +364,7 @@ def main() -> int:
                     completed[output] = saved, modified
                 print(f"[evaluation] Published {output}", file=log)
 
-    check_inputs()
+    check_inputs(roots)
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
         futures = [pool.submit(run_queue, device, jobs) for device, jobs in zip(devices, queues, strict=True) if jobs]
         for future in as_completed(futures):
@@ -342,7 +379,10 @@ def main() -> int:
         })
     summary = summarize_results(per_asset)
     destination = args.output_root / "evaluation_summary.json"
-    destination.write_text(json.dumps(summary, indent=2) + "\n")
+    with TemporaryDirectory(dir=args.output_root) as directory:
+        pending = Path(directory) / destination.name
+        pending.write_text(json.dumps(summary, indent=2) + "\n")
+        pending.replace(destination)
     print(f"{len(completed)} asset selections; global success="
           f"{summary['global_success_rate']:.3f}; {destination}")
     return 0
