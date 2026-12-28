@@ -18,6 +18,7 @@ from simscale.evaluation.protocol import Episode, Evaluation
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
 
 DURATIONS = (np.timedelta64(2, "ns"), np.timedelta64(2, "s"))
+EXTEND = "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)"
 PAIR = Pair("pair", {"pot": str(Path("pot").resolve())})
 OTHER = Pair("other", {"pot": str(Path("other").resolve())})
 
@@ -66,18 +67,17 @@ class TestResume:
         self.job.assert_not_called()
         assert snapshot() == before
 
-    @mark.parametrize("devices", ["0", "0,1", "cpu"])
+    @mark.parametrize("arg", ["--devices=0", "--devices=0,1", "--devices=cpu"])
     @mark.parametrize("case", list(product((True, False), repeat=3)))
-    def test_mode(self, devices: str, case: tuple[bool, bool, bool]) -> None:
+    def test_mode(self, arg: str, case: tuple[bool, bool, bool]) -> None:
         first, prior, completed = case
-        mode = f"--devices={devices}"
         gpu = ("gpu", "--devices=0", "--devices=1,2")
         cpu = ("cpu", "--devices= cpu ", "--devices=cpu")
-        previous, initial, retry = gpu if devices == "cpu" else cpu
+        previous, initial, retry = gpu if arg == "--devices=cpu" else cpu
         if prior:
             self.job.side_effect = InterruptedError
             with raises(InterruptedError):
-                _run(self.out, [OTHER], mode)
+                _run(self.out, [OTHER], arg)
             videos = self.out / OTHER.name / "videos"
             videos.mkdir()
             (videos / "prior.mp4").write_bytes(b"earlier video")
@@ -86,7 +86,7 @@ class TestResume:
         with outcome:
             assert _run(self.out, [PAIR], initial) == 0
         pairs = [PAIR, OTHER] if first else [OTHER, PAIR]
-        self.reject(pairs, f"saved physics mode is {previous}", mode)
+        self.reject(pairs, f"saved physics mode is {previous}", arg)
         with outcome:
             assert _run(self.out, [PAIR], retry, "--resume") == 0
         assert self.job.call_count == (0 if completed else 1)
@@ -134,10 +134,9 @@ class TestResume:
         summary_path = self.out / "evaluation_summary.json"
         original = json.loads(summary_path.read_text())["results"][0]
         saved = json.loads(self.result.read_text()) | {"success_rate": 0}
-        self.job.reset_mock()
         self.job.edit = lambda: self.result.write_text(json.dumps(saved))
         assert _run(self.out, [PAIR, OTHER], "--devices=4,7", "--resume") == 0
-        self.job.assert_called_once()
+        assert self.job.call_count == 2
         assert self.job.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "7"
         summary = json.loads(summary_path.read_text())
         assert original in summary["results"]
@@ -175,36 +174,40 @@ class TestResume:
                 fresh = Pair("fresh", {"pot": "pot3"})
                 self.reject([fresh, PAIR, OTHER], "does not match")
 
-    @mark.parametrize("key", ["checkpoint", "model_path", "directory"])
+    @mark.parametrize("key", ["checkpoint", "model_path", "dir", "split"])
     def test_policy_config(self, key: str) -> None:
         self.job.side_effect = InterruptedError
-        model = self.out / "model" / "latest"
+        model = self.out / "team/latest.py"
         model.parent.mkdir()
-        model.write_bytes(b"old")
         config = self.out / "policy.json"
         settings = {key: str(model)}
-        if key == "directory":
+        if key == "dir":
             settings = {"checkpoint": str(model.parent), "model_path": "id"}
-            src = model.with_name("model.py")
-            src.write_text("offset = 0")
+            model.write_text("gain = 0")
             mode = pyc.PycInvalidationMode.UNCHECKED_HASH
             with patch.object(sys, "pycache_prefix", None):
-                pyc.compile(str(src), doraise=True, invalidation_mode=mode)
-            src.write_text("offset = 1")
+                pyc.compile(str(model), doraise=True, invalidation_mode=mode)
             model.with_name("fresh.py").touch()
+        elif key == "split":
+            pkg = self.out / "extra/team"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").write_text(EXTEND)
+            sys.path.insert(0, str(pkg.parent))
+            settings = {"model": "team.latest:Policy"}
+        model.write_text("gain = 1")
         flag = f"--policy-config={config}"
         config.write_text(json.dumps(settings | {"n_action_steps": 2.9}))
         self.reject([PAIR], "n_action_steps", flag)
         config.write_text(json.dumps(settings))
         with raises(InterruptedError):
             _run(self.out, [PAIR], flag)
-        if key == "directory":
+        if key == "dir":
             env = self.job.call_args.kwargs["env"]
-            code = "import fresh, model; assert model.offset == 1"
+            code = "import fresh, latest; assert latest.gain == 1"
             check_call([sys.executable, "-c", code], env=env, cwd=model.parent)
-        model.write_bytes(b"new")
+        model.write_text("gain = 2")
         self.reject([PAIR], "settings", flag)
-        model.write_bytes(b"old")
+        model.write_text("gain = 1")
         with raises(InterruptedError):
             _run(self.out, [PAIR], flag, "--resume")
 
@@ -227,9 +230,8 @@ class TestResume:
         rec = Recorder(videos, environments=1, fps=30, camera="rgb")
         rec.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
         clip = rec.finish(0, 1, success=True, q_score=None)
-        self.job.reset_mock()
         assert _run(self.out, [PAIR], "--record-video", "--resume") == 0
-        self.job.assert_not_called()
+        self.job.assert_called_once()
         if damage == "partial":
             clip.rename(videos / ".env_00000_episode_00001.partial.mp4")
         elif damage == "slot":

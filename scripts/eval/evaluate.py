@@ -43,18 +43,16 @@ def _asset_category(value: str) -> tuple[str, str]:
 
 
 def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path) -> InputFiles:
-    roots = sys.path.copy()
-    if roots[1:2] == [str(Path(__file__).resolve().parent)]:
-        roots[1] = str(worker.parent)
+    launcher = str(Path(__file__).resolve().parent)
+    roots = [str(worker.parent) if i == 1 and p == launcher else p for i, p in enumerate(sys.path)]
     paths: InputFiles = {}
     for key in ("model_path", "checkpoint"):
         if isinstance(value := config.get(key), str) and value:
             root = Path(value).expanduser().absolute()
             files = root.rglob("*") if root.is_dir() else (root,)
             paths.update((path, []) for path in files if path.is_file())
-    for module in (args.policy, config.get("model")):
-        if not isinstance(module, str) or not module:
-            continue
+    modules = (args.policy, config.get("model"))
+    for module in (m for m in modules if isinstance(m, str) and m):
         search = roots
         for part in module.partition(":")[0].split("."):
             if (spec := PathFinder.find_spec(part, search)) is None:
