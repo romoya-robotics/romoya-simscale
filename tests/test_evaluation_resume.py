@@ -1,10 +1,9 @@
 import json
+import py_compile
 import sys
 from contextlib import nullcontext
-from functools import partial
 from itertools import product
 from pathlib import Path
-from subprocess import CompletedProcess as Result
 from subprocess import check_call
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
@@ -24,9 +23,22 @@ OTHER = Pair("other", {"pot": str(Path("other").resolve())})
 @pytest.fixture
 def worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mock:
     monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
-    run = Mock(side_effect=_finish)
-    monkeypatch.setattr(cli.subprocess, "run", run)
-    return run
+    policy = Mock(return_value=1)
+
+    def finish(command: list[str], **options: object) -> Mock:
+        output = Path(command[command.index("--output") + 1])
+        asset = command[command.index("--asset") + 1].split("=", 1)[1]
+        Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
+            output,
+            assets_instance_paths={"pot": asset},
+            model_path=None,
+            timeout_steps=540,
+            n_action_steps=policy(command, **options),
+        )
+        return Mock(returncode=0)
+
+    monkeypatch.setattr(cli.subprocess, "run", finish)
+    return policy
 
 
 def _run(root: Path, pairs: list[Pair], *args: str) -> int:
@@ -36,19 +48,6 @@ def _run(root: Path, pairs: list[Pair], *args: str) -> int:
     find = patch.object(cli, "discover_asset_selections", return_value=pairs)
     with patch.object(sys, "argv", argv), find:
         return cli.main()
-
-
-def _finish(command: list[str], steps: int = 1, **_: object) -> Result[str]:
-    output = Path(command[command.index("--output") + 1])
-    asset = command[command.index("--asset") + 1].split("=", 1)[1]
-    Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
-        output,
-        assets_instance_paths={"pot": asset},
-        model_path=None,
-        timeout_steps=540,
-        n_action_steps=steps,
-    )
-    return Result(command, 0)
 
 
 def _reject(
@@ -83,7 +82,7 @@ def test_resume_mode(
         videos = tmp_path / OTHER.name / "videos"
         videos.mkdir()
         (videos / "prior.mp4").write_bytes(b"earlier video")
-    worker.side_effect = _finish if completed else InterruptedError
+    worker.side_effect = None if completed else InterruptedError
     outcome = nullcontext() if completed else pytest.raises(InterruptedError)
     with outcome:
         assert _run(tmp_path, [PAIR], initial) == 0
@@ -133,9 +132,9 @@ def test_invalid_result_blocks_other_workers(
     _reject(tmp_path, worker, [OTHER, PAIR], error)
 
 
-@pytest.mark.parametrize("steps", [1, 2])
-def test_device_and_steps(tmp_path: Path, worker: Mock, steps: int) -> None:
-    worker.side_effect = partial(_finish, steps=steps)
+@pytest.mark.parametrize("steps", [1, 2, np.int64(2)])
+def test_steps(tmp_path: Path, worker: Mock, steps: int | np.int64) -> None:
+    worker.return_value = steps
     assert _run(tmp_path, [PAIR], "--devices=0") == 0
     (tmp_path / OTHER.name).mkdir()
     worker.reset_mock()
@@ -147,11 +146,16 @@ def test_device_and_steps(tmp_path: Path, worker: Mock, steps: int) -> None:
     assert summary["n_total_episodes"] == len(summary["results"]) == 2
 
 
-@pytest.mark.parametrize("swap", [True, False])
-def test_mixed_results(tmp_path: Path, worker: Mock, swap: bool) -> None:
+@pytest.mark.parametrize("case", ["cpu", "0,1", "swap", "resume"])
+def test_mixed_results(tmp_path: Path, worker: Mock, case: str) -> None:
+    worker.side_effect = [1, 2]
+    if case in ("cpu", "0,1"):
+        with pytest.raises(ValueError, match="does not match"):
+            _run(tmp_path, [PAIR, OTHER], f"--devices={case}")
+        assert len(list(tmp_path.glob("*/eval_metadata.json"))) == 1
+        return
     assert _run(tmp_path, [PAIR]) == 0
-    worker.side_effect = partial(_finish, steps=2)
-    if swap:
+    if case == "swap":
         other = tmp_path / "other-run"
         assert _run(other, [PAIR], "--devices=0") == 0
         result = Path(PAIR.name, "eval_metadata.json")
@@ -165,33 +169,26 @@ def test_mixed_results(tmp_path: Path, worker: Mock, swap: bool) -> None:
 
 def test_duplicate_output(tmp_path: Path, worker: Mock) -> None:
     pairs = [Pair("same", {"pot": name}) for name in ("a", "b")]
-    with pytest.raises(ValueError, match="Duplicate evaluation output"):
-        _run(tmp_path, pairs, "--devices=0,1")
-    worker.assert_not_called()
-    assert not any(tmp_path.iterdir())
+    _reject(tmp_path, worker, pairs, "Duplicate evaluation", "--devices=0,1")
 
 
 @pytest.mark.parametrize("key", ["checkpoint", "model_path", "directory"])
-def test_policy_config(
-    tmp_path: Path, worker: Mock, key: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_policy_config(tmp_path: Path, worker: Mock, key: str) -> None:
     worker.side_effect = InterruptedError
-    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
-    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
-    folder = tmp_path / "model"
-    folder.mkdir()
-    weights = folder / "latest"
+    weights = tmp_path / "model" / "latest"
+    weights.parent.mkdir()
     weights.write_bytes(b"old")
     config = tmp_path / "policy.json"
     settings = {key: str(weights)}
     if key == "directory":
-        settings = {"checkpoint": str(folder), "model_path": "model-id"}
-        source = folder / "model.py"
-        source.write_text("offset = 0")
-        mode = "--invalidation-mode=unchecked-hash"
-        check_call([sys.executable, "-m", "compileall", "-q", mode, source])
-        source.write_text("offset = 1")
-        (folder / "fresh.py").touch()
+        settings = {"checkpoint": str(weights.parent), "model_path": "id"}
+        src = weights.with_name("model.py")
+        src.write_text("offset = 0")
+        mode = py_compile.PycInvalidationMode.UNCHECKED_HASH
+        with patch.object(sys, "pycache_prefix", None):
+            py_compile.compile(str(src), doraise=True, invalidation_mode=mode)
+        src.write_text("offset = 1")
+        weights.with_name("fresh.py").touch()
     flag = f"--policy-config={config}"
     config.write_text(json.dumps(settings | {"n_action_steps": 2.9}))
     _reject(tmp_path, worker, [PAIR], "n_action_steps", flag)
@@ -201,7 +198,7 @@ def test_policy_config(
     if key == "directory":
         env = worker.call_args.kwargs["env"]
         code = "import fresh, model; assert model.offset == 1"
-        check_call([sys.executable, "-c", code], cwd=folder, env=env)
+        check_call([sys.executable, "-c", code], cwd=weights.parent, env=env)
     weights.write_bytes(b"new")
     _reject(tmp_path, worker, [PAIR], "settings", flag)
     weights.write_bytes(b"old")
@@ -248,9 +245,9 @@ def test_live_edit(tmp_path: Path, worker: Mock, file: str) -> None:
     source.parent.mkdir(exist_ok=True)
     source.write_text("gain = 1")
 
-    def change(command: list[str], **_: object) -> Result[str]:
+    def change(*_: object, **_options: object) -> int:
         source.write_text("gain = 2")
-        return _finish(command)
+        return 1
 
     worker.side_effect = change
     with pytest.raises(ValueError, match="changed"):
