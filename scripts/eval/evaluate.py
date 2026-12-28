@@ -283,6 +283,18 @@ def main() -> int:
         for output, command, signature_file, signature in jobs:
             check_inputs()
             output.parent.mkdir(parents=True, exist_ok=True)
+            if any(output.parent.iterdir()) and (not signature_file.is_file() or output.exists()):
+                raise FileExistsError(f"Evaluation directory changed after preflight: {output.parent}")
+            if signature_file.exists():
+                if not args.resume:
+                    raise FileExistsError(
+                        f"An interrupted evaluation exists in {output.parent}; pass --resume or choose a new output root"
+                    )
+                if signature_file.read_text().strip() != signature:
+                    raise ValueError(
+                        f"Interrupted evaluation has different run settings: {output.parent}. "
+                        "Choose a new output root."
+                    )
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
             signature_file.write_text(signature + "\n")
             environment = os.environ.copy()

@@ -3,7 +3,7 @@ import py_compile as pyc
 import sys
 from contextlib import nullcontext
 from itertools import product
-from os import stat_result
+from os import stat_result, utime
 from pathlib import Path
 from subprocess import check_call
 from unittest.mock import Mock, patch
@@ -87,10 +87,12 @@ class TestResume:
             assert _run(self.out, [PAIR], initial) == 0
         pairs = [PAIR, OTHER] if first else [OTHER, PAIR]
         self.reject(pairs, f"saved physics mode is {previous}", arg)
+        signature = self.out / PAIR.name / ".eval_run_signature"
+        utime(signature, (1, 1))
         with outcome:
             assert _run(self.out, [PAIR], retry, "--resume") == 0
         assert self.job.call_count == (0 if completed else 1)
-        signature = self.out / PAIR.name / ".eval_run_signature"
+        assert signature.stat().st_mtime == 1
         signature.write_text(signature.read_text().rpartition(":")[2])
         self.reject([PAIR], "saved physics mode is unknown", retry)
 
