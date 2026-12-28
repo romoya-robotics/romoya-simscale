@@ -3,7 +3,7 @@ import py_compile as pyc
 import sys
 from contextlib import nullcontext
 from itertools import product
-from os import stat_result, utime
+from os import scandir, stat_result, utime
 from pathlib import Path
 from subprocess import check_call
 from unittest.mock import Mock, patch
@@ -19,8 +19,6 @@ from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
 
 DURATIONS = (np.timedelta64(2, "ns"), np.timedelta64(2, "s"))
 EXTEND = "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)"
-PAIR = Pair("pair", {"pot": str(Path("pot").resolve())})
-OTHER = Pair("other", {"pot": str(Path("other").resolve())})
 
 
 def _run(root: Path, pairs: list[Pair], *args: str) -> int:
@@ -36,7 +34,13 @@ class TestResume:
     @fixture(autouse=True)
     def setup(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
         self.out = tmp_path
-        self.result = tmp_path / PAIR.name / "eval_metadata.json"
+        self.asset = tmp_path / "assets/pot"
+        self.asset.mkdir(parents=True)
+        other = tmp_path / "assets/other"
+        other.mkdir()
+        self.pair = Pair("pair", {"pot": str(self.asset)})
+        self.other = Pair("other", {"pot": str(other)})
+        self.result = tmp_path / self.pair.name / "eval_metadata.json"
         monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
         self.job = Mock(return_value=1)
 
@@ -77,31 +81,31 @@ class TestResume:
         if prior:
             self.job.side_effect = InterruptedError
             with raises(InterruptedError):
-                _run(self.out, [OTHER], arg)
-            videos = self.out / OTHER.name / "videos"
+                _run(self.out, [self.other], arg)
+            videos = self.out / self.other.name / "videos"
             videos.mkdir()
             (videos / "prior.mp4").write_bytes(b"earlier video")
         self.job.side_effect = None if completed else InterruptedError
         outcome = nullcontext() if completed else raises(InterruptedError)
         with outcome:
-            assert _run(self.out, [PAIR], initial) == 0
-        pairs = [PAIR, OTHER] if first else [OTHER, PAIR]
+            assert _run(self.out, [self.pair], initial) == 0
+        pairs = [self.pair, self.other] if first else [self.other, self.pair]
         self.reject(pairs, f"saved physics mode is {previous}", arg)
-        signature = self.out / PAIR.name / ".eval_run_signature"
+        signature = self.out / self.pair.name / ".eval_run_signature"
         utime(signature, (1, 1))
         with outcome:
-            assert _run(self.out, [PAIR], retry, "--resume") == 0
+            assert _run(self.out, [self.pair], retry, "--resume") == 0
         assert self.job.call_count == (0 if completed else 1)
         assert signature.stat().st_mtime == 1
         signature.write_text(signature.read_text().rpartition(":")[2])
-        self.reject([PAIR], "saved physics mode is unknown", retry)
+        self.reject([self.pair], "saved physics mode is unknown", retry)
 
     @mark.parametrize("artifact", ["worker.log", "videos/episode.mp4"])
     def test_unsigned_output(self, artifact: str) -> None:
-        previous = self.out / PAIR.name / artifact
+        previous = self.out / self.pair.name / artifact
         previous.parent.mkdir(parents=True)
         previous.write_bytes(b"prior evaluation")
-        self.reject([PAIR], "saved physics mode is unknown")
+        self.reject([self.pair], "saved physics mode is unknown")
 
     @mark.parametrize(
         ("field", "value", "error"),
@@ -116,28 +120,33 @@ class TestResume:
         ],
     )
     def test_bad_result(self, field: str, value: object, error: str) -> None:
-        assert _run(self.out, [PAIR]) == 0
+        assert _run(self.out, [self.pair]) == 0
         metadata = json.loads(self.result.read_text())
         metadata.pop(field)
         if value is not None:
             metadata[field] = value
         self.result.write_text(json.dumps(metadata))
-        self.reject([OTHER, PAIR], error)
+        self.reject([self.other, self.pair], error)
 
     @mark.parametrize("steps", [1, 2, np.int64(2), np.uint64(2), *DURATIONS])
     def test_steps(self, steps: object) -> None:
         self.job.return_value = steps
         if isinstance(steps, np.timedelta64):
             with raises(ValueError, match="n_action_steps"):
-                _run(self.out, [PAIR])
+                _run(self.out, [self.pair])
             return
-        assert _run(self.out, [PAIR], "--devices=0") == 0
-        (self.out / OTHER.name).mkdir()
+        assert _run(self.out, [self.pair], "--devices=0") == 0
+        (self.out / self.other.name).mkdir()
         summary_path = self.out / "evaluation_summary.json"
         original = json.loads(summary_path.read_text())["results"][0]
         saved = json.loads(self.result.read_text()) | {"success_rate": 0}
         self.job.edit = lambda: self.result.write_text(json.dumps(saved))
-        assert _run(self.out, [PAIR, OTHER], "--devices=4,7", "--resume") == 0
+        assert (
+            _run(
+                self.out, [self.pair, self.other], "--devices=4,7", "--resume"
+            )
+            == 0
+        )
         assert self.job.call_count == 2
         assert self.job.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "7"
         summary = json.loads(summary_path.read_text())
@@ -155,26 +164,26 @@ class TestResume:
 
         self.job.side_effect = [1, 2]
         if case == "duplicate":
-            pairs = [PAIR, Pair(PAIR.name, OTHER.assets)]
+            pairs = [self.pair, Pair(self.pair.name, self.other.assets)]
             self.reject(pairs, "Duplicate evaluation", "--devices=0,1")
         elif case in ("cpu", "0,1"):
             original = Path.stat
             conflict = raises(ValueError, match="does not match")
             with patch.object(Path, "stat", stat), conflict:
-                _run(self.out, [PAIR, OTHER], f"--devices={case}")
+                _run(self.out, [self.pair, self.other], f"--devices={case}")
             assert len(list(self.out.glob("*/eval_metadata.json"))) == 1
         else:
-            assert _run(self.out, [PAIR]) == 0
+            assert _run(self.out, [self.pair]) == 0
             if case == "swap":
                 other = self.out / "other-run"
-                assert _run(other, [PAIR], "--devices=0") == 0
-                replacement = other / PAIR.name / self.result.name
+                assert _run(other, [self.pair], "--devices=0") == 0
+                replacement = other / self.pair.name / self.result.name
                 self.result.write_bytes(replacement.read_bytes())
-                self.reject([OTHER, PAIR], "result")
+                self.reject([self.other, self.pair], "result")
             else:
-                assert _run(self.out, [OTHER]) == 0
-                fresh = Pair("fresh", {"pot": "pot3"})
-                self.reject([fresh, PAIR, OTHER], "does not match")
+                assert _run(self.out, [self.other]) == 0
+                fresh = Pair("fresh", self.pair.assets)
+                self.reject([fresh, self.pair, self.other], "does not match")
 
     @mark.parametrize("key", ["checkpoint", "model_path", "dir", "split"])
     def test_policy_config(self, key: str) -> None:
@@ -199,19 +208,19 @@ class TestResume:
         model.write_text("gain = 1")
         flag = f"--policy-config={config}"
         config.write_text(json.dumps(settings | {"n_action_steps": 2.9}))
-        self.reject([PAIR], "n_action_steps", flag)
+        self.reject([self.pair], "n_action_steps", flag)
         config.write_text(json.dumps(settings))
         with raises(InterruptedError):
-            _run(self.out, [PAIR], flag)
+            _run(self.out, [self.pair], flag)
         if key == "dir":
             env = self.job.call_args.kwargs["env"]
             code = "import fresh, latest; assert latest.gain == 1"
             check_call([sys.executable, "-c", code], env=env, cwd=model.parent)
         model.write_text("gain = 2")
-        self.reject([PAIR], "settings", flag)
+        self.reject([self.pair], "settings", flag)
         model.write_text("gain = 1")
         with raises(InterruptedError):
-            _run(self.out, [PAIR], flag, "--resume")
+            _run(self.out, [self.pair], flag, "--resume")
 
     def test_zip_import(self) -> None:
         archive = self.out / "policy.zip"
@@ -221,18 +230,18 @@ class TestResume:
                 policy.writestr("alt/test_policy.py", "gain = 3")
             with patch.object(sys, "path", [str(archive), *sys.path]):
                 if gain == 1:
-                    assert _run(self.out, [PAIR]) == 0
+                    assert _run(self.out, [self.pair]) == 0
                     sys.path.insert(0, str(archive / "alt"))
-                self.reject([PAIR], "settings")
+                self.reject([self.pair], "settings")
 
     @mark.parametrize("damage", ["partial", "slot", "empty", "corrupt"])
     def test_recordings(self, damage: str) -> None:
-        assert _run(self.out, [PAIR], "--record-video") == 0
-        videos = self.out / PAIR.name / "videos"
+        assert _run(self.out, [self.pair], "--record-video") == 0
+        videos = self.out / self.pair.name / "videos"
         rec = Recorder(videos, environments=1, fps=30, camera="rgb")
         rec.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
         clip = rec.finish(0, 1, success=True, q_score=None)
-        assert _run(self.out, [PAIR], "--record-video", "--resume") == 0
+        assert _run(self.out, [self.pair], "--record-video", "--resume") == 0
         self.job.assert_called_once()
         if damage == "partial":
             clip.rename(videos / ".env_00000_episode_00001.partial.mp4")
@@ -240,7 +249,7 @@ class TestResume:
             clip.rename(videos / clip.name.replace("env_00000", "env_00001"))
         else:
             clip.write_bytes(b"" if damage == "empty" else b"invalid")
-        self.reject([PAIR], "video", "--record-video")
+        self.reject([self.pair], "video", "--record-video")
 
     @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py"])
     def test_live_edit(self, file: str) -> None:
@@ -250,64 +259,120 @@ class TestResume:
         source.write_text("gain = 1")
         self.job.edit = lambda: source.write_text("gain = 2")
         with raises(ValueError, match="changed"):
-            _run(self.out, [PAIR, OTHER])
+            _run(self.out, [self.pair, self.other])
         self.job.assert_called_once()
         assert not list(self.out.rglob("eval_metadata.json"))
 
     @mark.parametrize("change", ["size", "mesh", "add", "remove"])
     def test_asset_change(self, change: str) -> None:
-        asset = self.out / "pot"
-        mesh = asset / "meshes/pot.usd"
+        mesh = self.asset / "meshes/pot.usd"
         mesh.parent.mkdir(parents=True)
         mesh.write_bytes(b"original")
-        size = asset / "asset_size.json"
+        size = self.asset / "asset_size.json"
         size.write_text('{"size":{"z":1}}')
-        pair = Pair("pair", {"pot": str(asset)})
-        assert _run(self.out, [pair]) == 0
+        assert _run(self.out, [self.pair]) == 0
         if change == "size":
             size.write_text('{"size":{"z":2}}')
         elif change == "mesh":
             mesh.write_bytes(b"modified")
         elif change == "add":
-            (asset / "texture.png").touch()
+            (self.asset / "texture.png").touch()
         else:
             mesh.unlink()
-        self.reject([OTHER, pair], "settings")
+        self.reject([self.other, self.pair], "settings or inputs")
 
     def test_asset_edit_during_worker(self) -> None:
-        asset = self.out / "pot"
-        asset.mkdir()
-        pair = Pair("pair", {"pot": str(asset)})
-        self.job.edit = lambda: (asset / "new.usd").touch()
+        self.job.edit = lambda: (self.asset / "new.usd").touch()
         with raises(ValueError, match="asset changed"):
-            _run(self.out, [pair, OTHER])
+            _run(self.out, [self.pair, self.other])
         self.job.assert_called_once()
         assert not self.result.exists()
 
     def test_unchanged_pair_can_be_reused(self) -> None:
-        asset = self.out / "pot"
-        asset.mkdir()
-        pair = Pair("pair", {"pot": str(asset)})
-        assert _run(self.out, [OTHER]) == 0
-        (asset / "object.usd").touch()
+        mesh = self.asset / "object.usd"
+        mesh.write_bytes(b"original")
+        assert _run(self.out, [self.pair]) == 0
+        utime(mesh, (1, 1))
+        (Path(self.other.assets["pot"]) / "new.usd").touch()
         self.job.reset_mock()
-        assert _run(self.out, [OTHER, pair], "--resume") == 0
+        assert _run(self.out, [self.pair, self.other], "--resume") == 0
         self.job.assert_called_once()
+        assert (self.out / "other/eval_metadata.json").is_file()
+        mesh.write_bytes(b"modified")
+        self.reject([self.other, self.pair], "settings or inputs")
+        assert _run(self.out, [self.other], "--resume") == 0
+        self.job.assert_not_called()
+
+    def test_shared_asset(self) -> None:
+        mesh = self.asset / "object.usd"
+        mesh.touch()
+        shared = Pair("shared", self.pair.assets)
+        with patch.object(cli, "file_digest", wraps=cli.file_digest) as digest:
+            assert _run(self.out, [self.pair, shared]) == 0
+        files = [call.args[0].name for call in digest.call_args_list]
+        assert files.count(str(mesh)) == 1
+
+    def test_edit_before_preflight_finishes(self) -> None:
+        assert _run(self.out, [self.pair]) == 0
+        self.job.reset_mock()
+        read = Path.read_text
+
+        def edit(path: Path) -> str:
+            if path == self.result:
+                (self.asset / "new.usd").touch()
+            return read(path)
+
+        with (
+            patch.object(Path, "read_text", edit),
+            raises(ValueError, match="asset changed"),
+        ):
+            _run(self.out, [self.pair, self.other], "--resume")
+        self.job.assert_not_called()
+
+    def test_edit_before_queued_worker(self) -> None:
+        self.job.edit = lambda: (self.asset / "new.usd").touch()
+        with raises(ValueError, match="asset changed"):
+            _run(self.out, [self.other, self.pair])
+        self.job.assert_called_once()
+        assert not self.result.parent.exists()
+
+    @mark.parametrize("source", ["asset", "checkpoint"])
+    def test_unreadable_directory(self, source: str) -> None:
+        root = self.asset if source == "asset" else self.out / "weights"
+        folder = root / "nested"
+        folder.mkdir(parents=True)
+        (folder / "input").write_bytes(b"original")
+        config = self.out / "policy.json"
+        settings = {"checkpoint": str(root)} if source == "checkpoint" else {}
+        config.write_text(json.dumps(settings))
+
+        def scan(path: str | Path | int) -> object:
+            if not isinstance(path, int) and Path(path) == folder:
+                raise PermissionError(str(folder))
+            return scandir(path)
+
+        with (
+            patch("os.scandir", scan),
+            raises(PermissionError, match="nested"),
+        ):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_not_called()
+        assert not self.result.exists()
 
     def test_failed_summary(self) -> None:
         def fail(path: Path, _text: str) -> None:
             path.write_bytes(b"")
             raise OSError("disk full")
 
-        assert _run(self.out, [PAIR]) == 0
+        assert _run(self.out, [self.pair]) == 0
         summary = self.out / "evaluation_summary.json"
         before = summary.read_bytes()
         with (
             patch.object(Path, "write_text", fail),
             raises(OSError, match="disk full"),
         ):
-            _run(self.out, [PAIR], "--resume")
+            _run(self.out, [self.pair], "--resume")
         assert summary.read_bytes() == before
         self.job.assert_called_once()
-        assert _run(self.out, [PAIR], "--resume") == 0
+        assert _run(self.out, [self.pair], "--resume") == 0
         assert summary.read_bytes() == before
