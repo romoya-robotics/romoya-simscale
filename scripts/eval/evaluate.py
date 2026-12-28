@@ -246,13 +246,14 @@ def main() -> int:
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
     type Job = tuple[Path, list[str], Path, str]
     queues: list[list[Job]] = [[] for _ in devices]
-    completed: set[Path] = set()
+    seen: set[Path] = set()
+    completed: dict[Path, tuple[dict[str, Any], float]] = {}
     publication_lock = Lock()
     physics_mode = "cpu" if devices == ["cpu"] else "gpu"
     for index, (pair, output, command) in enumerate(records):
-        if output in completed:
+        if output in seen:
             raise ValueError(f"Duplicate evaluation output: {output}")
-        completed.add(output)
+        seen.add(output)
         assets = {role: str(Path(path).expanduser().resolve()) for role, path in pair.assets.items()}
         encoded = json.dumps([settings_digest, assets], sort_keys=True)
         signature = f"{physics_mode}:{sha256(encoded.encode()).hexdigest()}"
@@ -274,6 +275,7 @@ def main() -> int:
                     or saved.get("timeout_steps") != args.timeout_steps
                     or saved.get("run_signature") != signature):
                     raise ValueError(f"Existing result does not match this run: {output}")
+                completed[output] = saved, output.stat().st_mtime
                 expected_steps = saved["n_action_steps"]
                 if targets:
                     validate_episode_videos(output.parent / "videos", targets)
@@ -295,9 +297,9 @@ def main() -> int:
                 environment.update(PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
                 staged = Path(directory) / output.name
                 command[command.index("--output") + 1] = str(staged)
-                completed = subprocess.run(command, env=environment, stdout=log,
+                execution = subprocess.run(command, env=environment, stdout=log,
                                            stderr=subprocess.STDOUT, check=False)
-                if completed.returncode:
+                if execution.returncode:
                     raise RuntimeError(f"{output.parent.name} failed on {device}. See {log.name}")
                 if not staged.is_file():
                     raise RuntimeError(f"{output.parent.name} exited without writing {output}")
@@ -308,6 +310,7 @@ def main() -> int:
                     saved["result_sha256"] = result_checksum(saved)
                     staged.write_text(json.dumps(saved, indent=2) + "\n")
                     staged.replace(output)
+                    completed[output] = saved, output.stat().st_mtime
                     expected_steps = saved["n_action_steps"]
                 print(f"[evaluation] Published {output}", file=log)
 
@@ -318,10 +321,10 @@ def main() -> int:
             future.result()
     per_asset = []
     for output in sorted(completed):
-        saved = json.loads(output.read_text())
+        saved, modified = completed[output]
         per_asset.append({
             **saved,
-            "timestamp": datetime.fromtimestamp(output.stat().st_mtime, timezone.utc)
+            "timestamp": datetime.fromtimestamp(modified, timezone.utc)
             .isoformat(timespec="seconds").replace("+00:00", "Z"),
         })
     summary = summarize_results(per_asset)
