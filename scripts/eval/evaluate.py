@@ -22,7 +22,6 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Any
-from zipimport import zipimporter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -61,13 +60,14 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
             if (spec := PathFinder.find_spec(part, search)) is None:
                 break
             if spec.origin:
-                path = Path(spec.loader.archive if isinstance(spec.loader, zipimporter) else spec.origin)
+                path = Path(getattr(spec.loader, "archive", spec.origin))
                 paths.setdefault(path.absolute(), []).append((module, spec.origin))
             search = spec.submodule_search_locations or ()
     return paths
 
 
 def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: dict, task_overrides: dict) -> str:
+    """Identify the policy and rollout settings used for one asset selection."""
     excluded = {
         "asset_category", "assets_root", "devices", "dry_run", "output_root",
         "pairing", "policy_config", "resume", "task_overrides",
@@ -100,8 +100,7 @@ def _read_result(output: Path, expected_steps: int | None) -> dict[str, Any]:
             raise ValueError(f"Invalid {key} in {output}: {value!r}")
     if type(rate := result["success_rate"]) not in (int, float) or not 0 <= rate <= 1:
         raise ValueError(f"Invalid success_rate in {output}: {rate!r}")
-    score = result["q_score"]
-    if score is not None and (type(score) not in (int, float) or not math.isfinite(score)):
+    if (score := result["q_score"]) is not None and (type(score) not in (int, float) or not math.isfinite(score)):
         raise ValueError(f"Invalid q_score in {output}: {score!r}")
     if result.get("result_sha256") != result_checksum(result):
         raise ValueError(f"Invalid result checksum in {output}")
@@ -262,8 +261,7 @@ def main() -> int:
             if not args.resume:
                 raise FileExistsError(f"Evaluation exists in {output.parent}. Pass --resume or choose a new output root.")
             stored = signature_file.read_text().strip() if signature_file.is_file() else ""
-            previous = stored.rpartition(":")[0] or "unknown"
-            if previous != physics_mode:
+            if (previous := stored.rpartition(":")[0] or "unknown") != physics_mode:
                 raise ValueError(f"{output.parent}: saved physics mode is {previous}, requested {physics_mode}. Use a new output root.")
             if stored != signature:
                 raise ValueError(f"Evaluation has different run settings: {output.parent}. Choose a new output root.")

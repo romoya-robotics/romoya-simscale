@@ -3,6 +3,7 @@ import py_compile as pyc
 import sys
 from contextlib import nullcontext
 from itertools import product
+from os import stat_result
 from pathlib import Path
 from subprocess import check_call
 from unittest.mock import Mock, patch
@@ -41,7 +42,7 @@ class TestResume:
         def finish(command: list[str], **options: object) -> Mock:
             output = Path(command[command.index("--output") + 1])
             asset = command[command.index("--asset") + 1].split("=", 1)[1]
-            self.job.before_save()
+            self.job.edit()
             Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
                 output,
                 assets_instance_paths={"pot": asset},
@@ -106,9 +107,8 @@ class TestResume:
             *((k, None, k) for k in ("success_rate", "q_score", "model_path")),
             ("success_rate", 2, "success_rate"),
             ("q_score", "bad", "q_score"),
-            ("n_episodes", True, "n_episodes"),
+            *((k, True, k) for k in ("n_episodes", "n_action_steps")),
             ("n_episodes", 1.0, "n_episodes"),
-            ("n_action_steps", True, "n_action_steps"),
             ("n_action_steps", 3, "checksum"),
             ("timeout_steps", 540.0, "timeout_steps"),
         ],
@@ -133,10 +133,9 @@ class TestResume:
         (self.out / OTHER.name).mkdir()
         summary_path = self.out / "evaluation_summary.json"
         original = json.loads(summary_path.read_text())["results"][0]
-        saved = json.loads(self.result.read_text())
-        edited = json.dumps(saved | {"success_rate": 0})
+        saved = json.loads(self.result.read_text()) | {"success_rate": 0}
         self.job.reset_mock()
-        self.job.before_save = lambda: self.result.write_text(edited)
+        self.job.edit = lambda: self.result.write_text(json.dumps(saved))
         assert _run(self.out, [PAIR, OTHER], "--devices=4,7", "--resume") == 0
         self.job.assert_called_once()
         assert self.job.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "7"
@@ -146,29 +145,35 @@ class TestResume:
         assert summary["n_action_steps"] == steps
         assert summary["n_total_episodes"] == len(summary["results"]) == 2
 
-    @mark.parametrize("case", ["cpu", "0,1", "swap", "resume"])
+    @mark.parametrize("case", ["cpu", "0,1", "swap", "resume", "duplicate"])
     def test_mixed_results(self, case: str) -> None:
+        def stat(path: Path, *, follow_symlinks: bool = True) -> stat_result:
+            if path.parent.parent == self.out and path.suffix == ".json":
+                raise OSError("Published file unavailable")
+            return original(path, follow_symlinks=follow_symlinks)
+
         self.job.side_effect = [1, 2]
-        if case in ("cpu", "0,1"):
-            with raises(ValueError, match="does not match"):
+        if case == "duplicate":
+            pairs = [PAIR, Pair(PAIR.name, OTHER.assets)]
+            self.reject(pairs, "Duplicate evaluation", "--devices=0,1")
+        elif case in ("cpu", "0,1"):
+            original = Path.stat
+            conflict = raises(ValueError, match="does not match")
+            with patch.object(Path, "stat", stat), conflict:
                 _run(self.out, [PAIR, OTHER], f"--devices={case}")
             assert len(list(self.out.glob("*/eval_metadata.json"))) == 1
-            return
-        assert _run(self.out, [PAIR]) == 0
-        if case == "swap":
-            other = self.out / "other-run"
-            assert _run(other, [PAIR], "--devices=0") == 0
-            replacement = other / PAIR.name / self.result.name
-            self.result.write_bytes(replacement.read_bytes())
-            self.reject([OTHER, PAIR], "result")
         else:
-            assert _run(self.out, [OTHER]) == 0
-            fresh = Pair("fresh", {"pot": "pot3"})
-            self.reject([fresh, PAIR, OTHER], "does not match")
-
-    def test_duplicate_output(self) -> None:
-        pairs = [Pair("same", {"pot": name}) for name in ("a", "b")]
-        self.reject(pairs, "Duplicate evaluation", "--devices=0,1")
+            assert _run(self.out, [PAIR]) == 0
+            if case == "swap":
+                other = self.out / "other-run"
+                assert _run(other, [PAIR], "--devices=0") == 0
+                replacement = other / PAIR.name / self.result.name
+                self.result.write_bytes(replacement.read_bytes())
+                self.reject([OTHER, PAIR], "result")
+            else:
+                assert _run(self.out, [OTHER]) == 0
+                fresh = Pair("fresh", {"pot": "pot3"})
+                self.reject([fresh, PAIR, OTHER], "does not match")
 
     @mark.parametrize("key", ["checkpoint", "model_path", "directory"])
     def test_policy_config(self, key: str) -> None:
@@ -239,7 +244,7 @@ class TestResume:
         source = self.out / file
         source.parent.mkdir(exist_ok=True)
         source.write_text("gain = 1")
-        self.job.before_save = lambda: source.write_text("gain = 2")
+        self.job.edit = lambda: source.write_text("gain = 2")
         with raises(ValueError, match="changed"):
             _run(self.out, [PAIR, OTHER])
         self.job.assert_called_once()
