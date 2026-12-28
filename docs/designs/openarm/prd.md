@@ -4,7 +4,9 @@
 
 SimScale users can simulate only the YAM robot. Teams that own a bimanual OpenArm cannot generate data or evaluate policies for it.
 
-They need to run SimScale with OpenArm by naming the robot on the command line. Existing YAM commands, recordings, and policies must keep working. One exception applies to legacy runs. If the original inputs or settings cannot be verified under the resume rules below, preserve the run and require a separate output folder. New robot metadata must preserve all existing fields.
+Users select OpenArm on the command line. Existing YAM commands, recordings, and policies must keep working under the validation rules below. New robot metadata must preserve all existing fields.
+
+To resume generation, keep any known target unchanged. For a verified legacy run with no recorded target, follow the exception in Resuming generation for R15. For either robot, preserve the original files and start a separate run if a known target changes, trimming removes every frame, or the run cannot otherwise be verified.
 
 ## Scope
 
@@ -18,7 +20,7 @@ A compatible task uses the shared robot interface and runs with CPU physics. Its
 
 OpenArm uses scripted demonstrations for all three tasks. JoyLo and the YAM leader arm cannot drive OpenArm. The [Quest 3 requirements](https://github.com/romoya-robotics/romoya-simscale/blob/13ac1546976b82267e904a1db097edf8373be89f/docs/designs/quest-teleoperation/prd.md#scope) cover operator control and limit OpenArm annotation and generation from Quest recordings to the pot task.
 
-The maintainer's private OpenArm port of SimScale at commit `155c905` is the reference for robot behavior. The reference motor model requires CPU physics.
+The maintainer's private OpenArm port of SimScale at commit `155c905` is the reference for robot behavior. The reference motor model requires CPU physics. The design records the full commit ID for `155c905` and the maintainer's approval of the specific reference run and settings snapshot used for R5 and R6.
 
 This release adds no new tasks. OpenArm hardware control, GPU physics for OpenArm, and changes to YAM calibration are out of scope.
 
@@ -38,15 +40,15 @@ Actions and policy joint states each have 16 values for OpenArm or 14 for YAM. T
 | R2 | Every new HDF5 recording and LeRobot dataset identifies its robot. Replay, annotation, and generation preserve the resolved name in their outputs. The design specifies where each format stores the name. |
 | R3 | Before simulator startup, reject an unknown robot, a conflict between `--robot` and the recording, or a recording whose action or policy state size disagrees with its robot. Treat an unnamed recording as YAM. Report the invalid value and the expected values. |
 | R4 | Each compatible task declares its supported sets of object instances for OpenArm. Reject unsupported sets before simulator startup or any output changes. Name the task, the rejected set, and the supported choices. For each existing task, the design lists the supported sets and 20 distinct seeds. Test every listed set with all 20 seeds. At each reset, OpenArm must have no contact with the table or any task object. |
-| R5 | Repeat a stored reference run from the same start state with the same actions. In the contact-free reference run, move each joint and finger through at least ten times its error limit. Hold the final pose for 10 seconds. At every control step, the error from the reference is at most 0.01 rad per arm joint, 1 mm per finger position, and 2 mm in Euclidean distance per end effector. |
-| R6 | Compare the robot position, home pose, finger range, camera poses and lenses, contact settings, and the three existing tasks' OpenArm settings with an approved snapshot of the reference. Check for exact agreement in the reference units and coordinate conventions before conversion. The design lists the settings, conversions, and target precision. Converted values must match the reference converted to that precision. |
+| R5 | Use an approved run captured on the reference port at `155c905`. Before testing, match the run's full commit ID and settings to those listed in the design. Replay its actions from the same start state. In the contact-free reference run, move each joint and finger through at least ten times its error limit. Hold the final pose for 10 seconds. At every control step, the error from the reference is at most 0.01 rad per arm joint, 1 mm per finger position, and 2 mm in Euclidean distance per end effector. |
+| R6 | Verify the snapshot's full commit ID against the design. Compare the robot position, home pose, finger range, camera poses and lenses, contact settings, and the three existing tasks' OpenArm settings with an approved snapshot of the reference. Check for exact agreement in the reference units and coordinate conventions before conversion. The design lists the settings, conversions, and target precision. Converted values must match the reference converted to that precision. |
 | R7 | In an OpenArm LeRobot dataset, `action` and `observation.state` each have 16 named values in the order above. In `meta/modality.json`, `original_key` is `action` for action groups and `observation.state` for state groups. Both fields use the same zero-based Python slices for the left arm `[0:7]`, left gripper `[7:8]`, right arm `[8:15]`, and right gripper `[15:16]`. In `meta/metadata.json`, each group's `shape` and ordered `joint_names` match its slice of the field in `meta/info.json`. The dataset includes the videos `observation.images.top_rgb`, `observation.images.left_rgb`, and `observation.images.right_rgb`. Its frame rate is 40 frames per second, the OpenArm control rate. Reject any other requested rate before writing an OpenArm export. Report the requested rate and the required 40 frames per second. |
 | R8 | For every reset in R4, both fingers of each gripper must appear in its wrist image. The top image must show both grippers and every task object. The design specifies the minimum visible area per item at the test resolution before testing. |
 | R9 | For each existing task, record and annotate a successful scripted OpenArm demonstration. At each recorded step, the saved action must exactly match an independent copy of the 16 values sent to the action manager, in the stored data type. Generate 10 successful episodes from that demonstration. HDF5 and LeRobot must contain exactly those 10 episodes in the same order. Apply the annotation and generation checks and the dataset checks below. |
 | R10 | For each existing task, evaluate an OpenArm policy with 16 state and 16 action values. Test a success, a failure before timeout, and a timeout without success. For a valid policy, count and report each requested episode exactly once. Count both unsuccessful outcomes as failures. Verify each reported `q_score` against the task's scoring rule at episode end. Reject any state or action width mismatch, including 14 values on OpenArm or 16 on YAM. Report the robot, field, expected width, and actual width. Check declared widths before startup, states before inference, and actions before applying them. On mismatch, abort evaluation. Publish neither a result for that asset selection nor a new run summary. Apply the evaluation resume checks below. |
 | R11 | Without a device option, OpenArm uses CPU physics in every script. If the user asks for GPU physics, reject the requested device or list before simulator startup. Explain that OpenArm needs CPU physics. Show the supplied value and the CPU option for that script. In evaluation, accept `--devices cpu` and reject GPU IDs, including lists. Use GPU rendering with CPU physics for the camera checks in R8. The README states this limit. |
 | R12 | Users can obtain all required OpenArm files without private access. Before starting an OpenArm simulation, reject missing files or unexpected versions. List each file, its expected version, and the version found or its absence. Explain how to obtain the required version. YAM runs must work without OpenArm files. |
-| R13 | Before publishing each OpenArm file, record the rights holder's approval for that version. This covers the model, meshes, calibration, code, and reference data in the repo and its downloads. State the license of each third-party file. |
+| R13 | Before publishing each OpenArm file, verify that the release manifest records the rights holder's approval for that file and version. This covers the model, meshes, calibration, code, and reference data in the repo and its downloads. State the license of each third-party file. |
 | R14 | YAM keeps its task IDs, action order, units, existing recorded fields, frame rate, and settings. Apply the YAM regression checks below to all three existing tasks. Test action replay and evaluation with both CPU and GPU physics. Apply the evaluation resume checks to baseline and new YAM runs. |
 | R15 | Before resuming replay or generation, verify the task ID and robot. Validate the width of every saved action and policy joint state in HDF5 and LeRobot. Treat an unnamed output as YAM only after verifying that it is a legacy output. Reject new outputs with missing robot metadata. For replay, verify the source recording and ordered episode selection, even when the saved actions match. If any check fails, report the output and the expected and actual values. Stop before starting the simulator or changing any output, even for a finished run. Preserve completed episodes and add only missing ones. In paired generation, an episode counts as complete only when both formats pass validation. Apply the R15 checks for settings, replay, generation, and robot mismatches below. |
 | R16 | Replay each successful R9 demonstration without frame trimming. State replay exports one LeRobot frame per action with the recorded action, joint values, and corresponding pre-action images. Action replay restores the start state once and applies all actions in order. With the original settings, assets, and seed, it must reproduce task success. Report the actual outcome, including any failure. Both modes leave the recording unchanged. Apply the dataset checks to every LeRobot export. |
@@ -80,21 +82,33 @@ For every generated episode, verify that the simulator reports success. Check th
 
 - **Pot.** The pot rests on the cooktop in the final state. Both grippers have released it.
 - **Mug.** After the handover, the mug hangs from the mug tree. Neither gripper holds it.
-- **Charger.** The charger is inside a drawer. The gripper has released it and all drawers are closed.
+- **Charger.** The charger is inside a drawer. Neither gripper holds the charger. All drawers are closed.
 
 ### Dataset checks for R9 and R14 through R17
 
-Apply these checks to every fresh and resumed LeRobot export for both robots, including state replay. If trimming leaves no frames, fail the export and identify the episode and both trim counts. On every resume attempt, report the same failure and leave the export unchanged. Explain how to restart with less trimming in a separate folder. Do not skip or replace the episode, count it toward the target, or mark the run complete. Test trimming all frames from an episode. Repeat on a fresh copy with one frame left and verify that the export succeeds with that frame.
+#### Runtime checks
+
+Apply these checks to every fresh and resumed LeRobot export for both robots. If trimming leaves no frames, fail the export and identify the episode and both trim counts. On every resume attempt, report the same failure and leave the export unchanged. Explain how to restart with less trimming in a separate folder. Do not skip or replace the episode, count it toward the target, or mark the run complete.
 
 Before reporting success, decode every camera video. For each episode, compare every video's frame count and the data table's row count with `length` in `meta/episodes.jsonl`. Require an exact match. A missing, unreadable, short, or overlong video fails the check.
 
-For paired generation, verify the requested number of successful episodes in both formats. Match each episode by trial and order. The design specifies how to match trials in both new and legacy datasets. If a pair cannot be verified, stop before changing either dataset.
+For paired generation, match episodes by trial and order. The design specifies how to match trials in new and legacy datasets. Before recovery, verify all committed pairs under R15. If a pair cannot be verified, stop before changing either dataset. Before reporting success, verify the requested number of successful episodes in both formats.
 
-After frame trimming, each retained HDF5 step must have exactly one LeRobot frame in the same order. Compare every action and pre-action policy joint state value in the same joint order and units. Require exact agreement after conversion to the LeRobot field's data type. The design specifies the step mapping and conversions.
+After trimming, export exactly one LeRobot frame per retained step, in order. Each camera image and policy joint state must come from the same pre-action scene. Verify every exported action and joint state against the values below. Require the same order and units and exact equality after conversion to the LeRobot field's data type. The design specifies the step mapping and conversions.
+
+- **State replay.** Use the source HDF5 action and recorded joint values. Render the restored scene.
+- **Paired generation.** Use the action and pre-action joint values from the matching generated HDF5 step. Use images from that trial.
+- **Action replay.** Request each source action in order. Export the command sent to the action manager after any grasp clamping, together with the live joint values and images from just before that step. Compare the export with that live run. Live motion can differ from the source recording.
+
+#### Acceptance tests
+
+Test fresh exports in all modes and resumed exports wherever resume is supported. Trim all frames from an episode and verify that the export fails. Repeat on a fresh copy with one frame left and verify that the export succeeds with that frame.
+
+For action replay, independently capture requested commands, applied commands, and live pre-action joint states. Verify each request against the source action and each applied command against the configured clamp rule. Use a test fixture where clamping changes a command and a live joint differs from the recorded value at export precision. Verify the correct export passes. On separate copies, substitute the requested command for the clamped one and the source joint value for the live one. Reject both substitutions even if the physical difference is within the replay limits.
 
 Test a paired export with nonzero trimming at both ends and distinct values for each arm. On separate copies, swap the arms in one action and in one state without changing the column names or shapes. Each check must identify the episode, frame, and field that differs.
 
-Every camera must show the pre-action scene for that same step. Test fresh exports and resumed exports after video recovery. Use a scene with distinguishable consecutive frames and independent step references for each camera. Shift one wrist video by one frame and duplicate the last frame to preserve its length. The check must identify the camera, episode, and first mismatched frame. The design specifies how to allow for video compression.
+Test camera alignment on fresh exports and resumed exports after video recovery. Use a scene with distinguishable consecutive frames and independent step references for each camera. Shift one wrist video by one frame and duplicate the last frame to preserve its length. The check must identify the camera, episode, and first mismatched frame. The design specifies how to allow for video compression.
 
 ### YAM regression checks for R14
 
@@ -110,7 +124,9 @@ Check that new recordings and exports preserve the existing HDF5 and LeRobot fie
 
 #### Action replay
 
-Apply these physical limits at every step. The repeatability check below can detect smaller changes.
+Establish repeatability on the unchanged baseline before comparing revisions. The design specifies the setup and run order for each task and physics mode. A control outside tolerance makes the comparison inconclusive even within physical limits. It cannot establish a regression.
+
+Apply these physical limits at every step.
 
 - 0.01 rad per arm joint, object orientation, or revolute object joint.
 - 1 mm per finger.
@@ -119,8 +135,10 @@ Apply these physical limits at every step. The repeatability check below can det
 1. For each task and physics mode, replay a successful recording from that mode five times on the baseline revision. Use the same recorded start state throughout. The baseline is inconclusive if any replay fails the task or the runs disagree on success at any step or at episode end.
 2. Compare each control and updated replay with the first baseline at every step. Measure absolute differences in arm joint angles, finger positions, and articulated object joint positions, including drawer travel. Measure each object's Euclidean position error and the smallest rotation between orientations. Quaternions `q` and `-q` represent the same rotation.
 3. At each step, find the largest pairwise difference across the five baselines for each measurement. Use that difference as the tolerance, with a floor of 0.000001 rad for angles or 0.000001 m for distances to allow for numerical noise. A nonfinite baseline value or any pair beyond a physical limit makes the comparison inconclusive.
-4. Run a sixth baseline replay as a control. Each control must have finite values, stay within tolerance, and match success at every step and at episode end. Otherwise the comparison is inconclusive. If the control passes, replay on the updated revision. Any nonfinite value, changed success flag, or breach of a physical limit on the updated revision always fails.
+4. Freeze the tolerances before running the sixth baseline replay as a control. Never use a control or updated replay to adjust them. Each control must have finite values, stay within tolerance, and match success at every step and at episode end. Otherwise the comparison is inconclusive. If the control passes, replay on the updated revision. Any nonfinite value, changed success flag, or breach of a physical limit on the updated revision always fails.
 5. If the updated replay exceeds only the tolerance, repeat both the control and the updated replay once using the same physical limits and the tolerance from step 3. If the control passes, a repeated excess in the same measurement at the same step confirms a regression. A transient difference or unstable control is inconclusive. A failure on the updated revision under step 4 takes precedence.
+
+Test the comparison with one joint at one step. Use baseline deviations of 0, 10, 20, 30, and 40 microradians from the first run. A control at 40 microradians passes this check. On a separate fixture, a control at 41 microradians must block release as inconclusive. Keep all other values identical.
 
 #### Policy evaluation
 
@@ -159,6 +177,8 @@ Test `--resume` on separate copies of a baseline YAM run, a new YAM run, and an 
 
 ### Resuming replay for R15
 
+Only batched state-render-only replay supports `--resume`. Require `--replay_mode state`, `--state_render_only`, and a batch size greater than one. Test action replay, state replay without that flag, and a batch size of one separately. Reject each unsupported resume before simulator startup and leave the export unchanged.
+
 Save the robot, task ID, source recording identity, ordered episode selection, and output settings for each new replay export. Include the number of frames discarded at each end. Reject any changed or unverifiable value before simulator startup or any change to the export. The design specifies how to verify the source and settings for new and legacy exports.
 
 Resume matching interrupted exports for both robots and a legacy YAM export. For the legacy case, use an independent record of the original source contents, task, selection, and settings tied to that export. Preserve completed episodes and add only the missing ones in order. A second resume must add none. Remove the legacy evidence on a separate copy and verify rejection without changes.
@@ -175,7 +195,7 @@ Verify the contents of each source, including its annotations. The file path alo
 
 On resume, verify the requested Mimic task ID against the saved run and each existing output before counting episodes toward the target. Reject a changed task, target, output format, annotated input, original seed, or output setting. Reject new runs missing any required value. For a legacy run, reject any unverifiable value except as specified below for the target.
 
-On rejection, report the original and requested settings and identify any missing values. Stop before starting the simulator or changing any output, including the quarantine folders.
+On rejection, report the original and requested settings and identify any missing values. Stop before starting the simulator or changing any output, including the quarantine locations.
 
 Test new and legacy pot runs with HDF5 alone and with both formats. For matching legacy cases, provide an independent record of the original annotated contents, seed, and settings tied to the run. Resume matching runs and verify that completed episodes remain unchanged. On separate copies, verify that each of these changes fails before any output changes.
 
@@ -188,20 +208,24 @@ Test new and legacy pot runs with HDF5 alone and with both formats. For matching
 
 For a legacy run, accept its original generation log as evidence of the task ID and output formats. Reject a legacy run when the only evidence of the input is its path, episode count, or copied group attributes. Test missing and conflicting evidence. A missing LeRobot folder does not prove that the run used HDF5 alone. If the log shows paired output, reject an HDF5-only resume even when that folder is missing. Reject conflicting evidence before changing any output.
 
-If a legacy dataset or its log records a target, enforce it. Otherwise use the total supplied on resume and warn that the command cannot verify the original target. After all selected outputs pass validation, save the same run metadata as for a new run, including the resolved robot and target. Apply the new run checks on subsequent resumes. The design specifies how to identify legacy runs and match their logs.
+Check all available target evidence for a legacy run, including the dataset, its log, and independent records tied to the run. Enforce the original target from any verified source. Reject conflicting values and evidence that cannot be read or tied to the run. If no verified source records a target, validate the requested total against the completed count. Adopt it only after all checks pass and warn that the original target is unknown.
+
+Test a run with five completed episodes. Only the verified original command records a target of 10. Reject a request for 12 and accept 10 on a separate copy. Also test a conflicting log, an unreadable record, and a run with no recorded target. In the last case, verify the warning and enforce the adopted total on the next resume.
+
+After all selected outputs pass validation, save the same run metadata as for a new run, including the resolved robot and target. Apply the new run checks on subsequent resumes. The design specifies how to identify legacy runs and match their logs.
 
 For HDF5-only runs, check the completed episode count before saving a target or changing any output. Reject the request if the count exceeds the requested total. Otherwise, preserve every completed episode and generate only the missing ones. A second resume on the finished run must leave all episodes in place and add none.
 
 #### Paired generation
 
 1. Check both datasets before changing either one. Reject a gap before a later episode, conflicting pairs, more completed pairs than requested, or LeRobot ahead of HDF5. Identify the first mismatch.
-2. Check the trim counts against every complete HDF5 episode, including trailing episodes without a LeRobot entry. If any episode would retain no frames, reject the resume before recovery. Leave both datasets and quarantine folders unchanged.
+2. Check the trim counts against every complete HDF5 episode, including trailing episodes without a LeRobot entry. If any episode would retain no frames, reject the resume before recovery. Leave both datasets and both quarantine locations unchanged.
 3. Count consecutive successful pairs from episode zero. For every listed LeRobot episode, require a complete data table and either a complete video or all raw frames per camera. If any episode fails these checks, stop before changing either dataset. After all checks pass, rebuild missing or damaged videos from complete raw frames.
-4. If only HDF5 has extra trailing episodes, move them to `_resume_quarantine`. Move uncommitted LeRobot files to `.resume_quarantine/`. Exclude both quarantine locations from counts.
-5. Generate only the missing pairs and apply the dataset checks above. Repeat the resume on the finished run. The second resume must preserve all completed pairs and add none.
+4. If only HDF5 has extra trailing episodes, move them to the HDF5 group `/_resume_quarantine`. Move uncommitted LeRobot files to the LeRobot directory `.resume_quarantine/` under the dataset root. Exclude both quarantine locations from counts.
+5. Generate only the missing pairs and apply the runtime dataset checks above. Repeat the resume on the finished run. The second resume must preserve all completed pairs and add none.
 
 Test a trailing HDF5 episode with no LeRobot entry. If trimming removes every frame, verify that resume neither quarantines nor replaces it. Repeat with a separate run whose trailing episode retains one frame. Verify normal recovery under steps 4 and 5.
 
 ### Robot mismatch on resume for R15
 
-For both replay and generation, test both directions of a robot mismatch. Request OpenArm with YAM outputs and YAM with OpenArm outputs. Test both named and legacy unnamed YAM outputs. Use a source that matches the requested robot in each case. Each rejection must name the saved and requested robots, leave every output unchanged, and occur before simulator startup.
+For both replay and generation, test both directions of a robot mismatch. Request OpenArm with YAM outputs and YAM with OpenArm outputs. Test both named YAM outputs and unnamed outputs with evidence that verifies their legacy YAM origin. Use a source that matches the requested robot in each case. Each mismatch must name the saved and requested robots. Separately, remove the legacy evidence and verify rejection for unknown origin without inferring a robot. Every rejection must leave all outputs unchanged and occur before simulator startup.
