@@ -20,6 +20,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Any
 from zipimport import zipimporter
 
@@ -245,11 +246,13 @@ def main() -> int:
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
     type Job = tuple[Path, list[str], Path, str]
     queues: list[list[Job]] = [[] for _ in devices]
-    completed: dict[Path, dict[str, Any] | None] = {}
+    completed: set[Path] = set()
+    publication_lock = Lock()
     physics_mode = "cpu" if devices == ["cpu"] else "gpu"
     for index, (pair, output, command) in enumerate(records):
         if output in completed:
             raise ValueError(f"Duplicate evaluation output: {output}")
+        completed.add(output)
         assets = {role: str(Path(path).expanduser().resolve()) for role, path in pair.assets.items()}
         encoded = json.dumps([settings_digest, assets], sort_keys=True)
         signature = f"{physics_mode}:{sha256(encoded.encode()).hexdigest()}"
@@ -274,12 +277,11 @@ def main() -> int:
                 expected_steps = saved["n_action_steps"]
                 if targets:
                     validate_episode_videos(output.parent / "videos", targets)
-                completed[output] = saved
                 continue
-        completed[output] = None
         queues[index % len(devices)].append((output, command, signature_file, signature))
 
     def run_queue(device: str, jobs: list[Job]) -> None:
+        nonlocal expected_steps
         for output, command, signature_file, signature in jobs:
             check_inputs()
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -293,20 +295,21 @@ def main() -> int:
                 environment.update(PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
                 staged = Path(directory) / output.name
                 command[command.index("--output") + 1] = str(staged)
-                execution = subprocess.run(command, env=environment, stdout=log,
+                completed = subprocess.run(command, env=environment, stdout=log,
                                            stderr=subprocess.STDOUT, check=False)
-                if execution.returncode:
+                if completed.returncode:
                     raise RuntimeError(f"{output.parent.name} failed on {device}. See {log.name}")
                 if not staged.is_file():
                     raise RuntimeError(f"{output.parent.name} exited without writing {output}")
                 check_inputs()
-                saved = _read_result(staged, expected_steps)
-                saved["run_signature"] = signature
-                saved["result_sha256"] = result_checksum(saved)
-                staged.write_text(json.dumps(saved, indent=2) + "\n")
-                staged.replace(output)
+                with publication_lock:
+                    saved = _read_result(staged, expected_steps)
+                    saved["run_signature"] = signature
+                    saved["result_sha256"] = result_checksum(saved)
+                    staged.write_text(json.dumps(saved, indent=2) + "\n")
+                    staged.replace(output)
+                    expected_steps = saved["n_action_steps"]
                 print(f"[evaluation] Published {output}", file=log)
-                completed[output] = saved
 
     check_inputs()
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
@@ -315,8 +318,7 @@ def main() -> int:
             future.result()
     per_asset = []
     for output in sorted(completed):
-        saved = completed[output]
-        assert saved is not None
+        saved = json.loads(output.read_text())
         per_asset.append({
             **saved,
             "timestamp": datetime.fromtimestamp(output.stat().st_mtime, timezone.utc)

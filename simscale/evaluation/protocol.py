@@ -56,9 +56,12 @@ class Evaluation:
 
     def save(
         self, path: str | Path, *, assets_instance_paths: dict[str, str],
-        model_path: str | None, timeout_steps: int, n_action_steps: int,
+        model_path: str | None, timeout_steps: int, n_action_steps: int | np.integer[Any],
     ) -> None:
         """Write the per-asset rollout result without replacing an existing file."""
+        if (type(n_action_steps) is not int and not isinstance(n_action_steps, np.integer)) or n_action_steps <= 0:
+            raise ValueError(f"n_action_steps must be a positive integer, got {n_action_steps!r}")
+        n_action_steps = int(n_action_steps)
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
