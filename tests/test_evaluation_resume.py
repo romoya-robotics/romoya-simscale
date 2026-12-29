@@ -36,7 +36,7 @@ class TestResume:
     @fixture(autouse=True)
     def setup(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
         self.out = tmp_path
-        self.asset = tmp_path / "assets/pot"
+        self.asset = tmp_path / "assets/objects/pots/pot"
         self.asset.mkdir(parents=True)
         other = tmp_path / "assets/other"
         other.mkdir()
@@ -314,27 +314,35 @@ class TestResume:
         self.job.assert_called_once()
         assert not self.result.exists()
 
-    @mark.parametrize("source", ["asset", "checkpoint", "model_path"])
-    @mark.parametrize("nested", [False, True])
-    def test_temporary_directory_swap(self, source: str, nested: bool) -> None:
+    @mark.parametrize("source,location", [
+        *product(("asset", "checkpoint", "model_path"), ("root", "nested")),
+        ("asset", "category"), ("asset", "objects"), ("asset", "dataset"),
+    ])
+    def test_directory_swap(self, source: str, location: str) -> None:
+        dataset = self.out / "assets"
         root = self.asset if source == "asset" else self.out / "weights"
-        folder = root / "nested" if nested else root
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "input").write_bytes(b"original")
+        data = root / "nested" if location == "nested" else root
+        folder = {
+            "dataset": dataset, "objects": dataset / "objects",
+            "category": self.asset.parent, "root": root, "nested": data,
+        }[location]
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "input").write_bytes(b"original")
         config = self.out / "policy.json"
         settings = {} if source == "asset" else {source: str(root)}
         config.write_text(json.dumps(settings))
 
         def swap() -> None:
             original = folder.rename(self.out / "original")
-            folder.mkdir()
-            (folder / "input").write_bytes(b"replacement")
+            data.mkdir(parents=True)
+            (data / "input").write_bytes(b"replacement")
             folder.rename(self.out / "replacement")
             original.rename(folder)
 
         self.job.edit = swap
         with raises(ValueError, match="changed during this run"):
-            _run(self.out, [self.pair], f"--policy-config={config}")
+            _run(self.out, [self.pair], f"--assets-root={dataset}",
+                 f"--policy-config={config}")
         self.job.assert_called_once()
         assert not self.result.exists()
 
