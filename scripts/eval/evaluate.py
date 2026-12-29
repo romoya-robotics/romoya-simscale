@@ -26,13 +26,13 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
+from simscale.configs import loader
 from simscale.evaluation.assets import discover_asset_selections, task_roles
 from simscale.evaluation.protocol import episode_targets, result_checksum, summarize_results
 from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
 type InputFiles = dict[Path, list[tuple[str, str]]]
-_POLICY_DATA = "data/*.npz"
 _file_version = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
 
@@ -59,8 +59,8 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
             specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
             for rank, spec in enumerate(specs):
                 if spec.origin:
-                    for data in Path(spec.origin).absolute().parent.glob(_POLICY_DATA):
-                        paths.setdefault(data, [])
+                    if (data := Path(spec.origin).absolute().parent / "data").is_dir():
+                        paths.update((p, []) for p in data.iterdir() if p.name.endswith(".npz") and p not in paths)
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
             search = [loc for spec in specs for loc in spec.submodule_search_locations or ()]
@@ -79,11 +79,10 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=3, files={})
+    settings.update(signature_version=6, files={})
     for path, bindings in files.items():
         with path.open("rb") as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
-    settings["policy_data"] = _POLICY_DATA
     encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
 
@@ -171,8 +170,14 @@ def main() -> int:
     task_name = args.task.rsplit("-v", 1)[0]
     args.assets_root = args.assets_root or Path("objects")
     args.output_root = args.output_root or Path("results") / task_name
-    config_root = Path(__file__).resolve().parents[2] / "simscale/configs"
-    configs = {p: _file_version(p.stat()) for p in config_root.rglob("*.yaml")}
+
+    def yaml_files(root: Path = Path(loader.__file__).parent) -> set[Path]:
+        def fail(error: OSError) -> None:
+            raise error
+
+        return {d / name for d, _, names in root.walk(on_error=fail) for name in names if name.endswith(".yaml")}
+
+    configs = {p: _file_version(p.stat()) for p in yaml_files()}
     roles = dict(args.asset_category) if args.asset_category else task_roles(args.task)
     if args.asset_category and len(roles) != len(args.asset_category):
         parser.error("Pass each task object once")
@@ -242,11 +247,9 @@ def main() -> int:
 
     def check_inputs() -> None:
         current = _input_files(args, policy_config, worker)
-        for path in current.keys() | versions.keys():
+        for path in current.keys() | versions.keys() | yaml_files():
             if current.get(path) != files.get(path) or _file_version(path.stat()) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
-        if added := set(config_root.rglob("*.yaml")) - versions.keys():
-            raise ValueError(f"Evaluation inputs changed during this run: {min(added)}")
 
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
     type Job = tuple[Path, list[str], Path, str]
@@ -267,10 +270,13 @@ def main() -> int:
             if not args.resume:
                 raise FileExistsError(f"Evaluation exists in {output.parent}. Pass --resume or choose a new output root.")
             stored = signature_file.read_text().strip() if signature_file.is_file() else ""
-            if (previous := stored.rpartition(":")[0] or "unknown") != physics_mode:
-                raise ValueError(f"{output.parent}: saved physics mode is {previous}, requested {physics_mode}. Use a new output root.")
             if stored != signature:
-                raise ValueError(f"Evaluation has different run settings: {output.parent}. Choose a new output root.")
+                if (previous := stored.rpartition(":")[0] or "unknown") == physics_mode:
+                    raise ValueError(
+                        f"Existing result has different or unverifiable run settings: {output}. "
+                        "Choose a new output root."
+                    )
+                raise ValueError(f"{output.parent}: saved physics mode is {previous}, requested {physics_mode}. Use a new output root.")
             if output.exists():
                 saved = _read_result(output, expected_steps)
                 if (saved.get("n_episodes") != args.episodes

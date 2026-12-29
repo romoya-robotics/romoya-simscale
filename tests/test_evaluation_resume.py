@@ -236,7 +236,7 @@ class TestResume:
     @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py",
                                "data/pot.npz", "simscale/configs/task.yaml"])
     def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
-        monkeypatch.setattr(cli, "__file__", self.out / "scripts/eval/main.py")
+        monkeypatch.setattr(cli.loader, "__file__", self.out / "loader.py")
         (self.out / "test_policy.py").touch()
         source = self.out / file
         source.parent.mkdir(parents=True, exist_ok=True)

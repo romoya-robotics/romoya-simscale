@@ -492,6 +492,8 @@ The evaluator also tracks `data/*.npz` next to matching policy and model modules
 
 Keep every `.yaml` file under `simscale/configs/` unchanged during evaluation. The launcher checks for file changes before and after each worker, including edits to other tasks. On resume, it compares the resolved task and robot settings.
 
+The launcher must be able to list every directory under `simscale/configs/` and each adjacent `data/` directory it checks. If access fails, the launcher reports the path and stops the affected queue. A policy or model can omit the `data/` directory.
+
 The evaluator hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it checks module paths, file metadata, and the list of checkpoint files. If a tracked input changes, that queue stops without publishing the affected result. Other workers may finish. Keep outputs outside checkpoint directories.
 
 Keep other directories and ZIP archives on the import path unchanged during a run. Python can cache which modules they contain. Use immutable versions for remote models. Use a new output root if you change other imported dependencies or use custom import hooks, `.pkg` files, or code that adds package locations outside the search path. The evaluator cannot verify those inputs.
