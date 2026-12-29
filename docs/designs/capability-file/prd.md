@@ -6,7 +6,7 @@ People and programs need to know whether SimScale supports a run before they sta
 Today they must piece together the answer from the README, YAML settings, and Python code.
 The settings loader accepts a negative light intensity and gives an unknown task the shared defaults.
 
-One JSON file must give callers the same answers as SimScale's commands.
+Callers must be able to use one JSON file to predict each command's startup decision and identify checks that require local assets.
 
 ## Scope
 
@@ -42,7 +42,7 @@ Real robots, camera renderers, throughput benchmarks, and checks of the user's c
 
 The file gives each command's defaults, including task and variant settings from YAML, and the order in which overrides apply.
 The caller supplies the reader with the command options and any values the command uses from recordings, profiles, or other overrides.
-A reader with the same inputs must reach the same decision without running SimScale.
+A reader with the same inputs must reach the same startup decision without running SimScale.
 For example, evaluation defaults to GPU 0 even when the charger task's YAML specifies CPU physics.
 
 Report all independent errors together. If an unknown task prevents a role check, still report an invalid environment count.
@@ -57,6 +57,7 @@ Each command rejects unsupported combinations and unknown names in the inputs it
 
 Evaluation applies the same startup checks before a dry run or a resume, even when no pair needs work.
 A dry run reports deferred checks without resolving them.
+With `--resume` and no `--dry-run`, the evaluator separately checks whether saved results match the run. The reader does not inspect saved results.
 
 If the teleoperation follower starts before a controller connects, at least one listed controller must support the resolved run.
 Callers that know the controller use its specific answer. Checking a controller that connects after launch is outside R8.
@@ -111,21 +112,28 @@ Report `--resume` and `--diagnostics_dir` as conflicting because no count satisf
 
 #### Randomization
 
-The file identifies the controls and values that enable each property. Apply the command's precedence rules first.
+For each property, the file distinguishes controls that enable sampling from settings that only set bounds.
+It lists the enabling values for each control. Apply the command's precedence rules first.
 Command defaults, YAML settings (including task and variant settings), and values inherited from recordings are implicit.
 Options supplied on the command line, task profiles, and other overrides supplied for this run are explicit.
 Validate the resolved controls used to determine activation before deciding whether a property is enabled.
 For example, a joint noise magnitude must be finite and nonnegative, even when annotation restores recorded joints.
 
-An explicit value requests sampling if it enables the property, even when it replaces another enabling value.
+An explicit control value requests sampling if it enables the property, even when it replaces another enabling value.
 A range that only sets bounds never requests sampling by itself. Examples include the pot's `region_size` and `orientation_range_deg`.
 A shared switch requests a property only when the other settings also meet its activation conditions.
 
-Reject explicit requests for properties that cannot affect the episode.
-Ignore unused settings that do not request sampling. An inherited reset sample that recorded state replaces does not count as a request.
+For each explicit request, check whether the resolved mode and settings allow the stage to sample and use the property.
+Reject the request if no such event is possible, regardless of recording length.
+A stage uses a sample when it applies the value to the scene or controller and the value survives any state restoration at that event.
+Scene changes count even when cameras are off and the recording contains no images.
+A request for shader variation applies to the material as a whole. It does not require every shader to use every sampled parameter.
 
-Validate every randomization setting the run uses, including defaults and ranges used to compute scheduled poses.
-Validate ranges used to configure a reset even if the command later restores recorded poses. For example, reject a pot `region_size` of `[0.38]` in replay.
+An inherited reset sample that recorded state replaces does not count as a request.
+Validate the settings of each enabled property even if no sample takes effect.
+Validate every other randomization setting the command uses, including defaults and ranges used to configure resets or compute scheduled poses.
+For example, reject a pot `region_size` of `[0.38]` in replay. The reset uses this range even if replay later restores recorded poses.
+Ignore only settings that neither configure the run nor request sampling.
 Reject invalid forms, nonfinite numbers, values outside the allowed set or limits, missing prerequisites, and conflicts.
 Enforce the combination's restrictions even when a default activates the property.
 
@@ -135,14 +143,17 @@ Enforce the combination's restrictions even when a default activates the propert
 | Annotation restores recorded joint positions | Reject a profile that sets `config_overrides.kwargs.init_joint_pos_randomization` to `0.1` radians. Any positive profile value requests joint noise, even if the task already specifies `0.05` radians. Accept `0` because it fixes the joint offset at zero. |
 | Teleoperation uses `--enable_pose_schedule` | Accept scheduled poses with no random offset. Validate the ranges used by the schedule. Reject a one-element `region_size` such as `[0.38]` or a nonfinite yaw range. |
 | Teleoperation inherits lighting ranges | Ignore these unused defaults. The same rule applies to unused ranges of other disabled properties. |
+| Generation saves only state and actions to HDF5 | Accept `--enable_domain_randomization --hdris_path maps` without `--save_lerobot` when sampling at reset, at 30-step intervals, or both. The same cases pass with RGB recording enabled. |
 | Lighting is enabled | Require exactly two finite, nonnegative values in `dome_intensity_range`, lower bound first. Reject `[-1, 20]`, `[20, 1]`, and `[1, 2, 3]`. Accept `[300, 300]` as a fixed intensity. |
 
 Lighting randomization requires both domain randomization and an environment map path. Otherwise ignore the lighting ranges.
 When domain randomization is off, ignore the map path even if supplied on the command line.
-In replay, determine whether lighting can change from the mode and settings, regardless of recording length.
-For example, accept a 20-step action replay with a 30-step interval and reset sampling off. The episode ends before the first draw.
-In render-only replay, reject an explicit lighting request when `randomize_on_reset` is false. No control steps occur, so an interval cannot trigger a draw.
 R8 checks whether the path was supplied. It does not check whether the folder exists or contains usable maps.
+
+Consider an explicit lighting request with a 30-step interval.
+
+- Accept a 20-step action replay even with reset sampling off. The mode supports interval draws even though this recording ends before the first one.
+- In render-only replay, reject the request when `randomize_on_reset` is false. No control steps occur, so an interval cannot trigger a draw.
 
 The README recommends CPU physics for pot evaluation with held-out materials. The file marks this guidance as advisory.
 Accept otherwise valid GPU runs with `--use-unseen-materials`, a custom material folder, or both.
@@ -151,6 +162,7 @@ The flag requests a split. It does not establish what the folder contains.
 ### Evidence for combinations
 
 The baseline is the PR's merge base with its target branch.
+For R10, record the baseline of the first implementation PR. Every later PR must preserve qualifying runs from that revision and its own baseline.
 For each run, record the revision, command, result, and simulator versions from that revision's `uv.lock`. Include the pinned Git revision for source dependencies.
 
 Under R11, repeat runs for combinations and properties on the proposed revision.
@@ -181,7 +193,7 @@ The first version covers object position and yaw, starting joint positions, arm 
 | Meaning | What each number measures. For example, `region_size` gives the full width including the object's footprint. `position_range` gives the distance to either side of the center. `kp_scale` multiplies the nominal gain. |
 | Unit | Each number's unit or a statement that it has none. |
 | Limits | Minimum and maximum values, if any, and whether each endpoint is included. Range endpoints must be finite. The lower bound cannot exceed the upper bound. |
-| Support | The combinations and options under which the sampled value affects the episode. The entry identifies when recorded state replaces it. |
+| Support | The combinations and options that let the stage use the sampled value under the [randomization rules](#randomization). Identify when recorded state replaces it and which targets use each parameter. |
 | Exceptions | Each restricted value, the combinations it excludes, and whether and how commands can detect it before launch. |
 | Dependencies | Required options and conflicting settings. An object cannot set both `region_size` and `position_range`. |
 | Timing | When sampling occurs, including resets and changes within an episode. The entry names each option or setting that changes this behavior and explains each choice. The entry specifies which resets restart each interval and which environments share the counter. |
@@ -206,7 +218,8 @@ For a derived value, apply the documented conversion first. For example, compare
 Two intensities of 100 and 200 fail for `[300, 1200]` even though they differ.
 
 - For each supported sampling time, show a variable case and a fixed case. Observe at least two resets, scheduled sampling steps, or independent startups per case, as applicable.
-- Log each draw and the value the stage applies, even when values repeat. Verify that each draw takes effect at the declared time. Check for missing or extra draws and updates.
+- Log each draw and the value the stage applies, even when values repeat. Verify that each target receives every parameter it uses at the declared time. Check for missing or extra draws and updates.
+- For each unused value, verify and record why the target does not use it. An unused draw cannot prove support. For example, SimScale skips the sampled index of refraction for OmniPBR. Verify it on a nonmetallic `UsdPreviewSurface` shader with `useSpecularWorkflow` set to 0.
 - Enable lighting and set `randomize_interval_steps` to 30. Check each supported mode below.
   - In modes that advance physics, including state and action replay without `--state_render_only`, test reset sampling both on and off. Expect one intensity draw and application per scene at reset when enabled and none at reset when disabled. Count the first control step after the initial reset as step 1. Run 60 control steps without another reset. In both cases, sample and apply intensity exactly once at step 30 and once at step 60, and at no other step.
   - In parallel generation, repeat both cases with two active environments. Reset just one after step 20 and continue counting through step 60 without further resets. The only interval draw and update for the scene must occur at step 50. At the partial reset, expect one shared intensity draw and update if reset sampling is on and none if it is off.
@@ -236,7 +249,7 @@ CI requires all of the following.
 - When the controller is unknown at startup, compare the follower and reader using the rule that at least one controller must support the run. Check each named controller's answer separately against R4.
 - For pot replay, verify that the command and reader defer the mapping check when material library availability is unknown. Test the deferred check separately by simulating both directory states, present and absent. Cover the explicit material options and the invalid asset role.
 - For `--batch_size 0 --diagnostics_only` without `--diagnostics_dir`, verify that one replay invocation reports both the invalid count and the missing directory option.
-- Test every R8 example and each rejection category a command can receive. Verify the exit code and error message for each rejection. Intercept simulator launch. Startup rejections must prevent launch. Accepted commands must reach it when simulation work remains.
+- Compare the reader and command on every R8 example and each rejection category a command can receive. Verify the exit code and error message for each rejection. Intercept simulator launch. Startup rejections must prevent launch. Accepted commands must reach it when simulation work remains.
 - For evaluation, reject `--dry-run --num-envs 0` before starting any workers. Check that both `--dry-run` and `--resume` reject `--record-video --observations proprioception` even with results for every pair.
 - With valid inputs, evaluation `--dry-run` exits with code 0 without starting workers. The same applies to `--resume` when every asset pair has a matching, complete result.
 - For evaluation `--resume` without `--dry-run`, use the evaluator's existing checks to match saved results. Reject a seed mismatch. On a valid partial resume, start workers for every unfinished pair and skip the completed pairs.
