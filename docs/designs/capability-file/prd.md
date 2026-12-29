@@ -33,9 +33,9 @@ Real robots, camera renderers, throughput benchmarks, and checks of the user's c
 | R5 | A PR that adds or changes an answer provides [evidence for that combination](#evidence-for-combinations). |
 | R6 | The file describes every [randomizable property](#randomizable-properties). A PR that adds or changes a property entry supplies [evidence for the affected combinations](#evidence-for-properties). |
 | R7 | The file lists exactly the [state fields and operators](#conditions) that this commit can evaluate in user-defined conditions. Both lists are present and empty until SimScale can evaluate such conditions. |
-| R8 | Each stage command applies the [startup checks](#startup-checks) before starting Isaac Sim. On rejection it exits with a nonzero code. Standard error identifies each invalid input, its value or absence, and the reason. |
+| R8 | Each stage command applies the [startup checks](#startup-checks) before starting Isaac Sim. If a startup or deferred check rejects the run, the command exits with a nonzero code. Standard error identifies each invalid input, its value or absence, and the reason. |
 | R9 | Without starting Isaac Sim, CI checks [agreement with the commands and settings](#agreement-with-the-commands-and-settings). The README's guides for adding tasks and robots include the file update. |
-| R10 | Every previously working combination keeps its names, commands, defaults, and output formats. A run that met the [support criteria](#evidence-for-combinations) before this feature must still work unless its effective randomization settings violate R8. |
+| R10 | Every previously working combination keeps its names, commands, defaults, and output formats. A run that met the [support criteria](#evidence-for-combinations) before this feature must still work unless its resolved randomization settings or explicit sampling requests violate R8. |
 | R11 | Recheck every entry when `uv.lock` changes an Isaac Sim or Isaac Lab package, even if the capability file is unchanged. This includes upgrades, downgrades, and changes to pinned Git revisions. Supply R5 evidence for every combination and R6 evidence for every property. Verify all R7 fields and operators, including units and conventions. |
 
 ### Startup checks
@@ -43,6 +43,14 @@ Real robots, camera renderers, throughput benchmarks, and checks of the user's c
 The file describes how each command resolves defaults, YAML settings, recordings, profiles, and command-line overrides.
 A reader with the same inputs must reach the same decision without running SimScale.
 For example, evaluation defaults to GPU 0 even when the charger task's YAML specifies CPU physics.
+
+Report all independent errors together. If an unknown task prevents a role check, still report an invalid environment count.
+
+The file flags decisions that depend on local assets. Startup checks use the resolved inputs alone.
+When asset availability is unknown, the command and reader defer only the checks that depend on it.
+Both identify the deferred checks and accept otherwise valid inputs without inspecting the assets.
+The command applies each deferred check as soon as normal asset resolution supplies the missing information, before using the setting.
+This can happen after Isaac Sim starts.
 
 Each command rejects unsupported combinations and unknown names in the inputs it uses.
 If the teleoperation follower starts before a controller connects, at least one listed controller must support the resolved run.
@@ -65,7 +73,16 @@ These checks use role names alone. Under R10, a role that worked on the baseline
 For `PutPotOnCooktop-v0`, the asset roles are `pot` and `cooktop`.
 Reject both `--asset mug=example` and `--asset Workstation=example`.
 When an enabled property uses `domain_randomization.materials.per_object`, accept `Workstation` and reject `mug` for the pot task.
-Ignore that mapping if no enabled property uses it.
+Ignore the mapping if all properties that use it are disabled.
+
+Consider pot replay with `--enable_domain_randomization` and a profile that adds only `mug` to `per_object`.
+These cases use the task defaults, which leave shader variation off.
+
+- With no material options, defer the mapping check. Still reject `--asset mug=example`.
+  Replay enables replacement if the repository's `assets/materials/` directory is present, even if empty. In that case, reject `mug`. If the directory is absent, ignore the mapping.
+- Supplying `--materials_path` enables replacement by default. Reject `mug` before launch without inspecting the folder.
+- With either `--enable_material_replacement` or `--enable_material_properties`, reject `mug` before launch.
+- With `--disable_material_replacement` alone, ignore the mapping.
 
 #### Environment counts
 
@@ -94,13 +111,14 @@ Validate the resolved controls used to determine activation before deciding whet
 For example, a joint noise magnitude must be finite and nonnegative, even when annotation restores recorded joints.
 
 An explicit value requests sampling if it enables the property, even when it replaces another enabling value.
-A range that only sets bounds, such as `orientation_range_deg`, never requests sampling by itself.
+A range that only sets bounds never requests sampling by itself. Examples include the pot's `region_size` and `orientation_range_deg`.
 A shared switch requests a property only when the other settings also meet its activation conditions.
 
 Reject explicit requests for properties that cannot affect the episode.
 Ignore unused settings that do not request sampling. An inherited reset sample that recorded state replaces does not count as a request.
 
 Validate every randomization setting the run uses, including defaults and ranges used to compute scheduled poses.
+Validate ranges used to configure a reset even if the command later restores recorded poses. For example, reject a pot `region_size` of `[0.38]` in replay.
 Reject invalid forms, nonfinite numbers, values outside the allowed set or limits, missing prerequisites, and conflicts.
 Enforce the combination's restrictions even when a default activates the property.
 
@@ -116,7 +134,6 @@ Lighting randomization requires both domain randomization and an environment map
 When domain randomization is off, ignore the map path even if supplied on the command line.
 In render-only replay, reject an explicit lighting request when `randomize_on_reset` is false. No control steps occur, so an interval cannot trigger a draw.
 R8 checks whether the path was supplied. It does not check whether the folder exists or contains usable maps.
-The file flags decisions that depend on local assets. Commands enforce only restrictions they can establish from inputs alone.
 
 The README recommends CPU physics for pot evaluation with held-out materials. The file marks this guidance as advisory.
 Accept otherwise valid GPU runs with `--use-unseen-materials`, a custom material folder, or both.
@@ -206,7 +223,9 @@ CI requires all of the following.
 - The R7 lists and all entry details match the fields and operators the commit can evaluate.
 - For every combination, property, and option requirement, compare the command's startup decision with an independent reader's decision on the same available inputs. The reader uses the JSON file and its documented rules without running SimScale. Test each option conflict with valid and invalid inputs. Every shipped configuration passes for its supported uses.
 - When the controller is unknown at startup, compare the follower and reader using the rule that at least one controller must support the run. Check each named controller's answer separately against R4.
-- Tests cover every R8 example and each rejection category a command can receive. They verify the exit code, error message, and that Isaac Sim never starts on rejection.
+- For pot replay, verify that the command and reader defer the mapping check when material library availability is unknown. Test the deferred check separately by simulating both directory states, present and absent. Cover the explicit material options and the invalid asset role.
+- For `--batch_size 0 --diagnostics_only` without `--diagnostics_dir`, verify that one replay invocation reports both the invalid count and the missing directory option.
+- Tests cover every R8 example and each rejection category a command can receive. Verify the exit code and error message for each rejection. Intercept simulator launch to verify that accepted inputs reach it and rejected startup inputs do not.
 
 ### Conditions
 
