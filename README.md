@@ -479,7 +479,7 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Prediction timing.** Return `[batch, horizon, 14]` with at least `n_action_steps` actions, or `[batch, 14]` when `n_action_steps` is 1. You can also return the four named components: `left_arm`, `left_gripper`, `right_arm`, and `right_gripper`. History offsets count control steps backward; missing history repeats the first observation. Set `warmup_steps` to hold the current pose before the first action. If your model keeps memory, clear it in `on_episode_end(slot)` when that environment resets. `inputs.slots` identifies the environment rows in each inference batch.
 
-**Language.** `--task-description` reaches the YAM wrapper as `inputs.task_description` and custom policies as `observations["task_description"]`. A different description requires a new output directory when resuming.
+**Language.** `--task-description` reaches the YAM wrapper as `inputs.task_description` and custom policies as `observations["task_description"]`. For a value that starts with a hyphen, attach it to the option with `=`, as in `--task-description=-x`. Quote text with spaces, as in `--task-description="move -x = 5"`. A different description requires a new output directory when resuming.
 
 **Training settings.** Use `--camera-width`, `--camera-height`, and `--image-downsample-factor` to match your training images. Set history offsets and `n_action_steps` in the policy config to match training. If training used different controller gains or randomization, match them in the [task settings](#71-changing-parameters) or pass a JSON object with the same keys via `--task-overrides`.
 

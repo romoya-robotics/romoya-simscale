@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 from shutil import copyfileobj
 from stat import S_ISREG
 import subprocess
@@ -72,6 +73,16 @@ def _scan_tree(root: Path) -> tuple[Versions, Versions]:
                 raise ValueError(f"Expected a regular evaluation input file: {path}")
             files[path] = _file_version(info)
     return files, directories
+
+
+def _worker_option(flag: str, value: str | Path | int) -> list[str]:
+    """Bind option-like text while keeping staged paths replaceable by flag."""
+    text = str(value)
+    if not text.startswith("-"):
+        return [flag, text]
+    if isinstance(value, Path):
+        return [flag, str(value.absolute())]
+    return [f"{flag}={text}"]
 
 
 def _prepare_worker(command: list[str], device: str, directory: str, snapshots: dict[str, str]) -> tuple[list[str], dict[str, str]]:
@@ -312,8 +323,8 @@ def _evaluate(resources: ExitStack) -> int:
     records = []
     for pair in pairs:
         output = args.output_root / pair.name / "eval_metadata.json"
-        command = [sys.executable, str(worker), "--task", args.task,
-                   "--policy", args.policy, "--output", str(output),
+        command = [sys.executable, str(worker), *_worker_option("--task", args.task),
+                   *_worker_option("--policy", args.policy), *_worker_option("--output", output),
                    "--episodes", str(args.episodes), "--num-envs", str(args.num_envs),
                    "--timeout-steps", str(args.timeout_steps), "--seed", str(args.seed),
                    "--observations", args.observations]
@@ -321,7 +332,7 @@ def _evaluate(resources: ExitStack) -> int:
             command.append("--headless")
         if args.dry_run:
             for role, path in pair.assets.items():
-                command += ["--asset", f"{role}={path}"]
+                command += _worker_option("--asset", f"{role}={path}")
         for flag, value in [
             ("--policy-config", args.policy_config),
             ("--task-description", args.task_description),
@@ -333,14 +344,14 @@ def _evaluate(resources: ExitStack) -> int:
             ("--image_downsample_factor", args.image_downsample_factor),
         ]:
             if value is not None:
-                command += [flag, str(value)]
+                command += _worker_option(flag, value)
         if args.enable_domain_randomization:
             command.append("--enable-domain-randomization")
         if args.use_unseen_materials:
             command.append("--use-unseen-materials")
         if args.record_video:
-            command += ["--record-video-dir", str(output.parent / "videos"),
-                        "--video-camera", args.video_camera]
+            command += _worker_option("--record-video-dir", output.parent / "videos")
+            command += _worker_option("--video-camera", args.video_camera)
         records.append((pair, output, command))
 
     if args.dry_run:
@@ -348,7 +359,7 @@ def _evaluate(resources: ExitStack) -> int:
             device = "pending resume checks" if args.resume else devices[index % len(devices)]
             print(f"{pair.name}: device={device} "
                   f"assets={pair.assets} output={output}")
-            print(" ".join(command))
+            print(shlex.join(command))
         return 0
 
     destination = args.output_root / "evaluation_summary.json"
@@ -438,7 +449,7 @@ def _evaluate(resources: ExitStack) -> int:
     imports: dict[WorkerImports, str] = {}
     for pair, _, command in records:
         for role, path in pair.assets.items():
-            command += ["--asset", f"{role}={copies[resolved[path]]}"]
+            command += _worker_option("--asset", f"{role}={copies[resolved[path]]}")
         command += ["--device", "cpu" if devices == ["cpu"] else "cuda:0"]
         for device in devices:
             imports[_worker_imports(command, device, modules, snapshots)] = f"{device} (pair {pair.name})"
