@@ -35,12 +35,8 @@ class TestResume:
     @fixture(autouse=True)
     def setup(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
         self.out = tmp_path
-        self.asset = tmp_path / "assets/objects/pots/pot"
-        self.asset.mkdir(parents=True)
-        other = tmp_path / "assets/other"
-        other.mkdir()
-        self.pair = Pair("pair", {"pot": str(self.asset)})
-        self.other = Pair("other", {"pot": str(other)})
+        self.pair = Pair("pair", {"pot": str(tmp_path / "pot")})
+        self.other = Pair("other", {"pot": str(tmp_path / "other-pot")})
         self.result = tmp_path / self.pair.name / "eval_metadata.json"
         monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
         self.job = Mock(return_value=1)
@@ -74,7 +70,7 @@ class TestResume:
         folder = self.out / "settings"
         folder.mkdir()
         path = folder / "settings.json"
-        path.write_text("{}")
+        path.write_text('{"sim": {"decimation": 2}}')
 
         def read_settings(command: list[str], **_: object) -> int:
             original = folder.rename(self.out / "original")
@@ -83,7 +79,7 @@ class TestResume:
             settings = Path(command[command.index(flag) + 1]).read_text()
             folder.rename(self.out / "replacement")
             original.rename(folder)
-            assert json.loads(settings) == {}
+            assert json.loads(settings) == {"sim": {"decimation": 2}}
             return 1
 
         self.job.side_effect = read_settings
@@ -129,15 +125,12 @@ class TestResume:
         pipe.unlink(missing_ok=True)
         os.mkfifo(pipe)
 
-        args = [options[name]] if name in options else []
-        self.reject_pipe(pipe, *args)
-
-    def reject_pipe(self, pipe: Path, *args: str) -> None:
         def guard(path: Path, *_args: object, **kwargs: object) -> object:
             if path == pipe and not kwargs.get("opener"):
                 raise AssertionError(f"Blocking open on {pipe}")
             return DEFAULT
 
+        args = [options[name]] if name in options else []
         with (
             patch("io.open", wraps=io.open, side_effect=guard),
             patch("builtins.open", wraps=open, side_effect=guard),
@@ -210,12 +203,8 @@ class TestResume:
         original = json.loads(summary_path.read_text())["results"][0]
         saved = json.loads(self.result.read_text()) | {"success_rate": 0}
         self.job.edit = lambda: self.result.write_text(json.dumps(saved))
-        assert (
-            _run(
-                self.out, [self.pair, self.other], "--devices=4,7", "--resume"
-            )
-            == 0
-        )
+        pairs = [self.pair, self.other]
+        assert _run(self.out, pairs, "--devices=4,7", "--resume") == 0
         assert self.job.call_count == 2
         assert self.job.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "7"
         summary = json.loads(summary_path.read_text())
@@ -363,8 +352,7 @@ class TestResume:
         (root / name).write_bytes(b"original")
 
         def swap() -> None:
-            original = self.out / "original"
-            root.rename(original)
+            original = root.rename(self.out / "original")
             root.mkdir()
             (root / name).write_bytes(b"replacement")
             root.rename(self.out / "replacement")
