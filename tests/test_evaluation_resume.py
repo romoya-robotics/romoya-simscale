@@ -69,6 +69,31 @@ class TestResume:
         self.job.assert_not_called()
         assert snapshot() == before
 
+    @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
+    def test_config_swap(self, flag: str) -> None:
+        folder = self.out / "settings"
+        folder.mkdir()
+        path = folder / "settings.json"
+        path.write_text("{}")
+
+        def read_settings(command: list[str], **_: object) -> int:
+            original = folder.rename(self.out / "original")
+            folder.mkdir()
+            path.write_text('{"changed": true}')
+            settings = Path(command[command.index(flag) + 1]).read_text()
+            folder.rename(self.out / "replacement")
+            original.rename(folder)
+            assert json.loads(settings) == {}
+            return 1
+
+        self.job.side_effect = read_settings
+        assert _run(self.out, [self.pair], f"{flag}={path}") == 0
+
+    @mark.parametrize("ids", ["0,+0", "0,-0", "0,GPU-abc", "GPU-ab,GPU-abc"])
+    def test_ambiguous_devices(self, ids: str) -> None:
+        with raises(SystemExit, match="2"):
+            _run(self.out, [self.pair], f"--devices={ids}", "--dry-run")
+
     def test_regular_configs(self) -> None:
         policy = self.out / "policy.json"
         policy.write_text('{"n_action_steps": 1}')
