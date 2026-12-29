@@ -88,7 +88,8 @@ def _worker_search_path(command: list[str], device: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(paths))
 
 
-def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[str, ...]) -> tuple[InputFiles, Versions]:
+def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[str, ...],
+                 requires_model: bool) -> tuple[InputFiles, Versions]:
     paths: InputFiles = {}
     versions: Versions = {}
     for key in ("model_path", "checkpoint"):
@@ -101,7 +102,6 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
                 versions.update(directories)
             elif root.is_file():
                 paths[root] = []
-    requires_model = args.policy == "simscale.evaluation.yam_policy_wrapper:create_policy"
     for module in (m for m in (args.policy, config.get("model")) if isinstance(m, str) and m):
         search = reachable = roots
         for part in module.partition(":")[0].split("."):
@@ -119,9 +119,12 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
             if selected and len(candidates) > 1:
                 portions = candidates
                 candidates = [selected]
-                if selected.submodule_search_locations and selected.origin.endswith(".py"):
-                    source = selected.loader.get_source(part)
-                    names = compile(source, selected.origin, "exec", dont_inherit=True).co_names
+                if selected.submodule_search_locations and selected.origin.endswith((".py", ".pyc")):
+                    if selected.origin.endswith(".pyc"):
+                        names = selected.loader.get_code(part).co_names
+                    else:
+                        source = selected.loader.get_source(part)
+                        names = compile(source, selected.origin, "exec", dont_inherit=True).co_names
                     if "extend_path" in names and "__path__" in names:
                         candidates.extend(spec for spec in portions if spec is not selected)
             reachable = tuple(loc for spec in candidates for loc in spec.submodule_search_locations or ())
@@ -319,6 +322,10 @@ def _evaluate(resources: ExitStack) -> int:
         parser.error("--policy-config must contain a JSON object")
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
+    requires_model = args.policy == "simscale.evaluation.yam_policy_wrapper:create_policy"
+    model = policy_config.get("model")
+    if requires_model and (not isinstance(model, str) or model.count(":") != 1 or not all(model.split(":"))):
+        raise ValueError(f"Policy config needs model=MODULE:CLASS, got {model!r}")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
     expected_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
     search_paths = {
@@ -328,9 +335,9 @@ def _evaluate(resources: ExitStack) -> int:
     first, *others = search_paths
 
     def worker_inputs() -> tuple[InputFiles, Versions]:
-        inputs = _input_files(args, policy_config, first)
+        inputs = _input_files(args, policy_config, first, requires_model)
         for other in others:
-            if _input_files(args, policy_config, other) != inputs:
+            if _input_files(args, policy_config, other, requires_model) != inputs:
                 raise ValueError(f"Evaluation inputs differ on devices {search_paths[first]} and {search_paths[other]}")
         return inputs
 
