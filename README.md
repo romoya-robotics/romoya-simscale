@@ -324,9 +324,11 @@ The YAM leader polls both arms at 50 Hz by default. Use `--hz` to change the pol
 
 State replay renders each pose and writes a LeRobot dataset. The example keeps every frame, preserves recorded actions and proprioception, and produces new top and wrist camera videos. Use a fresh output directory for each export.
 
-State replay and annotation pair each action with the scene just before it. If a recording has one more state than actions, replay treats the last state as the result of the final action.
+When the recording includes saved states, state replay and annotation restore the scene before each action. If there is one more state than actions, the last state is the result of the final action. Without saved states, annotation restores the initial scene once and runs the actions. The resulting motion can differ from the recording.
 
-When the counts match, replay compares the recorded arm and finger positions with the saved states. If the joints stay still and match the saved states but differ from the reset pose, replay starts from the first saved state. Without joint observations, it assumes the recorder saved states after each action.
+With equal counts, replay compares the recorded arm and finger positions with the saved states. If the joints stay still and match the saved states but differ from the reset pose, replay starts from the first saved state. Without joint observations, replay assumes the recorder saved states after each action.
+
+If the first joint readings differ from the reset pose, replay checks the later readings against the preceding states. When they match and joint motion confirms the timing, the log says `Reconstructed initial joint positions`. Replay uses the first measured arm and leading finger positions for frame zero. Object poses, velocities, and unobserved joints still come from the reset snapshot. The source recording stays unchanged.
 
 If the log says `Replay timing is ambiguous`, compare the named episode's first moving frame with the source before using the export. The observed joints fit both layouts and the first state matches the initial scene. Replay assumes the recorder saved states before each action. If it saved them afterward and the first action changed nothing, motion can appear one frame early.
 

@@ -106,8 +106,8 @@ def test_right_arm_motion_resolves_timing(
         assert torch.equal(joints[0], positions[index])
     reset = episode.initial["articulation"]["right_arm"]["joint_position"]
     assert not reset.any()
-    if first == (0.0, 0.0) or saved == slice(3):
-        assert not caplog.messages
+    recovered = first != (0.0, 0.0) and saved.start == 1
+    assert len(caplog.messages) == int(recovered)
 
 
 @pytest.mark.parametrize("width", [14, 16])
@@ -176,14 +176,11 @@ def test_single_post_step_keeps_the_result_state(
     assert not caplog.messages
 
 
-@pytest.mark.parametrize(
-    "saved, conflict, expected_m",
-    [
-        (slice(4), False, [0.30, 0.27, 0.22]),
-        (slice(1, 4), False, [0.30, 0.30, 0.22]),
-        (slice(1, 4), True, [0.30, 0.30, 0.22]),
-    ],
-)
+@pytest.mark.parametrize("saved, conflict, expected_m", [
+    (slice(4), False, [0.30, 0.27, 0.22]),
+    (slice(1, 4), False, [0.30, 0.30, 0.22]),
+    (slice(1, 4), True, [0.30, 0.30, 0.22]),
+])
 def test_missing_or_conflicting_observations(
     saved: slice, conflict: bool, expected_m: list[float],
     caplog: pytest.LogCaptureFixture,

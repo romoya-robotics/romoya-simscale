@@ -121,13 +121,14 @@ class ReplayTimeline:
     """Align a source episode's simulator states with its policy actions.
 
     Isaac Lab normally records a post-step state. Some collection tools store
-    pre-step states, sometimes including one extra terminal state. At equal
-    lengths, use arm and finger observations when available.
+    pre-step states, sometimes including one extra terminal state. The saved
+    arm and finger readings help resolve timing when the counts match.
     Timing is resolved per episode because one HDF5 can contain both layouts.
     """
 
     def __init__(self, episode: Any, *, episode_name: str = "unnamed") -> None:
         self.episode = episode
+        self._initial = episode.get_initial_state()
         self.states_before_actions = False
         obs = episode.data.get("obs", {})
         arms = episode.data.get("states", {}).get("articulation", {})
@@ -139,68 +140,61 @@ class ReplayTimeline:
             return
         if not obs or not arms:
             return
-
         actions = episode.data["actions"]
-        initial = episode.get_initial_state()
-        initial_arms = (initial or {}).get("articulation", {})
-        reset_checks: list[tuple[torch.Tensor, torch.Tensor]] = []
-        post_step_matches: list[bool] = []
-        grippers: list[tuple[torch.Tensor, torch.Tensor]] = []
+        initial_arms = (self._initial or {}).get("articulation", {})
+        corrected = {}
+        arm_pairs, fingers = [], []
         for side in ("left", "right"):
             joints = obs.get(f"{side}_arm_joint_pos")
             states = arms.get(f"{side}_arm", {}).get("joint_position")
             if states is None or states.ndim != 2 or len(states) != count:
                 continue
-            reset = initial_arms.get(f"{side}_arm", {}).get("joint_position")
-            if reset is not None and (reset.ndim != 2 or len(reset) != 1):
-                reset = None
+            name = f"{side}_arm"
+            reset = initial_arms.get(name, {}).get("joint_position")
+            finger = obs.get(f"{side}_gripper_state")
+            channels = []
             if joints is not None and joints.shape[:1] == (count,) and 0 < joints.numel() <= states.numel():
-                joints = joints.reshape(count, -1)
-                arm_width = joints.shape[1]
-                positions = states[:, :arm_width]
-                if not torch.equal(joints, positions):
-                    return
-                post_step_matches.append(torch.equal(joints[1:], positions[:-1]))
-                if reset is not None and reset.shape[1] >= arm_width:
-                    reset_checks.append((joints[:1], reset[:, :arm_width]))
+                width = joints.numel() // count
+                channels.append((arm_pairs, joints.reshape(count, width), slice(width)))
             elif isinstance(actions, torch.Tensor) and actions.ndim == 2 and actions.shape[1] % 2 == 0:
-                arm_width = actions.shape[1] // 2 - 1
+                width = actions.shape[1] // 2 - 1
             else:
                 continue
+            if (finger is not None and finger.shape[:1] == (count,)
+                    and finger.numel() == count and 0 < width < states.shape[1]):
+                channels.append((fingers, finger.reshape(count, 1), slice(width, width + 1)))
+            for group, observed, columns in channels:
+                group.append((observed, states[:, columns]))
+                if reset is None or reset.ndim != 2 or len(reset) != 1 or reset.shape[1] < columns.stop:
+                    continue
+                if not torch.equal(observed[:1], reset[:, columns]):
+                    if name not in corrected:
+                        corrected[name] = dict(initial_arms[name], joint_position=reset.clone())
+                    corrected[name]["joint_position"][:, columns] = observed[:1]
 
-            finger = obs.get(f"{side}_gripper_state")
-            if finger is None or finger.shape[:1] != (count,) or finger.numel() != count:
-                continue
-            if 0 < arm_width < states.shape[1]:
-                finger = finger.reshape(count)
-                grippers.append((finger, states[:, arm_width]))
-                if reset is not None and reset.shape[1] > arm_width:
-                    reset_checks.append((finger[:1], reset[:, arm_width]))
-
-        if not post_step_matches and not grippers:
-            return
-        if not all(post_step_matches):
+        logger = logging.getLogger(__name__)
+        pairs = arm_pairs + fingers
+        for group in (arm_pairs, fingers):
+            if not all(torch.equal(q, s) for q, s in group):
+                if corrected and all(torch.equal(q[1:], s[:-1]) for q, s in pairs) and any(
+                    not torch.equal(q[1:], s[1:]) for q, s in pairs
+                ):
+                    self._initial = dict(self._initial, articulation=initial_arms | corrected)
+                    logger.warning("Reconstructed initial joint positions for %s", episode_name)
+                return
+            if not all(torch.equal(q[1:], s[:-1]) for q, s in group):
+                self.states_before_actions = True
+                return
+        if corrected:
             self.states_before_actions = True
-            return
-
-        if not all(torch.equal(finger, saved) for finger, saved in grippers):
-            return
-        if not all(
-            torch.equal(finger[1:], saved[:-1]) for finger, saved in grippers
-        ) or any(not torch.equal(first, reset) for first, reset in reset_checks):
-            self.states_before_actions = True
-        elif count > 1 and _same_state(initial, episode.get_state(0)):
-            logging.getLogger(__name__).warning(
-                "Replay timing is ambiguous for %s. Assuming pre-step states "
-                "because the first state matches the initial state.",
-                episode_name,
-            )
+        elif pairs and count > 1 and _same_state(self._initial, episode.get_state(0)):
+            logger.warning("Replay timing is ambiguous for %s. Assuming pre-step states.", episode_name)
             self.states_before_actions = True
 
     def before_action(self, index: int) -> dict[str, Any]:
         """Return the complete simulator state before action index."""
         if not self.states_before_actions and index == 0:
-            state = self.episode.get_initial_state()
+            state = self._initial
         else:
             state = self.episode.get_state(index if self.states_before_actions else index - 1)
         if state is None:
