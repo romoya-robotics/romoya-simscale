@@ -74,29 +74,25 @@ def _scan_tree(root: Path) -> tuple[Versions, Versions]:
     return files, directories
 
 
-def _worker_command(command: list[str], directory: str, snapshots: dict[str, str]) -> list[str]:
+def _prepare_worker(command: list[str], device: str, directory: str, snapshots: dict[str, str]) -> tuple[list[str], dict[str, str]]:
     command = command.copy()
     for flag, contents in snapshots.items():
         snapshot = Path(directory) / f"{flag[2:]}.json"
         snapshot.write_text(contents)
         command[command.index(flag) + 1] = str(snapshot)
-    return command
-
-
-def _worker_environment(device: str, directory: str) -> dict[str, str]:
     environment = dict(os.environ, PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
     if device != "cpu":
         environment["CUDA_VISIBLE_DEVICES"] = device
-    return environment
+    return command, environment
 
 
 def _worker_imports(command: list[str], device: str, modules: list[str], snapshots: dict[str, str]) -> WorkerImports:
     with TemporaryDirectory() as directory:
         output = Path(directory) / "paths.json"
-        command = _worker_command(command, directory, snapshots)
+        command, environment = _prepare_worker(command, device, directory, snapshots)
         subprocess.check_call(
             [command[0], "-X", f"simscale_report_path={output}", "-X", f"simscale_modules={json.dumps(modules)}", *command[1:]],
-            env=_worker_environment(device, directory),
+            env=environment,
             stdout=subprocess.DEVNULL,
         )
         paths, origins = json.loads(output.read_bytes())
@@ -144,7 +140,7 @@ def _input_files(
 
 
 def _settings_digest(
-    args: argparse.Namespace, files: InputFiles, versions: Versions, policy_config: dict, task_overrides: dict,
+    args: argparse.Namespace, files: InputFiles, versions: Versions, policy_config: dict, task_overrides: dict, task_config: dict,
 ) -> str:
     excluded = {
         "asset_category", "assets_root", "devices", "dry_run", "output_root",
@@ -153,7 +149,6 @@ def _settings_digest(
     settings = {key: value for key, value in vars(args).items() if key not in excluded}
     settings["policy_config_contents"] = policy_config
     settings["task_overrides_contents"] = task_overrides
-    task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
     directories = sorted(str(path) for path in versions.keys() - files.keys())
@@ -363,6 +358,15 @@ def _evaluate(resources: ExitStack) -> int:
         parser.error("--policy-config must contain a JSON object")
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
+    task_config = get_task_config(args.task, "evaluation", task_overrides)
+    rendering = task_config["rendering"]
+    width = args.camera_width or rendering["render_width"]
+    height = args.camera_height or rendering["render_height"]
+    factor = args.image_downsample_factor or rendering["image_downsample_factor"]
+    if min(width, height, factor) <= 0:
+        raise ValueError(f"Camera dimensions and downsample factor must be positive, got {width}x{height} and {factor}")
+    if "rgb" in modalities and (width % factor or height % factor):
+        raise ValueError(f"RGB dimensions {width}x{height} must be divisible by the downsample factor {factor}")
     import_spec = re.compile(r"[^:\s]+:[^:\s]+")
     if not import_spec.fullmatch(args.policy):
         raise ValueError(f"--policy must be MODULE:FACTORY, got {args.policy!r}")
@@ -433,7 +437,7 @@ def _evaluate(resources: ExitStack) -> int:
 
     files, versions = worker_inputs()
     watch_parents(versions)
-    settings_digest = _settings_digest(args, files, versions, policy_config, task_overrides)
+    settings_digest = _settings_digest(args, files, versions, policy_config, task_overrides, task_config)
 
     def check_inputs(roots: Iterable[Path]) -> None:
         poller = select.poll()
@@ -541,8 +545,7 @@ def _evaluate(resources: ExitStack) -> int:
                     pending.rename(signature_file)
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
             with TemporaryDirectory(dir=output.parent) as directory, open(output.parent / "worker.log", "w", opener=regular_opener) as log:
-                environment = _worker_environment(device, directory)
-                command = _worker_command(command, directory, snapshots)
+                command, environment = _prepare_worker(command, device, directory, snapshots)
                 staged = Path(directory) / output.name
                 command[command.index("--output") + 1] = str(staged)
                 execution = subprocess.run(command, env=environment, stdout=log,

@@ -85,7 +85,7 @@ def main() -> int:
     parser.add_argument("--use-unseen-materials", action="store_true")
     add_camera_resolution_args(parser)
     add_simulation_args(parser)
-    args, modalities = parse_rollout_args(parser)
+    args, modalities = parse_rollout_args(parser, worker=True)
     assets = dict(args.asset)
     if len(assets) != len(args.asset):
         parser.error("Pass each asset role exactly once")

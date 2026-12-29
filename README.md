@@ -483,7 +483,9 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Training settings.** Use `--camera-width`, `--camera-height`, and `--image-downsample-factor` to match your training images. Set history offsets and `n_action_steps` in the policy config to match training. If training used different controller gains or randomization, match them in the [task settings](#71-changing-parameters) or pass a JSON object with the same keys via `--task-overrides`.
 
-Use positive integers for `--episodes`, `--num-envs`, and `--timeout-steps`. Separate observation names with commas. The launcher rejects empty entries, including a trailing comma, even with `--dry-run`.
+**Rollout arguments.** Use positive integers for `--episodes`, `--num-envs`, camera dimensions, `--image-downsample-factor`, and `--timeout-steps`. Set `--seed` to an integer from 0 through 4294967295. For `--observations`, separate names with commas and omit trailing commas. Supported names are `rgb`, `depth`, `proprioception`, and `background_mask`.
+
+The launcher checks these arguments even with `--dry-run`. A preview lists pairs without loading task overrides. On a real run, the launcher combines the task settings with your overrides before writing a run signature. For RGB observations, the downsample factor must divide both camera dimensions evenly.
 
 **Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds.
 
