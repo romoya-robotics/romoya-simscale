@@ -324,6 +324,14 @@ The YAM leader polls both arms at 50 Hz by default. Use `--hz` to change the pol
 
 State replay renders each pose and writes a LeRobot dataset. The example keeps every frame, preserves recorded actions and proprioception, and produces new top and wrist camera videos. Use a fresh output directory for each export.
 
+When the recording includes saved states, state replay and annotation restore the scene before each action. If there is one more state than actions, the last state is the result of the final action. Without saved states, annotation restores the initial scene once and runs the actions. The resulting motion can differ from the recording.
+
+With equal counts, replay compares the recorded arm and finger positions with the saved states. If the joints stay still and match the saved states but differ from the reset pose, replay starts from the first saved state. Without joint observations, replay assumes the recorder saved states after each action.
+
+If the first joint readings differ from the reset pose, replay checks the later readings against the preceding states. When they match and joint motion confirms the timing, the log says `Reconstructed initial joint positions`. Replay uses the first measured arm and leading finger positions for frame zero. Object poses, velocities, and unobserved joints still come from the reset snapshot. The source recording stays unchanged.
+
+If the log says `Replay timing is ambiguous`, compare the named episode's first moving frame with the source before using the export. The observed joints fit both layouts and the first state matches the initial scene. Replay assumes the recorder saved states before each action. If it saved them afterward and the first action changed nothing, motion can appear one frame early.
+
 With `--state_render_only --camera_renderer isaac_rtx --device cuda:0`, replay uses Isaac Lab’s transform conversion to keep camera views aligned with recorded poses between physics steps. Physics stays on the GPU.
 
 To watch the replay on a machine with a display, omit `--headless`. Keep `--enable_cameras` to record the camera views.
@@ -354,7 +362,28 @@ uv run scripts/mimic/annotate_demos.py --task PutPotOnCooktop-Mimic-v0 --auto --
     --assets_root_path "$TASK_DIR/objects" --headless
 ```
 
-For manual annotation, omit `--auto` and `--headless`. In the viewer, **N** plays, **B** pauses, **S** marks the next boundary for the current arm, and **Q** skips the episode. To use the published boundaries, pass `"$TASK_DIR/annotated/annotated_pot_000000.hdf5"` directly to generation.
+For manual annotation, omit `--auto` and `--headless`. In the viewer, **N** plays, **B** pauses, **S** marks the next signal in the printed list, and **Q** skips the episode. A signal shared by both arms appears only on the first pass that needs it.
+
+For the pot task, mark these signals in order on each pass.
+
+| Pass | Signals |
+| --- | --- |
+| Left arm | `left_grasping`, `pot_ready`, `above_obj1`, `post_release_replay_done` |
+| Right arm | `right_motion_started`, `both_grasping` |
+
+Mark `above_obj1` when the pot is over the cooktop. Mark `right_motion_started` when the right arm approaches the pot after the left arm grasps it.
+
+Both passes use the same frame numbers. Mark `both_grasping` **before** the frame you marked for `pot_ready` on the left pass. For example, if `pot_ready` is at frame 254, mark `both_grasping` at frame 253 or earlier. Mark `post_release_replay_done` at least 16 frames after `pot_ready` to allow for the task’s timing offsets.
+
+Keep subtask boundaries off the first and last frames. Manual annotation skips an episode if boundaries are out of order or too close together, or if a timing offset puts a start or target outside the recording. Each arm needs at least one frame per remaining subtask.
+
+By default, generation adds 15 frames to `right_motion_started` for the charger task and to `left_tree_motion_started` for the mug task. In both cases, four subtasks remain on that arm. For a recording with frames 0 through 436, mark the signal by frame 418 so those subtasks can use frames 433 through 436.
+
+To correct a skipped episode, repeat annotation with a fresh output filename. Also repeat annotation if an older manual pot file lacks `above_obj1` or `right_motion_started`.
+
+Use the newly generated annotations for the next step. In `annotated_pot_000000.hdf5` from dataset revision `cf30d459`, the first joint observation is the reset pose. Each subsequent joint observation matches the preceding frame in the source demonstration.
+
+Use the same physics device when comparing subtask boundaries across runs. CPU and GPU physics can detect release at different frames.
 
 <a name="44-synethetic-data-generation"></a>
 

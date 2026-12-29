@@ -1,7 +1,8 @@
 """Replay recorded states and actions, export observations and resume saved episodes."""
 
 import json
-from collections.abc import Callable, Sequence
+import logging
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -46,54 +47,165 @@ def restore_action_initial_state(scene, state, env_ids):
     scene.write_data_to_sim()
 
 
+def manual_signal_names(subtask_configs: Mapping[str, Sequence[object]]) -> dict[str, list[str]]:
+    """Prompt once per signal, placing source references before each boundary."""
+    fields = (
+        "source_start_signal",
+        "dynamic_forward_start_search_start_signal",
+        "dynamic_forward_start_search_end_signal",
+        "nearest_higher_start_search_end_signal",
+        "source_target_signal",
+        "subtask_term_signal",
+    )
+    seen: set[str] = set()
+    prompts: dict[str, list[str]] = {}
+    for arm, subtasks in subtask_configs.items():
+        prompts[arm] = []
+        for subtask in subtasks:
+            for field in fields:
+                name = getattr(subtask, field, None)
+                if name is not None and name not in seen:
+                    prompts[arm].append(name)
+                    seen.add(name)
+    return prompts
+
+
+def manual_signals(
+    subtask_configs: Mapping[str, Sequence[Any]], marks: Mapping[str, int], steps: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    """Check each arm's boundaries before building per-action signal flags."""
+    for arm, subtasks in subtask_configs.items():
+        for index, subtask in enumerate(subtasks):
+            last_start = len(steps) - (len(subtasks) - index)
+            if index == 0:
+                low, high = getattr(subtask, "first_subtask_start_offset_range", (0, 0))
+                if not 0 <= low <= high <= last_start:
+                    raise ValueError(f"{arm} first start {low}..{high} must fit 0..{last_start}")
+            limits = (("source_start_signal", last_start), ("source_target_signal", len(steps) - 1))
+            for field, limit in limits:
+                signal = getattr(subtask, field, None)
+                if signal is not None:
+                    offset = getattr(subtask, f"{field}_offset_steps", 0)
+                    if not 0 <= marks[signal] + offset <= limit:
+                        raise ValueError(f"{arm} {signal}={marks[signal]}{offset:+} must fit 0..{limit}")
+            if index == len(subtasks) - 1:
+                break
+            name = subtask.subtask_term_signal
+            frame = marks[name]
+            if frame <= 0:
+                raise ValueError(f"{arm} needs a rising edge after frame 0 for {name}={frame}")
+            following = subtasks[index + 1]
+            final = index + 1 == len(subtasks) - 1
+            next_name = "episode end" if final else following.subtask_term_signal
+            next_frame = len(steps) - 1 if final else marks[next_name]
+            gap = max(0, subtask.subtask_term_offset_range[1] - following.subtask_term_offset_range[0])
+            if frame + gap >= next_frame:
+                raise ValueError(
+                    f"{arm} requires {name}={frame} before {next_name}={next_frame}. "
+                    f"Minimum gap in frames: {gap + 1}"
+                )
+    return {name: steps >= frame for name, frame in marks.items()}
+
+
+def _same_state(initial: object, first: object) -> bool:
+    if isinstance(initial, dict) and isinstance(first, dict):
+        return initial.keys() == first.keys() and all(
+            _same_state(value, first[key]) for key, value in initial.items()
+        )
+    if isinstance(initial, torch.Tensor) and isinstance(first, torch.Tensor):
+        return torch.equal(initial, first)
+    return isinstance(initial, (int, float)) and isinstance(first, (int, float)) and initial == first
+
+
 class ReplayTimeline:
     """Align a source episode's simulator states with its policy actions.
 
     Isaac Lab normally records a post-step state. Some collection tools store
     pre-step states, sometimes including one extra terminal state. The saved
-    policy joint observations distinguish these formats even at equal lengths.
+    arm and finger readings help resolve timing when the counts match.
     Timing is resolved per episode because one HDF5 can contain both layouts.
     """
 
-    def __init__(self, episode):
+    def __init__(self, episode: Any, *, episode_name: str = "unnamed") -> None:
         self.episode = episode
+        self._initial = episode.get_initial_state()
         self.states_before_actions = False
         obs = episode.data.get("obs", {})
         arms = episode.data.get("states", {}).get("articulation", {})
         count = len(episode.data["actions"])
-        if not count:
+        if not count or "states" not in episode.data:
             return
-        same_index = []
-        previous_index = []
-        includes_terminal = False
+        if episode.get_state(count) is not None:
+            self.states_before_actions = episode.get_state(count + 1) is None
+            return
+        if not obs or not arms:
+            return
+        actions = episode.data["actions"]
+        initial_arms = (self._initial or {}).get("articulation", {})
+        corrected = {}
+        arm_pairs, fingers = [], []
         for side in ("left", "right"):
             joints = obs.get(f"{side}_arm_joint_pos")
             states = arms.get(f"{side}_arm", {}).get("joint_position")
-            if joints is None or states is None or joints.ndim != 2 or states.ndim != 2:
+            if states is None or states.ndim != 2 or len(states) != count:
                 continue
-            if len(joints) != count or len(states) < count or states.shape[1] < joints.shape[1]:
+            name = f"{side}_arm"
+            reset = initial_arms.get(name, {}).get("joint_position")
+            finger = obs.get(f"{side}_gripper_state")
+            channels = []
+            if joints is not None and joints.shape[:1] == (count,) and 0 < joints.numel() <= states.numel():
+                width = joints.numel() // count
+                channels.append((arm_pairs, joints.reshape(count, width), slice(width)))
+            elif isinstance(actions, torch.Tensor) and actions.ndim == 2 and actions.shape[1] % 2 == 0:
+                width = actions.shape[1] // 2 - 1
+            else:
                 continue
-            positions = states[:, :joints.shape[1]]
-            same_index.append(torch.equal(joints, positions[:count]))
-            previous_index.append(torch.equal(joints[1:], positions[:count - 1]))
-            includes_terminal |= len(states) == count + 1
-        self.states_before_actions = bool(same_index) and all(same_index) and (includes_terminal or not all(previous_index))
+            if (finger is not None and finger.shape[:1] == (count,)
+                    and finger.numel() == count and 0 < width < states.shape[1]):
+                channels.append((fingers, finger.reshape(count, 1), slice(width, width + 1)))
+            for group, observed, columns in channels:
+                group.append((observed, states[:, columns]))
+                if reset is None or reset.ndim != 2 or len(reset) != 1 or reset.shape[1] < columns.stop:
+                    continue
+                if not torch.equal(observed[:1], reset[:, columns]):
+                    if name not in corrected:
+                        corrected[name] = dict(initial_arms[name], joint_position=reset.clone())
+                    corrected[name]["joint_position"][:, columns] = observed[:1]
 
-    def before_action(self, index):
+        logger = logging.getLogger(__name__)
+        pairs = arm_pairs + fingers
+        for group in (arm_pairs, fingers):
+            if not all(torch.equal(q, s) for q, s in group):
+                if corrected and all(torch.equal(q[1:], s[:-1]) for q, s in pairs) and any(
+                    not torch.equal(q[1:], s[1:]) for q, s in pairs
+                ):
+                    self._initial = dict(self._initial, articulation=initial_arms | corrected)
+                    logger.warning("Reconstructed initial joint positions for %s", episode_name)
+                return
+            if not all(torch.equal(q[1:], s[:-1]) for q, s in group):
+                self.states_before_actions = True
+                return
+        if corrected:
+            self.states_before_actions = True
+        elif pairs and count > 1 and _same_state(self._initial, episode.get_state(0)):
+            logger.warning("Replay timing is ambiguous for %s. Assuming pre-step states.", episode_name)
+            self.states_before_actions = True
+
+    def before_action(self, index: int) -> dict[str, Any]:
         """Return the complete simulator state before action index."""
         if not self.states_before_actions and index == 0:
-            state = self.episode.get_initial_state()
+            state = self._initial
         else:
             state = self.episode.get_state(index if self.states_before_actions else index - 1)
         if state is None:
             raise ValueError(f"Missing recorded state before action {index}")
         return state
 
-    def after_action(self, index):
+    def after_action(self, index: int) -> dict[str, Any] | None:
         """Return the expected result state, or None for an unsaved terminal state."""
         return self.episode.get_state(index + int(self.states_before_actions))
 
-    def steps(self, mode="state"):
+    def steps(self, mode: str = "state") -> Iterator[tuple[dict[str, Any] | None, torch.Tensor]]:
         """Yield the initial or per-frame restore and every source action in order."""
         if mode not in ("state", "action"):
             raise ValueError(f"Unknown replay mode: {mode}")
@@ -226,7 +338,10 @@ def replay_state_batches(
             discard = recorder._discard_first_n_frames + recorder._discard_last_n_frames
             if any(count <= discard for count in lengths):
                 raise ValueError("Every replay episode must retain frames after trimming")
-            timelines = [ReplayTimeline(episode) for episode in episodes]
+            timelines = [
+                ReplayTimeline(episode, episode_name=episode_names[source_id])
+                for episode, source_id in zip(episodes, selected, strict=True)
+            ]
 
             env.reset(seed=seed + selected[0], warm_up=False)
             recorder._recording_active = False

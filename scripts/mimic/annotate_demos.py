@@ -2,7 +2,7 @@ r"""Mark the subtask boundaries of recorded demonstrations for DexMimicGen.
 
 Replay restores the available source states and steps the recorded actions so
 the task can measure contacts and motion. Automatic annotation records the
-task's subtask signals. In manual mode, an operator marks boundaries in Kit.
+task's subtask signals. In manual mode, an operator marks signals in Kit.
 The output HDF5 contains the annotated episodes. Set a seed to repeat the
 environment's randomization when regenerating labels.
 
@@ -17,6 +17,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from simscale.configs import resolve_device
 from simscale.configs.profile import load_task_profile
@@ -59,13 +60,13 @@ import contextlib
 import torch
 
 from isaaclab.envs import ManagerBasedRLMimicEnv
-from isaaclab.utils.datasets import EpisodeData, HDF5DatasetFileHandler
+from isaaclab.utils.datasets import HDF5DatasetFileHandler
 
 # Import task environments to trigger registration
 import simscale.envs.tasks
 import simscale.envs.mimic
 
-from simscale.utils.replay import ReplayTimeline
+from simscale.utils.replay import ReplayTimeline, manual_signal_names, manual_signals
 from simscale.utils.recorders import configure_annotation_recorder
 from simscale.utils.task_creation import create_task_environment
 from simscale.utils.assets import load_assets_instance_paths_from_dataset
@@ -97,7 +98,7 @@ def skip_episode_cb():
 
 
 def mark_subtask_cb():
-    """Mark a subtask boundary at the current action index (keyboard callback)."""
+    """Mark the next requested signal at the current action index."""
     global current_action_index, marked_subtask_action_indices
     marked_subtask_action_indices.append(current_action_index)
     print(f"Marked subtask signal at action index: {current_action_index}")
@@ -105,15 +106,16 @@ def mark_subtask_cb():
 
 # Replay source states and actions to record subtask signals.
 
-def replay_episode(env, episode: EpisodeData, success_term=None) -> bool:
+def replay_episode(
+    env: ManagerBasedRLMimicEnv, timeline: ReplayTimeline, success_term: Any = None,
+) -> bool:
     """Replay an episode using its saved states and actions.
     
-    Restore the source pose before applying each action. Saved policy joint
-    positions determine whether each episode stores pre-step or post-step states.
+    Restore the same pre-action state that ReplayTimeline uses for export.
 
     Args:
         env (ManagerBasedRLMimicEnv): The environment to replay the episode in.
-        episode (EpisodeData): The recorded episode data to replay.
+        timeline (ReplayTimeline): Source actions and their aligned states.
         success_term: Optional termination term to check for task success.
 
     Returns:
@@ -121,7 +123,7 @@ def replay_episode(env, episode: EpisodeData, success_term=None) -> bool:
     """
     global current_action_index, skip_episode, is_paused
     
-    timeline = ReplayTimeline(episode)
+    episode = timeline.episode
     initial_state = timeline.before_action(0)
 
     # Check if states are available for state-based replay
@@ -202,14 +204,16 @@ def replay_episode(env, episode: EpisodeData, success_term=None) -> bool:
     return True
 
 
-def annotate_episode_auto(env, episode: EpisodeData, success_term=None) -> bool:
+def annotate_episode_auto(
+    env: ManagerBasedRLMimicEnv, timeline: ReplayTimeline, success_term: Any = None,
+) -> bool:
     """Annotates an episode in automatic mode.
     
     Uses get_subtask_term_signals() to automatically detect subtask boundaries.
 
     Args:
         env (ManagerBasedRLMimicEnv): The environment to replay the episode in.
-        episode (EpisodeData): The recorded episode data to replay.
+        timeline (ReplayTimeline): Source actions and their aligned states.
         success_term: Optional termination term to check for task success.
 
     Returns:
@@ -218,7 +222,7 @@ def annotate_episode_auto(env, episode: EpisodeData, success_term=None) -> bool:
     global skip_episode
     skip_episode = False
     
-    is_episode_annotated_successfully = replay_episode(env, episode, success_term)
+    is_episode_annotated_successfully = replay_episode(env, timeline, success_term)
     
     if skip_episode:
         print("\tSkipping the episode.")
@@ -276,14 +280,17 @@ def annotate_episode_auto(env, episode: EpisodeData, success_term=None) -> bool:
     return is_episode_annotated_successfully
 
 
-def annotate_episode_manual(env, episode: EpisodeData, success_term, subtask_term_signal_names: dict) -> bool:
+def annotate_episode_manual(
+    env: ManagerBasedRLMimicEnv, timeline: ReplayTimeline, success_term: Any,
+    subtask_term_signal_names: dict[str, list[str]],
+) -> bool:
     """Annotates an episode in manual mode.
     
-    The user presses 'S' to mark subtask boundaries during replay.
+    Press 'S' to mark a boundary, source signal or search limit during replay.
 
     Args:
         env (ManagerBasedRLMimicEnv): The environment to replay the episode in.
-        episode (EpisodeData): The recorded episode data to replay.
+        timeline (ReplayTimeline): Source actions and their aligned states.
         success_term: Termination term to check for task success.
         subtask_term_signal_names (dict): Mapping from eef name to the list of
             subtask signal names to annotate for that eef.
@@ -311,7 +318,7 @@ def annotate_episode_manual(env, episode: EpisodeData, success_term, subtask_ter
             print('\tPress "Q" to skip the episode.\n')
             
             marked_subtask_action_indices = []
-            task_success_result = replay_episode(env, episode, success_term)
+            task_success_result = replay_episode(env, timeline, success_term)
             
             if skip_episode:
                 print("\tSkipping the episode.")
@@ -339,14 +346,14 @@ def annotate_episode_manual(env, episode: EpisodeData, success_term, subtask_ter
     
     try:
         annotated_episode = env.recorder_manager.get_episode(0)
-        num_actions = len(episode.data.get("actions", []))
+        num_actions = len(timeline.episode.data["actions"])
         
         # The recorder already holds the whole episode. Store one flag per action,
         # using the same time axis as the automatically recorded signals.
         steps = torch.arange(num_actions, device=env.device)
-        annotated_episode.data["obs"]["datagen_info"]["subtask_term_signals"] = {
-            name: steps >= boundary for name, boundary in subtask_term_signal_action_indices.items()
-        }
+        annotated_episode.data["obs"]["datagen_info"]["subtask_term_signals"] = manual_signals(
+            env.cfg.subtask_configs, subtask_term_signal_action_indices, steps
+        )
     
     except Exception as e:
         print(f"\t[ERROR] Failed to add annotations: {e}")
@@ -429,15 +436,9 @@ def main():
             print("[ERROR] Automatic annotation requires this method. Use manual mode instead.")
             return 0
     
-    # Get subtask term signal names for manual annotation
     subtask_term_signal_names = {}
     if not args.auto:
-        for eef_name, eef_subtask_configs in env.cfg.subtask_configs.items():
-            subtask_term_signal_names[eef_name] = [
-                subtask_config.subtask_term_signal 
-                for subtask_config in eef_subtask_configs
-                if subtask_config.subtask_term_signal is not None
-            ]
+        subtask_term_signal_names = manual_signal_names(env.cfg.subtask_configs)
         print(f"[INFO] Manual annotation mode - signals to annotate: {subtask_term_signal_names}")
     
     # Setup keyboard controls for manual annotation
@@ -464,13 +465,16 @@ def main():
             print(f"\n[INFO] Annotating episode #{episode_index} ({episode_name})")
             
             episode = dataset_file_handler.load_episode(episode_name, env.device)
+            timeline = ReplayTimeline(episode, episode_name=episode_name)
             
             # Annotate based on mode
             if args.auto:
-                is_annotated = annotate_episode_auto(env, episode, success_term=None)
+                is_annotated = annotate_episode_auto(env, timeline, success_term=None)
             else:
-                is_annotated = annotate_episode_manual(env, episode, success_term=None, 
-                                                        subtask_term_signal_names=subtask_term_signal_names)
+                is_annotated = annotate_episode_manual(
+                    env, timeline, success_term=None,
+                    subtask_term_signal_names=subtask_term_signal_names,
+                )
             
             if is_annotated and not skip_episode:
                 # Set success flag and export
