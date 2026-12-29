@@ -58,24 +58,25 @@ def _directory_files(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
             yield path, info
 
 
-def _worker_search_path(worker: Path) -> tuple[str, ...]:
-    """Read the worker interpreter's import roots without the launcher's Python flags."""
-    probe = "import json, sys\nwith open(sys.argv[1], 'x', encoding='utf-8') as f: json.dump(sys.path, f)"
+def _worker_environment(device: str, directory: str) -> dict[str, str]:
+    environment = dict(os.environ, PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
+    if device != "cpu":
+        environment["CUDA_VISIBLE_DEVICES"] = device
+    return environment
+
+
+def _worker_search_path(worker: Path, device: str) -> tuple[str, ...]:
     with TemporaryDirectory() as directory:
         output = Path(directory) / "paths.json"
         subprocess.check_call(
-            [sys.executable, "-B", "-P", "-c", probe, str(output)],
-            env={**os.environ, "PYTHONPYCACHEPREFIX": directory},
+            [sys.executable, str(worker), "--report-search-path", str(output)],
+            env=_worker_environment(device, directory),
             stdout=subprocess.DEVNULL,
         )
         paths = json.loads(output.read_bytes())
     if not isinstance(paths, list) or not paths or not all(isinstance(path, str) for path in paths):
         raise ValueError(f"Invalid worker search path: {paths!r}")
-    roots = [str(worker.parents[2])]
-    if not os.environ.get("PYTHONSAFEPATH"):
-        roots.append(str(worker.parent))
-    roots.extend(paths)
-    return tuple(dict.fromkeys(roots))
+    return tuple(dict.fromkeys(paths))
 
 
 def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[str, ...]) -> InputFiles:
@@ -114,7 +115,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=8, files={})
+    settings.update(signature_version=9, files={})
     for path, bindings in files.items():
         with path.open("rb") as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -273,8 +274,17 @@ def main() -> int:
         parser.error("--task-overrides must contain a JSON object")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
     expected_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
-    search_path = _worker_search_path(worker)
-    files = _input_files(args, policy_config, search_path)
+    search_paths = {_worker_search_path(worker, device): device for device in dict.fromkeys(devices)}
+    first, *others = search_paths
+
+    def worker_inputs() -> InputFiles:
+        inputs = _input_files(args, policy_config, first)
+        for other in others:
+            if _input_files(args, policy_config, other) != inputs:
+                raise ValueError(f"Evaluation inputs differ on devices {search_paths[first]} and {search_paths[other]}")
+        return inputs
+
+    files = worker_inputs()
     versions = {path: _file_version(path.stat()) for path in files} | configs
     settings_digest = _run_signature(args, files, policy_config, task_overrides)
 
@@ -297,7 +307,7 @@ def main() -> int:
         for root in roots:
             if asset_files(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
-        current = _input_files(args, policy_config, search_path)
+        current = worker_inputs()
         for path in current.keys() | versions.keys() | yaml_files():
             if current.get(path) != files.get(path) or _file_version(path.stat()) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
@@ -390,12 +400,9 @@ def main() -> int:
                     pending.write_text(signature + "\n")
                     pending.rename(signature_file)
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
-            environment = os.environ.copy()
-            if device != "cpu":
-                environment["CUDA_VISIBLE_DEVICES"] = device
             command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
             with TemporaryDirectory(dir=output.parent) as directory, (output.parent / "worker.log").open("w") as log:
-                environment.update(PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
+                environment = _worker_environment(device, directory)
                 staged = Path(directory) / output.name
                 command[command.index("--output") + 1] = str(staged)
                 execution = subprocess.run(command, env=environment, stdout=log,

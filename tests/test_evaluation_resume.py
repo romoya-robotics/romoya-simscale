@@ -251,6 +251,10 @@ class TestResume:
         policy = self.out / "simscale/evaluation/test_policy.py"
         policy.parent.mkdir(parents=True)
         policy.write_text("gain = 1")
+        source = Path(cli.__file__).resolve().parents[2]
+        worker = source / "simscale/evaluation/worker.py"
+        copyfile(worker, policy.with_name("worker.py"))
+        monkeypatch.setattr(cli.subprocess, "check_call", check_call)
         with patch.object(cli, "__file__", str(launcher)):
             assert _run(self.out, [self.pair]) == 0
             policy.write_text("gain = 2")
@@ -568,6 +572,8 @@ def test_invalid_worker_path(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
         (False, None),
         (True, "stale-pyc"),
         (True, "safe-path"),
+        (True, "worker-script"),
+        (True, "device"),
         (True, '{"event":"shutdown"}'),
         (True, '["log"]'),
         (False, "done"),
@@ -581,7 +587,8 @@ def test_cli_detects_worker_policy_edit(
     copyfile(cli.__file__, launcher)
     worker = tmp_path / "simscale/evaluation/worker.py"
     worker.parent.mkdir(parents=True)
-    worker.write_text("import local_policy\nraise SystemExit(1)\n")
+    source = Path(cli.__file__).resolve().parents[2]
+    copyfile(source / "simscale/evaluation/worker.py", worker)
     directory = tmp_path / "policies" if ignore_env else worker.parent
     directory.mkdir(exist_ok=True)
     policy = directory / "local_policy.py"
@@ -589,18 +596,23 @@ def test_cli_detects_worker_policy_edit(
     asset.mkdir(parents=True)
     (asset / "asset_size.json").write_text("{}")
     (asset / "001.usd").touch()
-    source = Path(cli.__file__).resolve().parents[2]
-    if ignore_env:
-        (tmp_path / "simscale/__init__.py").write_text(
-            f"__path__ = [{str(source / 'simscale')!r}]"
-        )
+    (tmp_path / "simscale/__init__.py").write_text(
+        f"import sys\n__path__ = [{str(source / 'simscale')!r}]\n"
+        f"if sys.argv[0] == {str(worker)!r}:\n"
+        "    import local_policy\n    raise SystemExit(1)\n"
+    )
     paths = (directory,) if ignore_env else (tmp_path, source)
-    if startup == "safe-path":
+    condition = {
+        "safe-path": "not sys.flags.safe_path",
+        "worker-script": "sys.argv[0].endswith('worker.py')",
+        "device": "os.environ.get('CUDA_VISIBLE_DEVICES') == '4'",
+    }.get(startup or "")
+    if condition:
         paths = (tmp_path,)
     site = paths[0] / "sitecustomize.py"
-    if startup == "safe-path":
+    if condition:
         site.write_text(
-            f"import sys\nif not sys.flags.safe_path:\n"
+            f"import os, sys\nif {condition}:\n"
             f"    sys.path.append({str(directory)!r})\n"
         )
     elif startup == "stale-pyc":
@@ -619,9 +631,11 @@ def test_cli_detects_worker_policy_edit(
         PYTHONPATH=pathsep.join(map(str, paths)),
         PYTHONIOENCODING=encoding,
     )
+    env.pop("CUDA_VISIBLE_DEVICES", None)
     env.pop("PYTHONSAFEPATH", None)
     env.pop("PYTHONPYCACHEPREFIX", None)
     entry = ["-m", "scripts.eval.evaluate"] if module else [str(launcher)]
+    device = "4" if startup == "device" else "cpu"
     command = [
         sys.executable,
         *(["-E"] if ignore_env else []),
@@ -630,12 +644,18 @@ def test_cli_detects_worker_policy_edit(
         "--policy=local_policy:create",
         "--asset-category=pot=Pot",
         "--seed=17",
-        "--devices=cpu",
+        f"--devices={device}",
         "--output-root=out",
         "--resume",
     ]
-    for gain, message in [(1, "failed on cpu"), (2, "different run settings")]:
+    errors = (f"failed on {device}", "different run settings")
+    for gain, message in enumerate(errors, start=1):
         policy.write_text(f"print('loaded gain {gain}')")
+        if device == "4" and gain == 1:
+            mixed = [*command, "--devices=4,5"]
+            check = run(mixed, cwd=tmp_path, env=env, capture_output=True)
+            assert check.returncode != 0 and b"devices" in check.stderr
+            assert not (tmp_path / "out").exists()
         result = run(command, cwd=tmp_path, env=env, capture_output=True)
         assert result.returncode != 0 and message in result.stderr.decode()
         log = tmp_path / "out/001/worker.log"
