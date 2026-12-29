@@ -24,6 +24,7 @@ from isaaclab.managers import RecorderManager, RecorderTerm, RecorderTermCfg, Da
 from isaaclab.envs import ManagerBasedEnv
 from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManagerCfg
 
+from simscale.configs.schema import RecordingCfg
 from simscale.datasets.metadata import is_finalized_success
 from simscale.robot.spec import get_robot
 from simscale.utils.video_tools import find_working_video_tools, working_video_tools_on_path
@@ -743,6 +744,10 @@ class LeRobotRecorderManager:
             robot_spec: Task-resolved robot spec that owns the active camera list.
             resume: Append to an existing, structurally complete LeRobot dataset.
         """
+        recording = RecordingCfg(
+            discard_first_n_frames=discard_first_n_frames,
+            discard_last_n_frames=discard_last_n_frames,
+        )
         from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
         self._base_width = base_width
@@ -763,8 +768,8 @@ class LeRobotRecorderManager:
 
         self._frame_spool = None
 
-        self._discard_first_n_frames = discard_first_n_frames
-        self._discard_last_n_frames = discard_last_n_frames
+        self._discard_first_n_frames = recording.discard_first_n_frames
+        self._discard_last_n_frames = recording.discard_last_n_frames
 
         self._image_downsample_factor = image_downsample_factor
 

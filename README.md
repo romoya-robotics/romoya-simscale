@@ -866,7 +866,7 @@ To render at 640 × 480 and downsample to 320 × 240, pass `--camera_width 640 -
 
 <a id="7129-recorded-frame-trimming"></a>
 
-Replay and generation trim the first four frames and the last frame of each LeRobot episode by default. To keep the entire episode, pass `--discard_first_n_frames 0 --discard_last_n_frames 0`. Trimming affects the LeRobot export only. The generated state HDF5 keeps the full trajectory.
+Replay and generation trim the first four frames and the last frame of each LeRobot episode by default. Both counts must be nonnegative integers. To keep the entire episode, pass `--discard_first_n_frames 0 --discard_last_n_frames 0`. Trimming affects the LeRobot export only. The generated state HDF5 keeps the full trajectory.
 
 </details>
 

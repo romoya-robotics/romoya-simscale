@@ -41,6 +41,7 @@ from pathlib import Path
 import h5py
 
 from simscale.configs.profile import load_task_profile
+from simscale.configs.schema import add_recording_args, validate_observation_modalities
 from simscale.datasets.metadata import (
     copy_source_metadata,
     is_finalized_success,
@@ -89,10 +90,7 @@ parser.add_argument("--observation_modalities", type=str, default="rgb,proprioce
                     help="Comma-separated list of observation modalities to record (default: rgb,proprioception)")
 
 add_camera_resolution_args(parser)
-parser.add_argument("--discard_first_n_frames", type=int, default=4,
-                    help="Number of frames to discard from the beginning of each episode when saving")
-parser.add_argument("--discard_last_n_frames", type=int, default=1,
-                    help="Number of frames to discard from the end of each episode when saving")
+add_recording_args(parser)
 
 # Domain randomization arguments
 from simscale.configs.appearance import add_material_randomization_args
@@ -441,7 +439,6 @@ from simscale.configs import resolve_device
 args.device = resolve_device(args.task, "mimicgen", args.device)
 
 # Validate observation modalities before launching the simulator.
-from simscale.configs.schema import validate_observation_modalities
 validate_observation_modalities([m.strip() for m in args.observation_modalities.split(",")])
 
 # Launch IsaacLab
