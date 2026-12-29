@@ -1,5 +1,6 @@
 import gc
 import weakref
+from concurrent.futures import Future
 from contextlib import closing
 from importlib import import_module
 from pathlib import Path
@@ -278,3 +279,160 @@ def test_failed_worker_start_does_not_queue_a_save(path: Path) -> None:
             handler.write_episode(_episode(1), StreamWriteMode.LAST)
         handler.write_episode(_episode(1), StreamWriteMode.LAST)
         assert handler.demo_count == 1
+
+
+def test_interrupted_wait_prevents_duplicate_save(path: Path) -> None:
+    with closing(_open(path)) as handler:
+        handler.write_episode(_episode(9), StreamWriteMode.LAST)
+        error = TimeoutError("wait interrupted")
+        with (
+            patch.object(Future, "result", side_effect=error),
+            patch.object(Future, "exception", side_effect=error),
+            pytest.raises(TimeoutError, match="wait interrupted"),
+        ):
+            handler.write_episode(_episode(1), StreamWriteMode.LAST)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            handler.write_episode(_episode(1), StreamWriteMode.LAST)
+
+    with h5py.File(path, "r") as file:
+        assert list(file["data"]) == ["demo_0", "demo_1"]
+        assert file["data/demo_0/actions"][:].tolist() == [9]
+        assert file["data/demo_1/actions"][:].tolist() == [1]
+
+
+@pytest.mark.parametrize("failure", ["wait", "committed", "empty", "error"])
+def test_failed_pair_stops_other_environments(
+    tmp_path: Path, failure: str
+) -> None:
+    def interrupt_wait(future: Future[None]) -> None:
+        future.result()
+        raise TimeoutError("wait interrupted")
+
+    cfg = ActionStateRecorderManagerCfg()
+    cfg.dataset_export_dir_path = str(tmp_path)
+    cfg.dataset_export_mode = DatasetExportMode.EXPORT_SUCCEEDED_ONLY
+    env = Mock(num_envs=2)
+    env.cfg = Mock(seed=42, env_name="test", _mode="mimicgen")
+    interrupted = failure in {"wait", "committed"}
+    env.cfg._mimic_total_episode_target = 1 if interrupted else 2
+    env.lerobot_recorder.episode_count = 0
+    env.lerobot_recorder.save_episode.side_effect = [False, True]
+    with closing(ManualControlRecorderManager(cfg, env)) as manager:
+        for i in range(2):
+            episode = manager.get_episode(i)
+            episode.data = {"actions": torch.tensor([100 * (i + 1)])}
+            episode.success = True
+        if failure == "committed":
+            error = TimeoutError("interrupted after HDF5 commit")
+            clear = patch.object(
+                manager, "_clear_episode_cache", side_effect=error
+            )
+            with clear, pytest.raises(TimeoutError, match="after HDF5"):
+                manager.export_episodes([0])
+        elif interrupted:
+            with (
+                patch.object(Future, "exception", interrupt_wait),
+                pytest.raises(TimeoutError, match="interrupted"),
+            ):
+                manager.export_episodes([0])
+        elif failure == "error":
+            env.lerobot_recorder.save_episode.side_effect = OSError("full")
+            with pytest.raises(OSError, match="full"):
+                manager.export_episodes()
+        else:
+            with pytest.raises(RuntimeError, match=r"LeRobot.*env 0"):
+                manager.export_episodes()
+        with pytest.raises(RuntimeError, match=r"interrupted|LeRobot"):
+            manager.export_episodes([1])
+        if interrupted:
+            env.lerobot_recorder.save_episode.assert_not_called()
+        else:
+            env.lerobot_recorder.save_episode.assert_called_once_with(
+                env_id=0, encode_videos=False
+            )
+    with h5py.File(tmp_path / "dataset.hdf5", "r") as file:
+        assert list(file["data"]) == ["demo_0"]
+        assert file["data/demo_0/actions"][:].tolist() == [100]
+
+
+@pytest.mark.parametrize("mode", ["state", "manual", "stream"])
+def test_interrupted_export_does_not_repeat_rows(
+    tmp_path: Path, mode: str
+) -> None:
+    handler = StreamingHDF5DatasetFileHandler
+    write = Mock(wraps=handler.write_episode)
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        write(*args, **kwargs)
+        raise TimeoutError("interrupted after write")
+
+    cfg = ActionStateRecorderManagerCfg()
+    cfg.dataset_export_dir_path = str(tmp_path)
+    env = Mock(num_envs=1, lerobot_recorder=None)
+    env.cfg = Mock(seed=42, env_name="test", _mode=mode)
+    if mode == "manual":
+        env.cfg.datagen_config = None
+        env._recording_active = True
+    env.action_manager.action = torch.tensor([7])
+    env.obs_buf = {"policy": torch.tensor([7])}
+    if mode == "state":
+        cfg.dataset_export_mode = DatasetExportMode.EXPORT_SUCCEEDED_ONLY
+        env.cfg._mode = "mimicgen"
+        env.cfg._mimic_total_episode_target = 2
+    cls = (
+        StreamingRecorderManager
+        if mode == "stream"
+        else ManualControlRecorderManager
+    )
+    with closing(cls(cfg, env)) as manager:
+        manager.flush_steps = 1
+        manager.get_episode(0).success = True
+        with (
+            patch.object(handler, "write_episode", interrupt),
+            pytest.raises(TimeoutError, match="after write"),
+        ):
+            manager.record_pre_step()
+            manager.export_episodes()
+        if mode == "stream":
+            manager.reset()
+            env.action_manager.action = torch.tensor([8])
+            manager.record_pre_step()
+            manager.get_episode(0).success = True
+        manager.export_episodes()
+        assert manager.exported_successful_episode_count == 1
+    with h5py.File(tmp_path / "dataset.hdf5", "r") as file:
+        assert list(file["data"]) == ["demo_0"]
+        expected = [8] if mode == "stream" else [7]
+        assert file["data/demo_0/actions"][:].tolist() == expected
+        assert file["data"].attrs["total"] == 1
+
+
+def test_retry_interrupted_stream_reset(tmp_path: Path) -> None:
+    cfg = ActionStateRecorderManagerCfg()
+    cfg.dataset_export_dir_path = str(tmp_path)
+    env = Mock(num_envs=1)
+    env.cfg = Mock(seed=42, env_name="test", _resume_hdf5_recording=False)
+    env.action_manager.action = torch.tensor([7])
+    env.obs_buf = {"policy": torch.tensor([7])}
+    with closing(StreamingRecorderManager(cfg, env)) as manager:
+        manager.flush_steps = 1
+        manager.record_pre_step()
+        delete = h5py.Group.__delitem__
+
+        def interrupt(group: object, name: str) -> None:
+            delete(group, name)
+            raise InterruptedError("reset interrupted")
+
+        with (
+            patch.object(h5py.Group, "__delitem__", interrupt),
+            pytest.raises(InterruptedError, match="reset interrupted"),
+        ):
+            manager.reset()
+        manager.reset()
+        env.action_manager.action = torch.tensor([8])
+        manager.record_pre_step()
+        manager.get_episode(0).success = True
+        manager.export_episodes()
+    with h5py.File(tmp_path / "dataset.hdf5", "r") as file:
+        assert file["data/demo_0/actions"][:].tolist() == [8]
+        assert file["data"].attrs["total"] == 1
