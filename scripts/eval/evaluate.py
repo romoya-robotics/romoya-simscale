@@ -40,8 +40,8 @@ from simscale.evaluation.arguments import parse_rollout_args
 from simscale.evaluation.assets import discover_asset_selections, task_roles
 from simscale.evaluation.files import check_file, read_text, regular_opener, write_text
 from simscale.evaluation.protocol import action_steps, episode_targets, result_checksum, summarize_results
-from simscale.evaluation.video import validate_episode_videos
-from simscale.robot.spec import get_robot
+from simscale.evaluation.video import validate_episode_videos, validate_video_dimensions
+from simscale.robot.spec import RobotSpec, get_robot
 
 type WorkerImports = tuple[tuple[str, ...], tuple[str, ...]]
 type Versions = dict[Path, tuple[int, ...]]
@@ -139,8 +139,30 @@ def _input_files(
     return paths, versions
 
 
+def _check_rendering(
+    args: argparse.Namespace, modalities: list[str], rendering: dict[str, Any], robot: RobotSpec,
+) -> None:
+    def positive_int(key: str, override: int | None) -> int:
+        value = rendering[key] if override is None else override
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"rendering.{key} must be a positive integer, got {value!r}")
+        return value
+
+    width = positive_int("render_width", args.camera_width)
+    height = positive_int("render_height", args.camera_height)
+    factor = positive_int("image_downsample_factor", args.image_downsample_factor)
+    if "rgb" in modalities and (width % factor or height % factor):
+        raise ValueError(f"RGB dimensions {width}x{height} must be divisible by the downsample factor {factor}")
+    if args.record_video:
+        cameras = [f"{name}_camera_rgb" for name in robot.camera_names]
+        if args.video_camera not in cameras:
+            raise ValueError(f"Invalid --video-camera {args.video_camera!r}. Choose from {cameras}")
+        validate_video_dimensions(width // factor, height // factor)
+
+
 def _settings_digest(
-    args: argparse.Namespace, files: InputFiles, versions: Versions, policy_config: dict, task_overrides: dict, task_config: dict,
+    args: argparse.Namespace, files: InputFiles, versions: Versions, policy_config: dict,
+    task_overrides: dict, task_config: dict, robot: RobotSpec,
 ) -> str:
     excluded = {
         "asset_category", "assets_root", "devices", "dry_run", "output_root",
@@ -150,7 +172,7 @@ def _settings_digest(
     settings["policy_config_contents"] = policy_config
     settings["task_overrides_contents"] = task_overrides
     settings["task_config"] = task_config
-    settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
+    settings["robot_config"] = robot.raw
     directories = sorted(str(path) for path in versions.keys() - files.keys())
     settings.update(signature_version=25, directories=directories, files={})
     for path, bindings in sorted(files.items()):
@@ -359,14 +381,8 @@ def _evaluate(resources: ExitStack) -> int:
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
     task_config = get_task_config(args.task, "evaluation", task_overrides)
-    rendering = task_config["rendering"]
-    width = args.camera_width or rendering["render_width"]
-    height = args.camera_height or rendering["render_height"]
-    factor = args.image_downsample_factor or rendering["image_downsample_factor"]
-    if min(width, height, factor) <= 0:
-        raise ValueError(f"Camera dimensions and downsample factor must be positive, got {width}x{height} and {factor}")
-    if "rgb" in modalities and (width % factor or height % factor):
-        raise ValueError(f"RGB dimensions {width}x{height} must be divisible by the downsample factor {factor}")
+    robot = get_robot("yam", overrides=task_config.get("robot"))
+    _check_rendering(args, modalities, task_config["rendering"], robot)
     import_spec = re.compile(r"[^:\s]+:[^:\s]+")
     if not import_spec.fullmatch(args.policy):
         raise ValueError(f"--policy must be MODULE:FACTORY, got {args.policy!r}")
@@ -437,7 +453,7 @@ def _evaluate(resources: ExitStack) -> int:
 
     files, versions = worker_inputs()
     watch_parents(versions)
-    settings_digest = _settings_digest(args, files, versions, policy_config, task_overrides, task_config)
+    settings_digest = _settings_digest(args, files, versions, policy_config, task_overrides, task_config, robot)
 
     def check_inputs(roots: Iterable[Path]) -> None:
         poller = select.poll()

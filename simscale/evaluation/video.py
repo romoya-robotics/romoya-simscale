@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -10,6 +11,12 @@ from typing import Any, Mapping
 import numpy as np
 
 from simscale.evaluation.files import regular_opener
+
+
+def validate_video_dimensions(width: int, height: int) -> None:
+    """Require positive, even dimensions for libx264 with yuv420p."""
+    if width <= 0 or height <= 0 or width % 2 or height % 2:
+        raise ValueError(f"Video dimensions must be positive and even, got {width}x{height}")
 
 
 def episode_video_name(
@@ -88,6 +95,8 @@ class EpisodeVideoRecorder:
         frames = np.asarray(frames)
         if frames.ndim != 4 or frames.shape[0] != self.environments or frames.shape[-1] != 3:
             raise ValueError(f"Expected [{self.environments}, H, W, 3] RGB frames, got {frames.shape}")
+        height, width = frames.shape[1:3]
+        validate_video_dimensions(width, height)
         self.directory.mkdir(parents=True, exist_ok=True)
         for slot, frame in enumerate(frames):
             if (self.max_episodes_per_slot is not None
@@ -96,15 +105,18 @@ class EpisodeVideoRecorder:
             writer = self._writers[slot]
             if writer is None:
                 partial = self.directory / f".env_{slot:05d}_episode_{self._next_episode[slot]:05d}.partial.mp4"
-                if partial.exists():
-                    raise FileExistsError(partial)
-                container = av.open(str(partial), mode="w")
-                stream = container.add_stream("libx264", rate=self.fps)
-                stream.width = int(frame.shape[1])
-                stream.height = int(frame.shape[0])
-                stream.pix_fmt = "yuv420p"
-                writer = (container, stream, partial)
-                self._writers[slot] = writer
+                with ExitStack() as rollback:
+                    partial.touch(exist_ok=False)
+                    rollback.callback(partial.unlink, missing_ok=True)
+                    container = av.open(partial, mode="w")
+                    rollback.callback(container.close)
+                    stream = container.add_stream("libx264", rate=self.fps)
+                    stream.width = width
+                    stream.height = height
+                    stream.pix_fmt = "yuv420p"
+                    writer = (container, stream, partial)
+                    self._writers[slot] = writer
+                    rollback.pop_all()
             container, stream, _ = writer
             for packet in stream.encode(av.VideoFrame.from_ndarray(
                 np.ascontiguousarray(frame), format="rgb24"
@@ -137,14 +149,11 @@ class EpisodeVideoRecorder:
 
     def close(self) -> None:
         """Close active encoders and remove their unfinished video files."""
-        for slot, writer in enumerate(self._writers):
-            if writer is None:
-                continue
-            container, stream, partial = writer
-            try:
-                for packet in stream.encode():
-                    container.mux(packet)
-            finally:
-                container.close()
-                partial.unlink(missing_ok=True)
+        with ExitStack() as cleanup:
+            for slot, writer in enumerate(self._writers):
+                if writer is None:
+                    continue
+                container, _, partial = writer
                 self._writers[slot] = None
+                cleanup.callback(partial.unlink, missing_ok=True)
+                cleanup.callback(container.close)

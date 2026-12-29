@@ -485,7 +485,9 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Rollout arguments.** Use positive integers for `--episodes`, `--num-envs`, camera dimensions, `--image-downsample-factor`, and `--timeout-steps`. Set `--seed` to an integer from 0 through 4294967295. For `--observations`, separate names with commas and omit trailing commas. Supported names are `rgb`, `depth`, `proprioception`, and `background_mask`.
 
-The launcher checks these arguments even with `--dry-run`. A preview lists pairs without loading task overrides. On a real run, the launcher combines the task settings with your overrides before writing a run signature. For RGB observations, the downsample factor must divide both camera dimensions evenly.
+A preview (`--dry-run`) checks explicit arguments and lists pairs without reading task overrides. On a real run, the launcher applies camera settings from the command line over the task configuration. Use positive JSON integers for `render_width`, `render_height`, and `image_downsample_factor` in the `rendering` block. For RGB observations, the factor must divide both camera dimensions evenly.
+
+**Video recording.** With `--record-video`, include `rgb` in `--observations` and choose an RGB key from the configured robot with `--video-camera`. The standard YAM keys are `top_camera_rgb` (default), `left_wrist_camera_rgb`, and `right_wrist_camera_rgb`. Both dimensions must be even after downsampling. For example, 320 × 240 with a factor of 8 records 40 × 30 video. A factor of 16 gives 20 × 15, which works for RGB observations alone. The launcher rejects that size for video before writing a run signature.
 
 **Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds.
 
