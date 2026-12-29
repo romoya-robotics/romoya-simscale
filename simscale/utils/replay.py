@@ -69,7 +69,9 @@ class ReplayTimeline:
     Isaac Lab normally records a post-step state. Some collection tools store
     pre-step states, sometimes including one extra terminal state. At equal
     lengths, compare arm and gripper observations, then the initial snapshot.
-    Timing is resolved per episode because one HDF5 can contain both layouts.
+    If an arm observation is missing, each half of a bimanual joint action
+    gives the arm width plus one gripper command. A file can mix layouts,
+    so each episode gets its own timing decision.
     """
 
     def __init__(self, episode: Any, *, episode_name: str = "unnamed") -> None:
@@ -77,36 +79,52 @@ class ReplayTimeline:
         self.states_before_actions = False
         obs = episode.data.get("obs", {})
         arms = episode.data.get("states", {}).get("articulation", {})
-        count = len(episode.data["actions"])
+        actions = episode.data["actions"]
+        count = len(actions)
         if not count:
             return
-        same_index = []
-        previous_index = []
+        arms_match_post_step = True
         state_counts: set[int] = set()
         grippers: list[tuple[torch.Tensor, torch.Tensor]] = []
         for side in ("left", "right"):
-            joints = obs.get(f"{side}_arm_joint_pos")
             states = arms.get(f"{side}_arm", {}).get("joint_position")
-            if joints is None or states is None or joints.ndim != 2 or states.ndim != 2:
+            if states is None or states.ndim != 2 or len(states) < count:
                 continue
-            if len(joints) != count or len(states) < count or states.shape[1] < joints.shape[1]:
+            joints = obs.get(f"{side}_arm_joint_pos")
+            if (
+                joints is not None
+                and joints.ndim == 2
+                and len(joints) == count
+                and 0 < joints.shape[1] <= states.shape[1]
+            ):
+                arm_width = joints.shape[1]
+                positions = states[:, :arm_width]
+                if not torch.equal(joints, positions[:count]):
+                    return
+                if not torch.equal(joints[1:], positions[: count - 1]):
+                    arms_match_post_step = False
+                state_counts.add(len(states))
+            elif (
+                isinstance(actions, torch.Tensor)
+                and actions.ndim == 2
+                and actions.shape[1] % 2 == 0
+            ):
+                arm_width = actions.shape[1] // 2 - 1
+            else:
                 continue
-            positions = states[:, :joints.shape[1]]
-            same_index.append(torch.equal(joints, positions[:count]))
-            previous_index.append(torch.equal(joints[1:], positions[:count - 1]))
-            state_counts.add(len(states))
+
             finger = obs.get(f"{side}_gripper_state")
-            width = joints.shape[1]
             if (
                 finger is not None
-                and finger.shape == (count, 1)
-                and states.shape[1] > width
+                and finger.shape in ((count,), (count, 1))
+                and 0 < arm_width < states.shape[1]
             ):
-                grippers.append((finger, states[:, width : width + 1]))
+                grippers.append((finger.reshape(count), states[:, arm_width]))
+                state_counts.add(len(states))
 
-        if not same_index or not all(same_index):
+        if not state_counts:
             return
-        if count + 1 in state_counts or not all(previous_index):
+        if count + 1 in state_counts or not arms_match_post_step:
             self.states_before_actions = True
             return
         if count == 1 or state_counts != {count}:
