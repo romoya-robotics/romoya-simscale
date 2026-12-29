@@ -52,11 +52,10 @@ jobs:
         run: uv sync --locked --only-group ci --only-group newton-base
       - name: Install FFmpeg for camera tests
         run: |
-          if ! /usr/bin/ffprobe -version >/dev/null ||
-             ! /usr/bin/ffmpeg -v error -f lavfi -i color=s=16x16:d=0.04 \
-               -map 0:v -map 0:v -map 0:v -c:v:0 libx264 -c:v:1 jpeg2000 -c:v:2 libx264rgb -f null -; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
+          if ! /usr/bin/ffprobe -version >/dev/null || ! /usr/bin/ffmpeg -v error -f lavfi -i color=s=16x16:d=0.04 \
+            -f lavfi -i anullsrc=d=0.04 -map 1 -c:a aac -map 0 -map 0 -map 0 -map 0 -fps_mode:v:0 passthrough \
+            -enc_time_base:v:0 1:30000 -c:v:0 libx264 -c:v:1 jpeg2000 -c:v:2 libx264rgb -c:v:3 png "$RUNNER_TEMP/camera-$$.mov"; then
+            sudo apt-get update; sudo apt-get install -y --no-install-recommends ffmpeg
           fi
           echo "SIMSCALE_FFMPEG_DIR=/usr/bin" >> "$GITHUB_ENV"
       - name: Type check
