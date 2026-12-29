@@ -501,6 +501,39 @@ class TestResume:
         assert summary.read_bytes() == before
 
 
+@mark.parametrize("pairing", ["by-index", "cartesian"])
+def test_mixed_usd_formats(tmp_path: Path, pairing: str) -> None:
+    roles = {"pot": "pots", "cooktop": "cooktops"}
+    for role, category in roles.items():
+        for index, ext in enumerate(("usd", "usda", "usdc")):
+            folder = tmp_path / category / f"{role}_{index}"
+            folder.mkdir(parents=True)
+            (folder / "asset_size.json").write_text("{}")
+            (folder / f"{folder.name}.{ext}").touch()
+
+    pairs = cli.discover_asset_selections(tmp_path, roles, pairing=pairing)
+    expected = (
+        ["0", "1", "2"]
+        if pairing == "by-index"
+        else [f"pot_{i}__cooktop_{j}" for i, j in product(range(3), repeat=2)]
+    )
+    assert [pair.name for pair in pairs] == expected
+
+
+def test_only_root_usd_files_qualify(tmp_path: Path) -> None:
+    for name in ("pot_1", "pot_2"):
+        folder = tmp_path / "pots" / name
+        folder.mkdir(parents=True)
+        (folder / "asset_size.json").write_text("{}")
+    (tmp_path / "pots/pot_1/model.USD").touch()
+    directory = tmp_path / "pots/pot_2/model.usd"
+    directory.mkdir()
+    (directory / "nested.usd").touch()
+
+    pairs = cli.discover_asset_selections(tmp_path, {"pot": "pots"})
+    assert [pair.name for pair in pairs] == ["1"]
+
+
 def test_invalid_worker_path(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     site = tmp_path / "sitecustomize.py"
     site.write_text("import sys\nsys.path.append(42)")

@@ -405,7 +405,11 @@ Example outputs from the scripted pot policy:
 | `000003` | 49/50 | [Success 1](results/PutPotOnCooktop/000003/videos/env_00000_episode_00001_success_20261201_reward100.mp4), [Success 2](results/PutPotOnCooktop/000003/videos/env_00001_episode_00001_success_20261201_reward100.mp4), [Failure](results/PutPotOnCooktop/000003/videos/env_00016_episode_00001_failure_20261201_reward000.mp4) | [Metrics](results/PutPotOnCooktop/000003/eval_metadata.json) |
 | `000004` | 48/50 | [Success 1](results/PutPotOnCooktop/000004/videos/env_00000_episode_00001_success_20261201_reward100.mp4), [Success 2](results/PutPotOnCooktop/000004/videos/env_00001_episode_00001_success_20261201_reward100.mp4), [Failure](results/PutPotOnCooktop/000004/videos/env_00016_episode_00001_failure_20261201_reward000.mp4) | [Metrics](results/PutPotOnCooktop/000004/eval_metadata.json) |
 
-**Object Selection.** The bundled folders are `Pot_eval` and `Cooktop_eval`, while the task YAML names `Pot` and `Cooktop`. Keep both `--asset-category` flags when using `./objects`; for downloaded assets, use their `objects/` directory and the YAML categories. By default, every category must have the same numeric instance suffixes. Use `--pairing cartesian` to try every combination instead. Add `--dry-run` to print the selected pairs without starting Isaac Sim.
+**Object Selection.** Keep both `--asset-category` flags for the bundled `Pot_eval` and `Cooktop_eval` folders. For downloaded assets, use their `objects/` directory and the task YAML categories, `Pot` and `Cooktop`.
+
+Each instance directory must contain `asset_size.json` and a regular `.usd`, `.usda`, or `.usdc` file directly inside it. Extensions are case-insensitive. Nested files count toward the run signature but cannot serve as the root USD file.
+
+By default, every category must have the same numeric instance suffixes. The scripted pot policy requires matching indices. For policies that support every combination, use `--pairing cartesian`. Add `--dry-run` to list the selected pairs without starting Isaac Sim.
 
 **Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. Each GPU runs one pair at a time with `--num-envs` parallel environments.
 
