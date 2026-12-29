@@ -56,7 +56,11 @@ class TestResume:
 
         def finish(command: list[str], **kwargs: object) -> Mock:
             output = Path(command[command.index("--output") + 1])
-            pot = command[command.index("--asset") + 1].split("=", 1)[1]
+            assets: dict[str, str] = {}
+            for i, arg in enumerate(command):
+                if arg == "--asset":
+                    role, path = command[i + 1].split("=", 1)
+                    assets[role] = path
             model_path = None
             if "--policy-config" in command:
                 config = Path(command[command.index("--policy-config") + 1])
@@ -64,8 +68,7 @@ class TestResume:
                 model_path = values.get("model_path", values.get("checkpoint"))
             self.job.edit()
             Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
-                output, assets_instance_paths={"pot": pot},
-                model_path=model_path,
+                output, assets_instance_paths=assets, model_path=model_path,
                 timeout_steps=540, n_action_steps=self.job(command, **kwargs),
             )
             self.job.written(output)
@@ -120,6 +123,41 @@ class TestResume:
         self.job.assert_called_once()
         path.write_text(json.dumps({"sim": {"dt": 0.01, "decimation": 4}}))
         self.reject([self.pair], "settings", option)
+
+    @mark.parametrize(("field", "value", "error"), [
+        *((k, None, k) for k in ("success_rate", "q_score", "model_path")),
+        ("success_rate", 2, "success_rate"), ("q_score", "bad", "q_score"),
+        *((k, True, k) for k in ("n_episodes", "n_action_steps")),
+        ("n_episodes", 1.0, "n_episodes"), ("n_action_steps", 3, "checksum"),
+        ("timeout_steps", 540.0, "timeout_steps"),
+    ])
+    def test_bad_result(self, field: str, value: object, error: str) -> None:
+        assert _run(self.out, [self.pair]) == 0
+        metadata = json.loads(self.result.read_text())
+        metadata.pop(field)
+        if value is not None:
+            metadata[field] = value
+        self.result.write_text(json.dumps(metadata))
+        self.reject([self.other, self.pair], error)
+
+    @mark.parametrize("complete", [True, False])
+    def test_asset_role_order(self, complete: bool) -> None:
+        assets = {**self.pair.assets, "cooktop": self.other.assets["pot"]}
+        pair = Pair(self.pair.name, assets)
+        self.job.side_effect = None if complete else InterruptedError
+        for options in ((), ("--resume",)):
+            with nullcontext() if complete else raises(InterruptedError):
+                assert _run(self.out, [pair], *options) == 0
+        assert self.job.call_count == (1 if complete else 2)
+        swapped = Pair(pair.name, dict(reversed(assets.items())))
+        self.reject([swapped], "settings")
+
+    def test_task_order(self) -> None:
+        settings = {"sim": {"dt": 0.01, "decimation": 4}}
+        with patch.object(cli, "get_task_config", return_value=settings):
+            assert _run(self.out, [self.pair]) == 0
+            settings["sim"] = dict(reversed(settings["sim"].items()))
+            self.reject([self.pair], "settings")
 
     @mark.parametrize("ids", ["GPU-ab,GPU-c", "MIG-a", f"MIG-GPU-{UUID}/1/0"])
     def test_uuid_devices(self, ids: str) -> None:
@@ -254,22 +292,6 @@ class TestResume:
         previous.parent.mkdir(parents=True)
         previous.write_bytes(b"prior evaluation")
         self.reject([self.pair], "saved physics mode is unknown")
-
-    @mark.parametrize(("field", "value", "error"), [
-        *((k, None, k) for k in ("success_rate", "q_score", "model_path")),
-        ("success_rate", 2, "success_rate"), ("q_score", "bad", "q_score"),
-        *((k, True, k) for k in ("n_episodes", "n_action_steps")),
-        ("n_episodes", 1.0, "n_episodes"), ("n_action_steps", 3, "checksum"),
-        ("timeout_steps", 540.0, "timeout_steps"),
-    ])
-    def test_bad_result(self, field: str, value: object, error: str) -> None:
-        assert _run(self.out, [self.pair]) == 0
-        metadata = json.loads(self.result.read_text())
-        metadata.pop(field)
-        if value is not None:
-            metadata[field] = value
-        self.result.write_text(json.dumps(metadata))
-        self.reject([self.other, self.pair], error)
 
     @mark.parametrize("steps", [1, 2, np.int64(2), np.uint64(2), *DURATIONS])
     def test_steps(self, steps: object) -> None:

@@ -495,11 +495,13 @@ The number of recordings labeled `success` must agree with the saved success rat
 
 Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths.
 
-The launcher gives each worker a private snapshot of the policy settings and task overrides. Keep the original JSON files in place during evaluation. A custom policy can read keys in insertion order, so reordering keys in either file requires a new output root. Changing only whitespace does not.
+Keep the `--asset-category` flags in the same order on resume. The worker passes asset roles to the policy in that order. Without those flags, it uses the task's object order. The run signature preserves the order of asset roles and keys in policy settings, task overrides, and resolved task and robot settings. Reordering them requires a new output root. JSON whitespace and filesystem listing order do not affect the signature.
+
+The launcher gives each worker a private snapshot of the policy settings and task overrides. Keep the original JSON files in place during evaluation.
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
-Each pair's signature covers its original asset paths and the contents of every file in those directories, including nested files. Use a new output root for runs from before signature version 17 or after adding, removing, or editing asset files.
+Each pair's signature covers its original asset paths and the contents of every file in those directories, including nested files. Use a new output root for runs from before signature version 19 or after adding, removing, or editing asset files.
 
 The launcher copies each distinct asset instance once per launch, including on resume. It hashes the copies and gives those same files to the simulator and policy. A temporary memory-mapped edit to a source file can leave its timestamps unchanged, but it cannot change a copy the worker already has. Keep the source files stable while the launcher copies them.
 

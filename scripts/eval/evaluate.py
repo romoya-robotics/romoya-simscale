@@ -135,16 +135,16 @@ def _settings_digest(args: argparse.Namespace, files: InputFiles, policy_config:
         "pairing", "policy_config", "resume", "task_overrides",
     }
     settings = {key: value for key, value in vars(args).items() if key not in excluded}
-    settings["policy_config_contents"] = json.dumps(policy_config)
-    settings["task_overrides_contents"] = json.dumps(task_overrides)
+    settings["policy_config_contents"] = policy_config
+    settings["task_overrides_contents"] = task_overrides
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=17, files={})
-    for path, bindings in files.items():
+    settings.update(signature_version=19, files={})
+    for path, bindings in sorted(files.items()):
         with open(path, "rb", opener=regular_opener) as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
-    encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
+    encoded = json.dumps(settings, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
 
 
@@ -456,7 +456,7 @@ def _evaluate(resources: ExitStack) -> int:
         asset_sources[output] = instances
         assets = {role: str(root) for role, root in instances.items()}
         content = {role: digests[root] for role, root in instances.items()}
-        encoded = json.dumps([settings_digest, first[1], assets, content], sort_keys=True)
+        encoded = json.dumps([settings_digest, first[1], assets, content])
         signature = f"{physics_mode}:{sha256(encoded.encode()).hexdigest()}"
         signature_file = output.parent / ".eval_run_signature"
         if output.parent.exists() and any(output.parent.iterdir()):
