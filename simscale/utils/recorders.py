@@ -614,16 +614,14 @@ class ManualControlRecorderManager(StreamingRecorderManager):
                     )
                     target_reached = not save_hdf5 and not save_lerobot
                     if episode_succeeded and not target_reached:
-                        if save_lerobot:
-                            lerobot_recorder.save_episode(env_id=env_id, encode_videos=False)
-                            print(f"[LeRobotRecorder] Saved successful MimicGen episode (env {env_id})")
-
                         if save_hdf5:
                             # The parent writes/finalizes this one episode, updates its
                             # accounting, and clears only this environment's state cache.
                             super().export_episodes([env_id], from_step=False)
                             print(f"[HDF5Recorder] Saved successful MimicGen episode (env {env_id})")
-                        else:
+                        if save_lerobot:
+                            lerobot_recorder.save_episode(env_id=env_id, encode_videos=False)
+                        if not save_hdf5:
                             # The HDF5 may already be complete while LeRobot is catching
                             # up after an interrupted async save. Clear simulator state
                             # without appending an unwanted extra HDF5 episode.

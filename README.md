@@ -373,7 +373,11 @@ uv run scripts/mimic/generate_dataset.py --task PutPotOnCooktop-Mimic-v0 --seed 
 
 For state-only generation, omit `--save_lerobot`, `--observation_modalities rgb,proprioception`, and `--enable_cameras`. To randomize training images, add `--enable_domain_randomization` with the training paths from [Domain Randomization](#71211-domain-randomization).
 
-To continue a stopped run, add `--resume` to the same command. Keep the output folder, settings, and total number of successful trajectories unchanged. An unfinished final HDF5 episode marked `_in_progress` does not count toward the target. When the recorder reopens the file for writing, it moves that episode to `_resume_quarantine`.
+To continue a stopped run, add `--resume` to the same command. Keep the output folder, settings, and total number of successful trajectories unchanged.
+
+With `--save_lerobot`, the recorder saves each HDF5 episode before it queues the matching LeRobot episode. If the run stops between saves, `--resume` keeps the episodes present in both outputs and moves extra HDF5 episodes to `_resume_quarantine`. If LeRobot has more episodes than HDF5, resume stops with an error.
+
+MimicGen buffers each trial until it succeeds or fails. If you stop during a trial, resume generates a new trial. For files written in streaming mode, resume excludes a final episode marked `_in_progress` and moves it to `_resume_quarantine` when the recorder reopens the file for writing.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
