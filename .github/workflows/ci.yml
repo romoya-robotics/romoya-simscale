@@ -54,7 +54,7 @@ jobs:
         run: |
           if ! /usr/bin/ffprobe -version >/dev/null ||
              ! /usr/bin/ffmpeg -v error -f lavfi -i color=s=16x16:d=0.04 \
-               -map 0:v -map 0:v -c:v:0 libx264 -c:v:1 jpeg2000 -f null -; then
+               -map 0:v -map 0:v -map 0:v -c:v:0 libx264 -c:v:1 jpeg2000 -c:v:2 libx264rgb -f null -; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi

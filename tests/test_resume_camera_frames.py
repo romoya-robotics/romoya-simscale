@@ -1,5 +1,4 @@
 import json
-import re
 import subprocess
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -18,10 +17,8 @@ SOURCES = ("truncated", "gap", "extra", "none", "missing", *BAD_IMAGES)
 BAD_VIDEOS = {
     "truncated": "Decoded|Cannot decode|Corrupt",
     "corrupt": "Decoded|Cannot decode|Corrupt",
-    "size": "32x24",
-    "fps": "fps",
-    "offset": "timestamp",
-    "mono": "gray",
+    "size": "32x24", "fps": "fps", "offset": "timestamp",
+    "mono": "gray", "gbrp": "gbrp",
 }
 REAR_VIDEO = "videos/chunk-000/observation.images.rear/episode_000000.mp4"
 REAR_IMAGES = "images/observation.images.rear/episode_000000"
@@ -29,30 +26,25 @@ FRONT_VIDEO = "videos/chunk-000/observation.images.front/episode_000000.mp4"
 
 
 def _recorder(root: Path, *, resume: bool) -> LeRobotRecorderManager:
-    robot = Mock(camera_names=["front", "rear"])
-    robot.camera_lerobot_key.side_effect = str
+    robot = Mock(camera_names=["front", "rear"], camera_lerobot_key=str)
     return LeRobotRecorderManager(
         "local/test", str(root), base_width=16, base_height=16,
         robot_spec=robot, resume=resume,
     )
 
 
-def _record_pair(
-    recorder: LeRobotRecorderManager, *, resize_rear: bool = False
-) -> None:
-    recorder.start_recording()
+def _record_pair(rec: LeRobotRecorderManager, *, resize: bool = False) -> None:
+    rec.start_recording()
     row = torch.arange(14, dtype=torch.float32).unsqueeze(0)
     pixels = torch.zeros((1, 16, 16, 3), dtype=torch.uint8)
     obs = {
-        "front_camera_rgb": pixels,
-        "rear_camera_rgb": pixels,
-        "left_arm_joint_pos": row[:, :7],
-        "right_arm_joint_pos": row[:, 7:],
+        "front_camera_rgb": pixels, "rear_camera_rgb": pixels,
+        "left_arm_joint_pos": row[:, :7], "right_arm_joint_pos": row[:, 7:],
     }
-    recorder.record_frame(obs, row)
-    if resize_rear:
+    rec.record_frame(obs, row)
+    if resize:
         obs["rear_camera_rgb"] = torch.zeros((1, 24, 32, 3), dtype=torch.uint8)
-    recorder.record_frame(obs, row)
+    rec.record_frame(obs, row)
 
 
 def _write_media(path: Path, frames: int, damage: str = "none") -> None:
@@ -68,7 +60,8 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
     elif damage == "mono":
         args += ["-c:v", "jpeg2000", "-pix_fmt", "gray"]
     elif path.suffix == ".mp4":
-        args += ["-c:v", "libx264", "-movflags", "+faststart"]
+        codec = "libx264rgb" if damage == "gbrp" else "libx264"
+        args += ["-c:v", codec, "-movflags", "+faststart"]
         if damage == "offset":
             args += ["-output_ts_offset", "0.5"]
     subprocess.run([*args, str(path)], check=True)
@@ -96,34 +89,31 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
         assert video.streams.video[0].frames == frames
 
 
-@pytest.fixture(name="root")
-def saved_root(tmp_path: Path) -> Path:
+def _saved_root(tmp_path: Path, count: int = 1) -> Path:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
-        _record_pair(recorder)
-        assert recorder.save_episode()
+        for _ in range(count):
+            _record_pair(recorder)
+            assert recorder.save_episode()
     return root
 
 
 @pytest.mark.parametrize("mode", ["deferred", "replay", "inline"])
 @pytest.mark.parametrize("damage", ["size", "payload"])
-def test_reject_bad_png_before_save(
-    tmp_path: Path, mode: str, damage: str
-) -> None:
+def test_bad_png_on_save(tmp_path: Path, mode: str, damage: str) -> None:
     root = tmp_path / "recording"
 
     def save(path: str) -> None:
         bad = Path(path) == root / REAR_IMAGES / "frame_000001.png"
         _write_media(Path(path), 1, "payload" if bad else "none")
 
+    broken_writer = patch("PIL.Image.Image.save", side_effect=save)
     with (
-        patch("PIL.Image.Image.save", side_effect=save)
-        if damage == "payload"
-        else nullcontext(),
+        broken_writer if damage == "payload" else nullcontext(),
         pytest.raises(OSError, match=r"rear/episode_000000/frame_000001\.png"),
         closing(_recorder(root, resume=False)) as recorder,
     ):
-        _record_pair(recorder, resize_rear=damage == "size")
+        _record_pair(recorder, resize=damage == "size")
         if mode == "replay":
             recorder.save_streamed_replay_episode()
         else:
@@ -135,10 +125,13 @@ def test_reject_bad_png_before_save(
 
 @pytest.mark.parametrize("video_frames", [0, 1, 2])
 @pytest.mark.parametrize("damage", SOURCES)
+@pytest.mark.parametrize("index", [0, 1])
 def test_resume_requires_complete_source_for_rebuild(
-    root: Path, video_frames: int, damage: str
+    tmp_path: Path, video_frames: int, damage: str, index: int
 ) -> None:
-    frame = root / REAR_IMAGES / "frame_000001.png"
+    root = _saved_root(tmp_path, index + 1)
+    name = f"episode_{index:06d}"
+    frame = (root / REAR_IMAGES).with_name(name) / "frame_000001.png"
     extra = frame.with_name("frame_000002.png")
     if damage == "truncated":
         frame.write_bytes(frame.read_bytes()[:40])
@@ -150,7 +143,7 @@ def test_resume_requires_complete_source_for_rebuild(
         frame.rename(extra)
     elif damage == "extra":
         extra.write_bytes(frame.read_bytes())
-    videos = [root / FRONT_VIDEO, root / REAR_VIDEO]
+    videos = [root / FRONT_VIDEO, (root / REAR_VIDEO).with_name(name + ".mp4")]
     if video_frames:
         for video in videos:
             _write_media(video, video_frames)
@@ -161,14 +154,11 @@ def test_resume_requires_complete_source_for_rebuild(
         reason = reasons.get(damage, r"frame_000001\.png")
         if damage == "size":
             reason += ".*32x24"
-        with (
-            pytest.raises(ValueError, match=rf"episode_000000\.mp4.*{reason}"),
-            closing(_recorder(root, resume=True)),
-        ):
-            pass
+        with pytest.raises(ValueError, match=rf"{name}\.mp4.*{reason}"):
+            _recorder(root, resume=True).close()
     else:
         with closing(_recorder(root, resume=True)) as resumed:
-            assert resumed.episode_count == 1
+            assert resumed.episode_count == index + 1
     assert {p: p.read_bytes() for p in root.rglob("*.png")} == originals
     if video_frames == 1 and damage == "none":
         assert all(not video.exists() for video in videos)
@@ -202,7 +192,7 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
                 assert recorder.save_episode()
             recorder.consolidate(run_compute_stats=True)
     if error is not None:
-        assert re.search(BAD_VIDEOS.get(damage, "reports"), str(error.value))
+        error.match(BAD_VIDEOS.get(damage, "reports"))
     removed = damage == "none" or mode == "after_cleanup"
     assert len(list(root.rglob("*.png"))) == (0 if removed else 4)
     if mode == "generation" and damage in ("size", "fps"):
@@ -224,8 +214,9 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
 @pytest.mark.parametrize("cleaned_front", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
 def test_resume_rebuilds_invalid_video(
-    root: Path, damage: str, cleaned_front: bool, replay: bool
+    tmp_path: Path, damage: str, cleaned_front: bool, replay: bool
 ) -> None:
+    root = _saved_root(tmp_path)
     rear = root / REAR_VIDEO
     _write_media(rear, 2, damage)
     original = rear.read_bytes()
@@ -233,15 +224,20 @@ def test_resume_rebuilds_invalid_video(
         with (
             patch("av.open", side_effect=PermissionError("access denied")),
             pytest.raises(RuntimeError, match="access denied"),
-            closing(_recorder(root, resume=True)),
         ):
-            pass
+            _recorder(root, resume=True).close()
+        stream = Mock(frames=2, average_rate=30, codec_context=None)
+        with patch("av.open") as opened:
+            opened.return_value.__enter__.return_value.streams.video = [stream]
+            with pytest.raises(RuntimeError, match="No decoder available"):
+                _recorder(root, resume=True).close()
         assert rear.read_bytes() == original
+        assert len(list(root.rglob("*.png"))) == 4
     front = root / FRONT_VIDEO
     if cleaned_front:
         _write_media(front, 2)
         folder = root / "images/observation.images.front/episode_000000"
-        folder.rename(root.parent / "removed")
+        folder.rename(tmp_path / "removed")
     original_front = front.read_bytes() if cleaned_front else None
 
     with closing(_recorder(root, resume=True)) as resumed:
@@ -252,6 +248,8 @@ def test_resume_rebuilds_invalid_video(
         assert len(list(root.rglob("*.png"))) == (2 if cleaned_front else 4)
         if replay:
             resumed.encode_replay_episode_and_cleanup(0)
+            with patch("av.open", side_effect=AssertionError("reopened MP4")):
+                resumed.encode_replay_episode_and_cleanup(0)
         resumed.consolidate(run_compute_stats=True)
     if cleaned_front:
         assert front.read_bytes() == original_front
