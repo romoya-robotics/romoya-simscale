@@ -385,8 +385,11 @@ class TestResume:
         self.reject([self.pair], error, "--record-video")
 
     @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py",
+                               "simscale/evaluation/test_policy.py",
                                "data/pot.npz", "simscale/configs/task.yaml"])
     def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        monkeypatch.setattr(cli, "__file__", self.out / "scripts/eval/run.py")
         configs = self.out / "simscale/configs"
         configs.mkdir(parents=True)
         monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
