@@ -425,6 +425,27 @@ class TestResume:
         retry = (*args, "--camera-width=320", "--resume")
         assert _run(self.out, [self.pair], *retry) == 0
 
+    @mark.parametrize(("key", "value"), [
+        ("render_width", True), ("render_height", 240.0),
+        ("image_downsample_factor", "2"),
+    ])
+    def test_camera_setting_types(self, key: str, value: object) -> None:
+        path = self.out / "task.json"
+        path.write_text(json.dumps({"rendering": {key: value}}))
+        self.reject([self.pair], key, f"--task-overrides={path}")
+
+    @mark.parametrize(("options", "error"), [
+        (("--image-downsample-factor=16",), "20x15"),
+        (("--camera-width=322", "--image-downsample-factor=2"), "161x120"),
+        (("--video-camera=missing_camera_rgb",), "missing_camera_rgb"),
+        (("--video-camera=top_camera_depth",), "top_camera_depth"),
+    ])
+    def test_recording_preflight(
+        self, options: tuple[str, ...], error: str,
+    ) -> None:
+        self.reject([self.pair], error, "--record-video", *options)
+        assert _run(self.out, [self.pair], "--resume", *options) == 0
+
     @mark.parametrize("safe", [True, False])
     def test_local_policy(self, safe: bool, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.setenv("PYTHONSAFEPATH", "1" if safe else "")
