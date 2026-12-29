@@ -107,7 +107,9 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
     settings.update(signature_version=7, files={})
     for path, bindings in files.items():
-        with path.open("rb") as stream:
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as stream:
+            if not os.path.isfile(stream.fileno()):
+                raise ValueError(f"Expected a regular evaluation input file: {path}")
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
     encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
@@ -210,6 +212,8 @@ def main() -> int:
     devices = [item.strip() for item in args.devices.split(",")]
     if not devices or any(not item for item in devices) or ("cpu" in devices and len(devices) != 1):
         parser.error("--devices must be comma-separated GPU IDs or cpu")
+    if len({d.lstrip("0") if d.isdecimal() else d for d in devices}) != len(devices):
+        parser.error(f"Duplicate GPU IDs in --devices: {args.devices}")
     if args.record_video and "rgb" not in [part.strip() for part in args.observations.split(",")]:
         parser.error("--record-video requires rgb observations")
     pairs = discover_asset_selections(args.assets_root, roles, pairing=args.pairing)

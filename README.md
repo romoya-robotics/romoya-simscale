@@ -411,7 +411,7 @@ Each instance directory must contain `asset_size.json` and a regular `.usd`, `.u
 
 By default, every category must have the same numeric instance suffixes. The scripted pot policy requires matching indices. For policies that support every combination, use `--pairing cartesian`. Add `--dry-run` to list the selected pairs without starting Isaac Sim.
 
-**Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. Each GPU runs one pair at a time with `--num-envs` parallel environments.
+**Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. List each GPU once. The launcher rejects duplicate IDs, including `0,00`, even with `--dry-run`. Each GPU runs one pair at a time with `--num-envs` parallel environments.
 
 #### Plug In Your Model
 
@@ -498,7 +498,7 @@ The evaluator writes a temporary summary and atomically replaces `evaluation_sum
 
 Keep the import search path, policy and model code, configuration, task overrides, and checkpoints unchanged until the run stops. The evaluator tracks matching policy and model files and package initializers in Python’s search order. This includes packages split across search directories with `pkgutil.extend_path`. A change to a matching file can invalidate a run even when another file takes precedence. For ZIP imports, the evaluator records matching members and hashes the entire archive. It also tracks files under `checkpoint` or `model_path`. Each worker starts with an empty bytecode cache and disables automatic bytecode writes.
 
-The evaluator also tracks `data/*.npz` next to matching policy and model modules and their package initializers. This includes the bundled pot trajectories. Changing any of these files requires a new output root, even if the selected pair uses a different trajectory. For other policy data, use `checkpoint` or `model_path` to identify the file or directory, or choose a new output root when the data changes.
+The evaluator also tracks `data/*.npz` next to matching policy and model modules and their package initializers. These entries must be regular files. The launcher rejects named pipes before reading them. This check covers the bundled pot trajectories. Changing any of these files requires a new output root, even if the selected pair uses a different trajectory. For other policy data, use `checkpoint` or `model_path` to identify the file or directory, or choose a new output root when the data changes.
 
 Keep every `.yaml` file under `simscale/configs/` unchanged during evaluation. The launcher checks for file changes before and after each worker, including edits to other tasks. On resume, it compares the resolved task and robot settings.
 

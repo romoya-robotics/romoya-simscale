@@ -89,12 +89,15 @@ class TestResume:
         pipe.parent.mkdir()
         os.mkfifo(pipe)
 
-        def guard(path: Path, *_args: object, **_kwargs: object) -> object:
-            if path == pipe:
+        def guard(path: Path, *_args: object, **kwargs: object) -> object:
+            if path == pipe and not kwargs.get("opener"):
                 raise AssertionError("Blocking open on a named pipe")
             return DEFAULT
 
-        with patch("io.open", wraps=io.open, side_effect=guard):
+        with (
+            patch("io.open", wraps=io.open, side_effect=guard),
+            patch("builtins.open", wraps=open, side_effect=guard),
+        ):
             self.reject([self.pair], "regular.*invalid.npz")
 
     @mark.parametrize("arg", ["--devices=0", "--devices=0,1", "--devices=cpu"])
