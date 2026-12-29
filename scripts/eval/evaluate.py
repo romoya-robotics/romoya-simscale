@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -59,8 +60,8 @@ def _run_signature(args, assets: dict[str, str], policy_config: dict, task_overr
     settings["assets"] = {
         role: str(Path(path).expanduser().resolve()) for role, path in assets.items()
     }
-    settings["policy_config_contents"] = policy_config
-    settings["task_overrides_contents"] = task_overrides
+    settings["policy_config_contents"] = json.dumps(policy_config)
+    settings["task_overrides_contents"] = json.dumps(task_overrides)
     settings["policy_module_source"] = _module_source_hash(args.policy)
     settings["model_module_source"] = _module_source_hash(policy_config.get("model"))
     task_config = get_task_config(args.task, "evaluation", task_overrides)
@@ -258,7 +259,14 @@ def main() -> int:
     for index, record in enumerate(records):
         queues[index % len(devices)].append(record)
     completed = []
-    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+    with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        for flag, source, settings in (("--policy-config", args.policy_config, policy_config),
+                                       ("--task-overrides", args.task_overrides, task_overrides)):
+            if source is not None:
+                snapshot = Path(directory) / f"{flag[2:]}.json"
+                snapshot.write_text(json.dumps(settings))
+                for _, _, command in records:
+                    command[command.index(flag) + 1] = str(snapshot)
         futures = [pool.submit(run_queue, device, jobs) for device, jobs in zip(devices, queues)]
         for future in as_completed(futures):
             completed.extend(future.result())
