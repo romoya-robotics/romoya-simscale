@@ -24,11 +24,7 @@ from isaaclab.managers import RecorderManager, RecorderTerm, RecorderTermCfg, Da
 from isaaclab.envs import ManagerBasedEnv
 from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManagerCfg
 
-from simscale.datasets.metadata import (
-    QuarantineReason,
-    is_finalized_success,
-    quarantine_state_suffix,
-)
+from simscale.datasets.metadata import is_finalized_success
 from simscale.robot.spec import get_robot
 from simscale.utils.video_tools import find_working_video_tools, working_video_tools_on_path
 from simscale.utils.frame_buffer import DiskFrameBuffer
@@ -84,6 +80,8 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
             with h5py.File(normalized_path, "r") as dataset:
                 keep_count = self._keep_count_if_repair_needed(dataset)
             if keep_count is not None:
+                from simscale.datasets.metadata import QuarantineReason, quarantine_state_suffix
+
                 quarantine_state_suffix(normalized_path, keep_count, QuarantineReason.INTERRUPTED)
             self.open(normalized_path, mode="r+")
             print(
