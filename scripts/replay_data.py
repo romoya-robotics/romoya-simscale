@@ -487,9 +487,7 @@ def main():
                 args.diagnostics_dir.mkdir(parents=True, exist_ok=True)
                 trace_stream = (args.diagnostics_dir / f"episode_{episode_id:06d}.jsonl").open("w")
             step_count = 0
-            timeline = ReplayTimeline(
-                episode_data, episode_name=episode_names[episode_id]
-            )
+            timeline = ReplayTimeline(episode_data, episode_name=episode_names[episode_id])
             for pre_action_state, next_action in timeline.steps(args.replay_mode):
                 if not simulation_app.is_running():
                     break

@@ -107,9 +107,7 @@ def mark_subtask_cb():
 # Replay source states and actions to record subtask signals.
 
 def replay_episode(
-    env: ManagerBasedRLMimicEnv,
-    timeline: ReplayTimeline,
-    success_term: Any = None,
+    env: ManagerBasedRLMimicEnv, timeline: ReplayTimeline, success_term: Any = None,
 ) -> bool:
     """Replay an episode using its saved states and actions.
     
@@ -207,9 +205,7 @@ def replay_episode(
 
 
 def annotate_episode_auto(
-    env: ManagerBasedRLMimicEnv,
-    timeline: ReplayTimeline,
-    success_term: Any = None,
+    env: ManagerBasedRLMimicEnv, timeline: ReplayTimeline, success_term: Any = None,
 ) -> bool:
     """Annotates an episode in automatic mode.
     
@@ -285,9 +281,7 @@ def annotate_episode_auto(
 
 
 def annotate_episode_manual(
-    env: ManagerBasedRLMimicEnv,
-    timeline: ReplayTimeline,
-    success_term: Any,
+    env: ManagerBasedRLMimicEnv, timeline: ReplayTimeline, success_term: Any,
     subtask_term_signal_names: dict[str, list[str]],
 ) -> bool:
     """Annotates an episode in manual mode.

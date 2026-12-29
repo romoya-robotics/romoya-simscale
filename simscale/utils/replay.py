@@ -96,66 +96,53 @@ def manual_signals(
 
 
 def _same_state(initial: object, first: object) -> bool:
-    if isinstance(initial, dict):
-        return (
-            isinstance(first, dict)
-            and initial.keys() == first.keys()
-            and all(_same_state(initial[key], first[key]) for key in initial)
+    if isinstance(initial, dict) and isinstance(first, dict):
+        return initial.keys() == first.keys() and all(
+            _same_state(value, first[key]) for key, value in initial.items()
         )
-    if isinstance(initial, torch.Tensor):
-        return isinstance(first, torch.Tensor) and torch.equal(initial, first)
-    return (
-        isinstance(initial, (int, float))
-        and isinstance(first, (int, float))
-        and initial == first
-    )
+    if isinstance(initial, torch.Tensor) and isinstance(first, torch.Tensor):
+        return torch.equal(initial, first)
+    return isinstance(initial, (int, float)) and isinstance(first, (int, float)) and initial == first
 
 
 class ReplayTimeline:
     """Align a source episode's simulator states with its policy actions.
 
     Isaac Lab normally records a post-step state. Some collection tools store
-    pre-step states with one extra terminal state, even without observations.
-    At equal lengths, flatten each action's observations as replay export
-    does. Without usable joint readings, keep post-step timing.
-    If an arm observation is missing, each half of a bimanual joint action
-    gives the arm width plus one gripper command. A file can mix layouts,
-    so each episode gets its own timing decision.
+    pre-step states, sometimes including one extra terminal state. At equal
+    lengths, use arm and finger observations when available.
+    Timing is resolved per episode because one HDF5 can contain both layouts.
     """
 
     def __init__(self, episode: Any, *, episode_name: str = "unnamed") -> None:
         self.episode = episode
         self.states_before_actions = False
-        actions = episode.data["actions"]
-        count = len(actions)
+        obs = episode.data.get("obs", {})
+        arms = episode.data.get("states", {}).get("articulation", {})
+        count = len(episode.data["actions"])
         if not count or "states" not in episode.data:
             return
         if episode.get_state(count) is not None:
             self.states_before_actions = episode.get_state(count + 1) is None
             return
-
-        obs = episode.data.get("obs", {})
-        if not obs:
+        if not obs or not arms:
             return
-        arms = episode.data["states"].get("articulation", {})
+
+        actions = episode.data["actions"]
         initial = episode.get_initial_state()
         initial_arms = (initial or {}).get("articulation", {})
         reset_checks: list[tuple[torch.Tensor, torch.Tensor]] = []
         post_step_matches: list[bool] = []
         grippers: list[tuple[torch.Tensor, torch.Tensor]] = []
         for side in ("left", "right"):
+            joints = obs.get(f"{side}_arm_joint_pos")
             states = arms.get(f"{side}_arm", {}).get("joint_position")
             if states is None or states.ndim != 2 or len(states) != count:
                 continue
             reset = initial_arms.get(f"{side}_arm", {}).get("joint_position")
             if reset is not None and (reset.ndim != 2 or len(reset) != 1):
                 reset = None
-            joints = obs.get(f"{side}_arm_joint_pos")
-            if (
-                joints is not None
-                and joints.shape[:1] == (count,)
-                and 0 < joints.numel() // count <= states.shape[1]
-            ):
+            if joints is not None and joints.shape[:1] == (count,) and 0 < joints.numel() <= states.numel():
                 joints = joints.reshape(count, -1)
                 arm_width = joints.shape[1]
                 positions = states[:, :arm_width]
@@ -164,22 +151,15 @@ class ReplayTimeline:
                 post_step_matches.append(torch.equal(joints[1:], positions[:-1]))
                 if reset is not None and reset.shape[1] >= arm_width:
                     reset_checks.append((joints[:1], reset[:, :arm_width]))
-            elif (
-                isinstance(actions, torch.Tensor)
-                and actions.ndim == 2
-                and actions.shape[1] % 2 == 0
-            ):
+            elif isinstance(actions, torch.Tensor) and actions.ndim == 2 and actions.shape[1] % 2 == 0:
                 arm_width = actions.shape[1] // 2 - 1
             else:
                 continue
 
             finger = obs.get(f"{side}_gripper_state")
-            if (
-                finger is not None
-                and finger.shape[:1] == (count,)
-                and finger.numel() == count
-                and 0 < arm_width < states.shape[1]
-            ):
+            if finger is None or finger.shape[:1] != (count,) or finger.numel() != count:
+                continue
+            if 0 < arm_width < states.shape[1]:
                 finger = finger.reshape(count)
                 grippers.append((finger, states[:, arm_width]))
                 if reset is not None and reset.shape[1] > arm_width:
@@ -219,9 +199,7 @@ class ReplayTimeline:
         """Return the expected result state, or None for an unsaved terminal state."""
         return self.episode.get_state(index + int(self.states_before_actions))
 
-    def steps(
-        self, mode: str = "state"
-    ) -> Iterator[tuple[dict[str, Any] | None, torch.Tensor]]:
+    def steps(self, mode: str = "state") -> Iterator[tuple[dict[str, Any] | None, torch.Tensor]]:
         """Yield the initial or per-frame restore and every source action in order."""
         if mode not in ("state", "action"):
             raise ValueError(f"Unknown replay mode: {mode}")
