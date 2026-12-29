@@ -52,8 +52,7 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
             root = Path(value).expanduser().absolute()
             files = root.rglob("*") if root.is_dir() else (root,)
             paths.update((path, []) for path in files if path.is_file())
-    modules = (args.policy, config.get("model"))
-    for module in (m for m in modules if isinstance(m, str) and m):
+    for module in (m for m in (args.policy, config.get("model")) if isinstance(m, str) and m):
         search = list(dict.fromkeys(roots))
         for part in module.partition(":")[0].split("."):
             specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
@@ -81,7 +80,9 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
     settings.update(signature_version=6, files={})
     for path, bindings in files.items():
-        with path.open("rb") as stream:
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as stream:
+            if not os.path.isfile(stream.fileno()):
+                raise ValueError(f"Expected a regular evaluation input file: {path}")
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
     encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
@@ -184,6 +185,8 @@ def main() -> int:
     devices = [item.strip() for item in args.devices.split(",")]
     if not devices or any(not item for item in devices) or ("cpu" in devices and len(devices) != 1):
         parser.error("--devices must be comma-separated GPU IDs or cpu")
+    if len({d.lstrip("0") if d.isdecimal() else d for d in devices}) != len(devices):
+        parser.error(f"Duplicate GPU IDs in --devices: {args.devices}")
     if args.record_video and "rgb" not in [part.strip() for part in args.observations.split(",")]:
         parser.error("--record-video requires rgb observations")
     pairs = discover_asset_selections(args.assets_root, roles, pairing=args.pairing)
@@ -269,8 +272,7 @@ def main() -> int:
         if output.parent.exists() and any(output.parent.iterdir()):
             if not args.resume:
                 raise FileExistsError(f"Evaluation exists in {output.parent}. Pass --resume or choose a new output root.")
-            stored = signature_file.read_text().strip() if signature_file.is_file() else ""
-            if stored != signature:
+            if (stored := signature_file.read_text().strip() if signature_file.is_file() else "") != signature:
                 if (previous := stored.rpartition(":")[0] or "unknown") == physics_mode:
                     raise ValueError(
                         f"Existing result has different or unverifiable run settings: {output}. "
@@ -335,10 +337,9 @@ def main() -> int:
                     saved["run_signature"] = signature
                     saved["result_sha256"] = result_checksum(saved)
                     staged.write_text(json.dumps(saved, indent=2) + "\n")
-                    modified = staged.stat().st_mtime
+                    completed[output] = saved, staged.stat().st_mtime
                     staged.replace(output)
                     expected_steps = saved["n_action_steps"]
-                    completed[output] = saved, modified
                 print(f"[evaluation] Published {output}", file=log)
 
     check_inputs()

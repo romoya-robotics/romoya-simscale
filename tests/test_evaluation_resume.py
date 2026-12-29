@@ -159,8 +159,7 @@ class TestResume:
             if case == "swap":
                 other = self.out / "other-run"
                 assert _run(other, [PAIR], "--devices=0") == 0
-                replacement = other / PAIR.name / self.result.name
-                self.result.write_bytes(replacement.read_bytes())
+                (other / PAIR.name / self.result.name).replace(self.result)
                 self.reject([OTHER, PAIR], "result")
             else:
                 assert _run(self.out, [OTHER]) == 0
