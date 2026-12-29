@@ -410,7 +410,11 @@ With `--save_lerobot`, the recorder saves HDF5 state before queuing the matching
 
 Matching episode counts alone cannot confirm that older recordings are paired correctly. Before moving extra HDF5 episodes to `_resume_quarantine`, resume compares each LeRobot episode’s actions with the HDF5 actions after frame trimming. It stops if the actions differ or LeRobot has more episodes. Preserve both outputs and check the settings. If you cannot verify the pairing, start a new run in a separate folder. Identical action sequences cannot distinguish two trials.
 
-If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
+Resume checks the `total` attribute on the HDF5 group `/data`. If it’s missing, has the wrong type, or disagrees with the retained episodes, resume stores the sum of their sample counts as a single signed 64-bit integer.
+
+To quarantine episodes or repair the sample count, resume edits a temporary copy next to the HDF5 file. Allow enough free space for one more HDF5 file. Resume replaces the original only after it finishes writing the copy. A clean resume skips the copy.
+
+If recovery stops midway, repeat the same `--resume` command. A forced stop can leave a hidden file named `.simscale-resume-<random>.tmp`. Resume ignores these copies. Remove them only after the writer has stopped. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
 Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata.
 

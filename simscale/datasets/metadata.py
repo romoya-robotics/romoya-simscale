@@ -3,6 +3,10 @@
 import json
 import os
 import re
+import shutil
+import tempfile
+from enum import StrEnum
+from pathlib import Path
 
 import h5py
 
@@ -10,6 +14,80 @@ import h5py
 def is_finalized_success(episode: h5py.Group) -> bool:
     """A streamed chunk can already carry a success flag before the final write."""
     return "_in_progress" not in episode.attrs and bool(episode.attrs.get("success", False))
+
+
+def sample_total_is_current(data: h5py.Group, expected: int) -> bool:
+    if "total" not in data.attrs:
+        return False
+    attr = data.attrs.get_id("total")
+    return (
+        attr.shape == ()
+        and attr.dtype.name == "int64"
+        and int(data.attrs["total"]) == expected
+    )
+
+
+class QuarantineReason(StrEnum):
+    STATE_ONLY = "state_only"
+    INTERRUPTED = "interrupted"
+
+
+def _archive_episode(dataset: h5py.File, index: int, reason: QuarantineReason) -> str:
+    quarantine = dataset.require_group("_resume_quarantine")
+    name = f"demo_{index}"
+    target = f"{name}.{reason}"
+    suffix = 1
+    while target in quarantine:
+        target = f"{name}.{reason}.{suffix}"
+        suffix += 1
+    destination = f"_resume_quarantine/{target}"
+    dataset.move(f"data/{name}", destination)
+    return destination
+
+
+def quarantine_state_suffix(
+    path: str | os.PathLike[str],
+    keep_count: int,
+    reason: QuarantineReason = QuarantineReason.STATE_ONLY,
+) -> None:
+    """Publish the retained prefix and its archived suffix in one atomic replacement."""
+    source = Path(path).resolve(strict=True)
+    with h5py.File(source, "r") as dataset:
+        data = dataset["data"]
+        count = len(data)
+        if not 0 <= keep_count <= count or set(data) != {f"demo_{i}" for i in range(count)}:
+            raise ValueError(
+                f"Cannot retain {keep_count} episodes in {source}: "
+                f"expected {count} contiguous episodes and a valid prefix"
+            )
+        total = sum(int(data[f"demo_{i}"].attrs["num_samples"]) for i in range(keep_count))
+        repair_total = not sample_total_is_current(data, total)
+        if keep_count == count and not repair_total:
+            return
+
+    temporary = tempfile.NamedTemporaryFile(
+        dir=source.parent, prefix=".simscale-resume-", suffix=".tmp", delete=False
+    )
+    try:
+        with temporary:
+            shutil.copy2(source, temporary.name)
+            with h5py.File(temporary.name, "r+") as staged:
+                destination = None
+                for index in reversed(range(keep_count, count)):
+                    destination = _archive_episode(staged, index, reason)
+                if repair_total:
+                    staged["data"].attrs["total"] = total
+                staged.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary.name, source)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
+
+    if reason is QuarantineReason.INTERRUPTED:
+        if destination is not None:
+            print(f"[HDF5Recorder] Quarantined incomplete demo_{keep_count} as /{destination}")
+        if repair_total:
+            print(f"[HDF5Recorder] Repaired total sample count to {total}")
 
 
 def validate_paired_actions(

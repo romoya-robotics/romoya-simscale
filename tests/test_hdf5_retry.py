@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
 from isaaclab.envs.mdp.recorders import ActionStateRecorderManagerCfg
@@ -18,6 +19,7 @@ from isaaclab.utils.datasets import EpisodeData
 
 from simscale.datasets.metadata import (
     copy_source_metadata,
+    quarantine_state_suffix,
     validate_paired_actions,
 )
 from simscale.utils.frame_buffer import DiskFrameBuffer
@@ -209,6 +211,217 @@ def test_failed_rollback_prevents_retry(path: Path) -> None:
         assert reference() is None
     assert closed.value is errors[1]
     handler.close()
+
+
+@pytest.mark.parametrize("stop_after", [1, 2, 3])
+def test_interrupted_quarantine_resumes(path: Path, stop_after: int) -> None:
+    with h5py.File(path, "w") as file:
+        data = file.create_group("data")
+        for i in range(4):
+            demo = data.create_group(f"demo_{i}")
+            demo["actions"] = [i, i]
+            demo.attrs["num_samples"] = 2
+        data.attrs["total"] = 8
+        old = "_resume_quarantine/demo_3.state_only"
+        file[old] = [99]
+    original = path.read_bytes()
+    move = h5py.File.move
+
+    def interrupt(file: object, source: str, target: str) -> None:
+        nonlocal stop_after
+        move(file, source, target)
+        stop_after -= 1
+        if stop_after == 0:
+            raise InterruptedError("stopped during quarantine")
+
+    with (
+        patch.object(h5py.File, "move", interrupt),
+        pytest.raises(InterruptedError, match="during quarantine"),
+    ):
+        quarantine_state_suffix(path, 1)
+
+    assert path.read_bytes() == original
+    assert list(path.parent.iterdir()) == [path]
+    quarantine_state_suffix(path, 1)
+    quarantine_state_suffix(path, 1)
+    with h5py.File(path, "r") as file:
+        assert list(file["data"]) == ["demo_0"]
+        assert file["data/demo_0/actions"][:].tolist() == [0, 0]
+        assert file["data"].attrs["total"] == 2
+        assert file[old][:].tolist() == [99]
+        archived = file["_resume_quarantine"]
+        assert archived["demo_1.state_only/actions"][:].tolist() == [1, 1]
+        assert archived["demo_2.state_only/actions"][:].tolist() == [2, 2]
+        assert archived["demo_3.state_only.1/actions"][:].tolist() == [3, 3]
+
+
+def test_duplicate_create_preserves_active_stream(path: Path) -> None:
+    with closing(_open(path, resume=True)) as handler:
+        flushed = Event()
+        flush = handler.flush
+
+        def signal_flush() -> None:
+            flush()
+            flushed.set()
+
+        with patch.object(handler, "flush", signal_flush):
+            handler.write_episode(_episode(1), StreamWriteMode.APPEND)
+            assert flushed.wait(10)
+        with pytest.raises(RuntimeError, match="already in use"):
+            handler.create(str(path))
+        handler.write_episode(_episode(2), StreamWriteMode.LAST)
+
+    with h5py.File(path, "r") as file:
+        assert file["data"].attrs["total"] == 2
+        assert file["data/demo_0/actions"][:].tolist() == [1, 2]
+        assert "_resume_quarantine" not in file
+
+
+def test_duplicate_create_leaves_other_file_untouched(path: Path) -> None:
+    with closing(_open(path)) as writer:
+        writer.write_episode(_episode(1), StreamWriteMode.APPEND)
+    original = path.read_bytes()
+
+    with (
+        closing(_open(path.with_name("active.hdf5"), resume=True)) as handler,
+        pytest.raises(RuntimeError, match="already in use"),
+    ):
+        handler.create(str(path))
+
+    assert path.read_bytes() == original
+
+
+def test_interrupted_stream_repair_keeps_original(
+    path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with closing(_open(path)) as handler:
+        handler.write_episode(_episode(1), StreamWriteMode.APPEND)
+    original = path.read_bytes()
+    move = h5py.File.move
+
+    def interrupt(file: object, source: str, target: str) -> None:
+        move(file, source, target)
+        raise InterruptedError("stopped during stream repair")
+
+    with (
+        closing(StreamingHDF5DatasetFileHandler(resume=True)) as resumed,
+        patch.object(h5py.File, "move", interrupt),
+        pytest.raises(InterruptedError, match="during stream repair"),
+    ):
+        resumed.create(str(path))
+
+    assert path.read_bytes() == original
+    with closing(_open(path, resume=True)) as resumed:
+        assert resumed.demo_count == 0
+    output = capsys.readouterr().out
+    assert "_resume_quarantine/demo_0.interrupted" in output
+    assert "Repaired total sample count" not in output
+    with h5py.File(path, "r") as file:
+        archived = file["_resume_quarantine/demo_0.interrupted"]
+        assert archived["actions"][:].tolist() == [1]
+
+
+@pytest.mark.parametrize(
+    "stale_total",
+    [0, 1.5, "unknown", [], [1], [1, 2], True, 1.0, np.uint8(1)],
+)
+def test_resume_repairs_only_stale_total(
+    path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stale_total: object,
+) -> None:
+    with closing(_open(path)) as handler:
+        episode = _episode(
+            7,
+            processed_actions=torch.tensor([7]),
+            initial_state={"x": torch.zeros(1)},
+        )
+        handler.write_episode(episode, StreamWriteMode.LAST)
+    with h5py.File(path, "r+") as file:
+        file["data"].attrs["total"] = stale_total
+    original = path.read_bytes()
+    with (
+        closing(StreamingHDF5DatasetFileHandler(resume=True)) as resumed,
+        patch.object(os, "replace", side_effect=OSError("publish failed")),
+        pytest.raises(OSError, match="publish failed"),
+    ):
+        resumed.create(str(path))
+    assert path.read_bytes() == original
+    assert list(path.parent.iterdir()) == [path]
+    with closing(_open(path, resume=True)) as resumed:
+        assert resumed.demo_count == 1
+    assert "Repaired total sample count to 1" in capsys.readouterr().out
+    with h5py.File(path, "r") as file:
+        total = file["data"].attrs["total"]
+        assert total.shape == () and total.dtype == np.int64
+        assert total == 1
+        assert "_resume_quarantine" not in file
+    inode = path.stat().st_ino
+    with closing(_open(path, resume=True)) as resumed:
+        assert resumed.demo_count == 1
+    assert path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("dtype", ["<i8", ">i8"])
+def test_resume_preserves_valid_total(path: Path, dtype: str) -> None:
+    with h5py.File(path, "w") as file:
+        file.create_group("data").attrs.create("total", 0, dtype=dtype)
+    inode = path.stat().st_ino
+    with closing(_open(path, resume=True)) as resumed:
+        assert resumed.demo_count == 0
+    assert path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("stored", [np.uint8(255), [255], [255, 1]])
+def test_resume_appends_after_quarantine(path: Path, stored: object) -> None:
+    def episode(*steps: int) -> EpisodeData:
+        return _episode(
+            *steps,
+            processed_actions=torch.tensor(steps),
+            initial_state={"x": torch.zeros(1)},
+        )
+
+    with closing(_open(path)) as writer:
+        writer.write_episode(episode(*range(255)), StreamWriteMode.LAST)
+        writer.write_episode(episode(9), StreamWriteMode.LAST)
+    with h5py.File(path, "r+") as file:
+        file["data"].attrs["total"] = stored
+
+    quarantine_state_suffix(path, 1)
+    with h5py.File(path, "r") as file:
+        total = file["data"].attrs["total"]
+        assert total.shape == () and total.dtype == np.int64
+        assert total == 255
+    with closing(_open(path, resume=True)) as writer:
+        writer.write_episode(episode(7), StreamWriteMode.LAST)
+    with h5py.File(path, "r") as file:
+        assert file["data"].attrs["total"] == 256
+        assert file["data/demo_1/actions"][:].tolist() == [7]
+        archived = file["_resume_quarantine/demo_1.state_only"]
+        assert archived["actions"][:].tolist() == [9]
+
+
+def test_quarantine_ignores_abandoned_copy(tmp_path: Path) -> None:
+    path = tmp_path / ("x" * 245 + ".hdf5")
+    with h5py.File(path, "w") as file:
+        file.create_group("data/demo_0")["actions"] = [7]
+    abandoned = tmp_path / ".simscale-resume-abandoned.tmp"
+    abandoned.write_bytes(b"partial copy")
+    quarantine_state_suffix(path, 0)
+    assert abandoned.read_bytes() == b"partial copy"
+    with h5py.File(path, "r") as file:
+        archived = file["_resume_quarantine/demo_0.state_only"]
+        assert archived["actions"][:].tolist() == [7]
+        assert file["data"].attrs["total"] == 0
+
+
+def test_quarantine_rejects_gaps(path: Path) -> None:
+    with h5py.File(path, "w") as file:
+        file.create_group("data/demo_1")
+    with pytest.raises(ValueError, match="contiguous"):
+        quarantine_state_suffix(path, 0)
+    with h5py.File(path, "r") as file:
+        assert "_resume_quarantine" not in file
 
 
 @pytest.mark.parametrize("finish", [False, True])
@@ -621,8 +834,11 @@ def test_interrupted_export_does_not_repeat_rows(
 
 
 @pytest.mark.parametrize("disk", [False, True])
-def test_reset_discards_only_selected_frames_after_rollback(
-    tmp_path: Path, disk: bool
+@pytest.mark.parametrize(
+    "rollback", [False, True], ids=["rejected", "rollback"]
+)
+def test_reset_discards_only_selected_frames(
+    tmp_path: Path, disk: bool, rollback: bool
 ) -> None:
     cfg = ActionStateRecorderManagerCfg()
     cfg.dataset_export_dir_path = str(tmp_path)
@@ -651,14 +867,17 @@ def test_reset_discards_only_selected_frames_after_rollback(
             episode.success = True
             episode.data = {"actions": torch.tensor([value])}
         recorder.record_frame({}, torch.tensor([[7], [9]]).expand(2, 14))
-        errors = [OSError("flush failed"), None]
-        with (
-            patch.object(
-                StreamingHDF5DatasetFileHandler, "flush", side_effect=errors
-            ),
-            pytest.raises(OSError, match="flush failed"),
-        ):
-            manager.export_episodes([0])
+        if rollback:
+            errors = [OSError("flush failed"), None]
+            with (
+                patch.object(
+                    StreamingHDF5DatasetFileHandler,
+                    "flush",
+                    side_effect=errors,
+                ),
+                pytest.raises(OSError, match="flush failed"),
+            ):
+                manager.export_episodes([0])
         manager.reset(torch.tensor([0]))
         episode = manager.get_episode(0)
         episode.success = True

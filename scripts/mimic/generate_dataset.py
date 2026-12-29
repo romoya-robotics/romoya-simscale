@@ -45,6 +45,7 @@ from simscale.configs.schema import add_recording_args, validate_observation_mod
 from simscale.datasets.metadata import (
     copy_source_metadata,
     is_finalized_success,
+    quarantine_state_suffix,
     validate_paired_actions,
 )
 from simscale.envs.launcher import add_simulation_args, launch_app
@@ -377,41 +378,7 @@ def _quarantine_unreadable_empty_state_hdf5(file_path: str) -> Path:
 
 
 def _align_state_hdf5_to_lerobot_count(file_path: str, keep_count: int) -> None:
-    """Quarantine complete state-only episodes beyond durable LeRobot metadata.
-
-    The state recorder can flush before the asynchronous LeRobot recorder. If a
-    job is interrupted in that window, the two formats have different episode
-    counts. Only their common prefix is resumable as paired training data.
-    """
-    with h5py.File(file_path, "r+") as dataset:
-        data = dataset["data"]
-        names = sorted(
-            data.keys(),
-            key=lambda name: int(name.removeprefix("demo_")),
-        )
-        expected = [f"demo_{index}" for index in range(len(names))]
-        if names != expected or keep_count < 0 or keep_count > len(names):
-            raise ValueError(
-                f"Cannot align non-contiguous state HDF5 {file_path} to "
-                f"LeRobot count {keep_count}"
-            )
-
-        quarantine = dataset.require_group("_resume_quarantine")
-        for episode_index in reversed(range(keep_count, len(names))):
-            name = f"demo_{episode_index}"
-            target = f"{name}.state_only"
-            suffix = 1
-            while target in quarantine:
-                target = f"{name}.state_only.{suffix}"
-                suffix += 1
-            dataset.move(f"data/{name}", f"_resume_quarantine/{target}")
-
-        total_samples = sum(
-            int(data[f"demo_{index}"].attrs["num_samples"])
-            for index in range(keep_count)
-        )
-        data.attrs["total"] = total_samples
-        dataset.flush()
+    quarantine_state_suffix(file_path, keep_count)
     print(
         f"[RESUME] Aligned state HDF5 to {keep_count} durable paired episodes; "
         "state-only suffix was preserved under /_resume_quarantine"
