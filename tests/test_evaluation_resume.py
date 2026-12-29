@@ -353,14 +353,14 @@ class TestResume:
             else:
                 self.reject([self.pair], "settings or inputs")
 
-    @mark.parametrize("spec", ["", "test_policy", "os:", ":p", "os:p:x"])
+    @mark.parametrize("spec", ["", "os", "os:", ":p", "os:p:x", "os: "])
     def test_invalid_policy(self, spec: str) -> None:
         self.reject([self.pair], "MODULE:FACTORY", f"--policy={spec}")
 
     def test_missing_policy(self) -> None:
         self.reject([self.pair], "missing.module", "--policy=missing.module:p")
 
-    @mark.parametrize("model", [None, 3, "", ":Class", "team:", "team:a:b"])
+    @mark.parametrize("model", [None, 3, "", ":C", "os:", "os:a:b", "os: "])
     def test_invalid_yam_model(self, model: object) -> None:
         cfg = self.out / "policy.json"
         cfg.write_text(json.dumps({} if model is None else {"model": model}))
@@ -890,10 +890,8 @@ def test_cli_detects_worker_policy_edit(
     paths = (startup_dir,) if ignore_env else (tmp_path, ROOT)
     site = paths[0] / "sitecustomize.py"
     if condition:
-        site.write_text(
-            f"import os, sys\nif {condition}:\n"
-            f"    sys.path.append({str(directory)!r})\n"
-        )
+        site.write_text(f"import os, sys\nif {condition}:\n"
+                        f"    sys.path.append({str(directory)!r})\n")
     elif startup == "invalid-path":
         site.write_text("import sys\nsys.path.append(42)")
     elif startup == "stale-pyc":
