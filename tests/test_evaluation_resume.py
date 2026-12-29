@@ -18,7 +18,7 @@ from pytest import CaptureFixture, MonkeyPatch, fixture, mark, raises
 
 from scripts.eval import evaluate as cli
 from simscale.evaluation.assets import AssetSelection as Pair
-from simscale.evaluation.protocol import Episode, Evaluation
+from simscale.evaluation.protocol import Episode, Evaluation, result_checksum
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
 
 UUID = "12345678-abcd-1234-abcd-123456789abc"
@@ -51,15 +51,20 @@ class TestResume:
         def finish(command: list[str], **kwargs: object) -> Mock:
             output = Path(command[command.index("--output") + 1])
             assets: dict[str, str] = {}
+            model_path = None
             for i, arg in enumerate(command):
                 if arg == "--asset":
                     role, path = command[i + 1].split("=", 1)
                     assets[role] = path
+                elif arg == "--policy-config":
+                    cfg = json.loads(Path(command[i + 1]).read_bytes())
+                    model_path = cfg.get("model_path", cfg.get("checkpoint"))
             self.job.edit()
             Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
-                output, assets_instance_paths=assets, model_path=None,
+                output, assets_instance_paths=assets, model_path=model_path,
                 timeout_steps=540, n_action_steps=self.job(command, **kwargs),
             )
+            self.job.written(output)
             return Mock(returncode=0)
 
         monkeypatch.setattr(cli.subprocess, "run", finish)
@@ -380,15 +385,56 @@ class TestResume:
                     sys.path.insert(0, str(archive / "alt"))
                 self.reject([self.pair], "settings")
 
+    @mark.parametrize("field,wrong", [
+        ("n_episodes", 2), ("timeout_steps", 1), ("success_rate", 0.5),
+        ("assets_instance_paths", {}), ("model_path", "other"),
+        ("run_signature", "other"),
+    ])
+    def test_wrong_worker_result(self, field: str, wrong: object) -> None:
+        def change(output: Path) -> None:
+            saved = json.loads(output.read_text())
+            saved[field] = wrong
+            saved["result_sha256"] = result_checksum(saved)
+            output.write_text(json.dumps(saved))
+
+        self.job.written.side_effect = change
+        with raises(ValueError, match=field):
+            _run(self.out, [self.pair])
+        assert not self.result.exists()
+        assert not (self.out / "evaluation_summary.json").exists()
+        self.job.written.side_effect = None
+        assert _run(self.out, [self.pair], "--resume") == 0
+        change(self.result)
+        self.reject([self.pair], field)
+
+    def test_unusable_worker_videos(self) -> None:
+        videos = self.result.parent / "videos"
+
+        def corrupt() -> None:
+            videos.mkdir()
+            (videos / "env_00000_episode_00001_success_20261201.mp4").touch()
+
+        for edit in (None, corrupt):
+            self.job.edit.side_effect = edit
+            with raises(ValueError, match="video"):
+                _run(self.out, [self.pair], "--record-video", "--resume")
+            assert not self.result.exists()
+            assert not (self.out / "evaluation_summary.json").exists()
+
     @mark.parametrize("damage", [
         "partial", "slot", "empty", "corrupt", "missing", "outcome",
     ])
     def test_recordings(self, damage: str) -> None:
+        videos = self.result.parent / "videos"
+
+        def record() -> None:
+            rec = Recorder(videos, environments=1, fps=30, camera="rgb")
+            rec.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
+            rec.finish(0, 1, success=True, q_score=None)
+
+        self.job.edit.side_effect = record
         assert _run(self.out, [self.pair], "--record-video") == 0
-        videos = self.out / self.pair.name / "videos"
-        rec = Recorder(videos, environments=1, fps=30, camera="rgb")
-        rec.record({"policy": {"rgb": np.zeros((1, 16, 16, 3), np.uint8)}})
-        clip = rec.finish(0, 1, success=True, q_score=None)
+        (clip,) = videos.glob("*.mp4")
         assert _run(self.out, [self.pair], "--record-video", "--resume") == 0
         self.job.assert_called_once()
         if damage == "partial":
@@ -456,6 +502,91 @@ class TestResume:
         self.job.edit = Mock()
         assert _run(self.out, [self.pair], "--resume") == 0
         assert self.job.call_count == 2
+
+    @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
+    def test_private_worker_settings(self, flag: str) -> None:
+        source = self.out / "settings.json"
+        source.write_text('{"sim": {"decimation": 2}}')
+
+        def edit(command: list[str], **_: object) -> int:
+            settings = Path(command[command.index(flag) + 1])
+            assert json.loads(settings.read_bytes())["sim"]["decimation"] == 2
+            settings.write_text("{}")
+            return 1
+
+        self.job.side_effect = edit
+        pairs = [self.pair, self.other]
+        assert _run(self.out, pairs, f"{flag}={source}") == 0
+        assert _run(self.out, pairs, f"{flag}={source}", "--resume") == 0
+        assert self.job.call_count == 2
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    @mark.parametrize("nested", [False, True])
+    def test_checkpoint_pipe(self, key: str, nested: bool) -> None:
+        root = self.out / "weights"
+        if nested:
+            root.mkdir()
+        os.mkfifo(root / "pipe" if nested else root)
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({key: str(root)}))
+        flag = f"--policy-config={config}"
+        self.reject([self.pair], "regular.*weights", flag)
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    def test_checkpoint_directories(self, key: str) -> None:
+        root = self.out / "weights"
+        root.mkdir()
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({key: str(root)}))
+        flag = f"--policy-config={config}"
+        assert _run(self.out, [self.pair], flag) == 0
+        utime(root, (1, 1))
+        assert _run(self.out, [self.pair], "--resume", flag) == 0
+        self.job.assert_called_once()
+        (root / "adapter").mkdir()
+        self.reject([self.pair], "settings", flag)
+
+    @mark.parametrize("location", ["parent", "root", "nested", "file_parent"])
+    def test_checkpoint_swap(self, location: str) -> None:
+        parent = self.out / "release"
+        root = parent / "weights"
+        nested = root / "nested"
+        nested.mkdir(parents=True)
+        path = nested / "model"
+        path.write_text("original")
+        source = path if location == "file_parent" else root
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({"checkpoint": str(source)}))
+        folder = {"parent": parent, "root": root}.get(location, nested)
+
+        def swap() -> None:
+            original = folder.rename(self.out / "original")
+            path.parent.mkdir(parents=True)
+            path.write_text("replacement")
+            assert path.read_text() == "replacement"
+            folder.rename(self.out / "replacement")
+            original.rename(folder)
+
+        self.job.edit = swap
+        with raises(ValueError, match="changed"):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_called_once()
+        assert not self.result.exists()
+        assert not (self.out / "evaluation_summary.json").exists()
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    def test_invalid_model_path(self, key: str) -> None:
+        config = self.out / "policy.json"
+        config.write_text(json.dumps({key: 42}))
+        self.reject([self.pair], key, f"--policy-config={config}")
+
+    def test_remote_model(self) -> None:
+        config = self.out / "policy.json"
+        config.write_text('{"model_path": "team/model@v1"}')
+        flag = f"--policy-config={config}"
+        assert _run(self.out, [self.pair], flag) == 0
+        assert _run(self.out, [self.pair], "--resume", flag) == 0
+        self.job.assert_called_once()
 
     @mark.parametrize("source", ["asset", "checkpoint", "model_path", "data"])
     @mark.parametrize("remove", [False, True])
