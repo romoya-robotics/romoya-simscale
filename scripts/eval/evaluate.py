@@ -382,6 +382,12 @@ def main() -> int:
     with TemporaryDirectory(dir=args.output_root) as directory:
         pending = Path(directory) / destination.name
         pending.write_text(json.dumps(summary, indent=2) + "\n")
+        try:
+            mode = destination.stat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            pending.chmod(mode & 0o777)
         pending.replace(destination)
     print(f"{len(completed)} asset selections; global success="
           f"{summary['global_success_rate']:.3f}; {destination}")
