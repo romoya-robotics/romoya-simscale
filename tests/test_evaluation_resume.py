@@ -5,6 +5,7 @@ import py_compile as pyc
 import sys
 from contextlib import nullcontext
 from itertools import product
+from mmap import mmap
 from os import scandir, stat_result, utime
 from pathlib import Path
 from subprocess import check_call
@@ -392,67 +393,77 @@ class TestResume:
         assert _run(self.out, [self.pair], "--resume") == 0
         assert self.job.call_count == 2
 
-    @mark.parametrize("change", ["size", "mesh", "add", "remove"])
-    def test_asset_change(self, change: str) -> None:
-        mesh = self.asset / "meshes/pot.usd"
-        mesh.parent.mkdir(parents=True)
-        mesh.write_bytes(b"original")
-        size = self.asset / "asset_size.json"
-        size.write_text('{"size":{"z":1}}')
+    @mark.parametrize("name,before,after", [
+        ("asset_size.json", b'{"size":{"z":1}}', b'{"size":{"z":2}}'),
+        ("meshes/pot.usd", b"original", b"modified"),
+        ("texture.png", None, b""), ("meshes/pot.usd", b"original", None),
+    ])
+    def test_asset_change(
+        self, name: str, before: bytes | None, after: bytes | None,
+    ) -> None:
+        path = self.asset / name
+        path.parent.mkdir(exist_ok=True)
+        if before is not None:
+            path.write_bytes(before)
         assert _run(self.out, [self.pair]) == 0
-        if change == "size":
-            size.write_text('{"size":{"z":2}}')
-        elif change == "mesh":
-            mesh.write_bytes(b"modified")
-        elif change == "add":
-            (self.asset / "texture.png").touch()
+        if after is None:
+            path.unlink()
         else:
-            mesh.unlink()
+            path.write_bytes(after)
         self.reject([self.other, self.pair], "settings or inputs")
 
-    def test_asset_edit_during_worker(self) -> None:
+    @mark.parametrize("queued", [False, True])
+    def test_asset_edit_during_worker(self, queued: bool) -> None:
         self.job.edit = lambda: (self.asset / "new.usd").touch()
+        pairs = [self.other, self.pair] if queued else [self.pair, self.other]
         with raises(ValueError, match="asset changed"):
-            _run(self.out, [self.pair, self.other])
+            _run(self.out, pairs)
         self.job.assert_called_once()
         assert not self.result.exists()
+        if queued:
+            assert not self.result.parent.exists()
 
     @mark.parametrize("source,location", [
-        *product(("asset", "checkpoint", "model_path"), ("root", "nested")),
+        *product(("asset", "checkpoint", "model_path"),
+                 ("root", "nested", "enclosing")),
         ("asset", "category"), ("asset", "objects"), ("asset", "dataset"),
+        ("file", "enclosing"), ("policy_config", "enclosing"),
     ])
     @mark.parametrize("other_run", [False, True])
     def test_directory_swap(
         self, source: str, location: str, other_run: bool,
     ) -> None:
         dataset = self.out / "assets"
-        root = self.asset if source == "asset" else self.out / "weights"
+        outer = dataset if source == "asset" else self.out / "release"
+        root = self.asset if source == "asset" else outer / "current/weights"
         data = root / "nested" if location == "nested" else root
         folder = {
             "dataset": dataset, "objects": dataset / "objects",
-            "category": self.asset.parent,
+            "category": self.asset.parent, "enclosing": outer,
         }.get(location, data)
         data.mkdir(parents=True, exist_ok=True)
-        (data / "input").write_bytes(b"original")
-        config = self.out / "policy.json"
-        settings = {} if source == "asset" else {source: str(root)}
-        config.write_text(json.dumps(settings))
+        tracked = data / "input.json"
+        tracked.write_text('{"version": 1}')
+        assets = dataset / "objects" if location == "enclosing" else dataset
+        cfg = tracked if source == "policy_config" else self.out / "cfg.json"
+        if cfg != tracked:
+            settings = {} if source == "asset" else {source: str(root)}
+            if source == "file":
+                settings = {"checkpoint": str(tracked)}
+            cfg.write_text(json.dumps(settings))
 
         def swap() -> None:
-            original = folder.rename(self.out / "original")
-            data.mkdir(parents=True)
-            (data / "input").write_bytes(b"replacement")
-            folder.rename(self.out / "replacement")
-            original.rename(folder)
+            self.read_replacement(folder, tracked)
             if other_run:
                 (dataset / "second").mkdir()
 
         self.job.edit = swap
         with raises(ValueError, match="changed during this run"):
-            _run(self.out, [self.pair], f"--assets-root={dataset}",
-                 f"--policy-config={config}")
+            _run(self.out, [self.pair], f"--assets-root={assets}",
+                 f"--policy-config={cfg}")
         self.job.assert_called_once()
         assert not self.result.exists()
+        assert not (self.out / "evaluation_summary.json").exists()
 
     def read_replacement(self, folder: Path, path: Path) -> str:
         original = folder.rename(self.out / "original")
@@ -463,52 +474,19 @@ class TestResume:
         original.rename(folder)
         return contents
 
-    @mark.parametrize("source", [
-        "asset", "checkpoint", "model_path", "file", "policy_config",
-    ])
-    def test_enclosing_directory_swap(self, source: str) -> None:
-        dataset = self.out / "assets"
-        args = [f"--assets-root={dataset / 'objects'}"]
-        if source == "asset":
-            folder = dataset
-            tracked = self.asset / "pot.usd"
-        else:
-            folder = self.out / "release"
-            tracked = folder / "current/weights/input.json"
-            tracked.parent.mkdir(parents=True)
-            config = self.out / "policy.json"
-            if source == "policy_config":
-                config = tracked
-            elif source == "file":
-                config.write_text(json.dumps({"checkpoint": str(tracked)}))
-            else:
-                config.write_text(json.dumps({source: str(tracked.parent)}))
-            args.append(f"--policy-config={config}")
-        tracked.write_text('{"version": 1}')
-        self.job.edit = lambda: self.read_replacement(folder, tracked)
-        with raises(ValueError, match="changed during this run"):
-            _run(self.out, [self.pair], *args)
-        self.job.assert_called_once()
-        assert not self.result.exists()
-        assert not (self.out / "evaluation_summary.json").exists()
-
     def test_swap_during_config_read(self) -> None:
         folder = self.out / "release"
         folder.mkdir()
         config = folder / "policy.json"
         config.write_text('{"version": 1}')
-
         read_text = cli.read_text
 
         def read(path: Path) -> str:
-            if path != config:
-                return read_text(path)
-            return self.read_replacement(folder, path)
+            return (self.read_replacement(folder, path) if path == config
+                    else read_text(path))
 
-        with (
-            patch.object(cli, "read_text", read),
-            raises(ValueError, match="changed during this run"),
-        ):
+        with (patch.object(cli, "read_text", read),
+              raises(ValueError, match="changed during this run")):
             _run(self.out, [self.pair], f"--policy-config={config}")
         self.job.assert_not_called()
         assert not self.result.parent.exists()
@@ -557,14 +535,36 @@ class TestResume:
         assert not list(self.out.rglob("eval_metadata.json"))
 
     def test_shared_asset(self) -> None:
-        mesh = self.asset / "object.usd"
-        mesh.touch()
+        mesh = self.asset / "meshes/object.usd"
+        mesh.parent.mkdir()
+        mesh.write_bytes(b"original")
         pairs = [self.pair, Pair("shared", self.pair.assets)]
-        with patch.object(cli, "file_digest", wraps=cli.file_digest) as digest:
-            root = self.out / "assets"
-            assert _run(root / "out", pairs, f"--assets-root={root}") == 0
-        files = [call.args[0].name for call in digest.call_args_list]
-        assert files.count(str(mesh)) == 1
+        loaded: list[Path] = []
+
+        def read_asset(command: list[str], **_: object) -> int:
+            arg = command[command.index("--asset") + 1]
+            loaded.append(Path(arg.split("=", 1)[1]) / "meshes/object.usd")
+            mapped[:] = b"modified"
+            assert mesh.read_bytes() == b"modified"
+            assert loaded[-1].read_bytes() == b"original"
+            mapped[:] = b"original"
+            return 1
+
+        self.job.side_effect = read_asset
+        root = self.out / "assets"
+        flag = f"--assets-root={root}"
+        with (
+            mesh.open("r+b") as stream, mmap(stream.fileno(), 0) as mapped,
+            patch.object(cli, "file_digest", wraps=cli.file_digest) as digest,
+        ):
+            mapped[:] = b"original"
+            assert _run(root / "out", pairs, flag) == 0
+        assert len(loaded) == 2 and loaded[0] == loaded[1]
+        files = [Path(call.args[0].name) for call in digest.call_args_list]
+        assert files.count(loaded[0]) == 1 and mesh not in files
+        assert not loaded[0].exists()
+        assert _run(root / "out", pairs, flag, "--resume") == 0
+        assert self.job.call_count == 2
 
     def test_edit_before_preflight_finishes(self) -> None:
         assert _run(self.out, [self.pair]) == 0
@@ -582,13 +582,6 @@ class TestResume:
         ):
             _run(self.out, [self.pair, self.other], "--resume")
         self.job.assert_not_called()
-
-    def test_edit_before_queued_worker(self) -> None:
-        self.job.edit = lambda: (self.asset / "new.usd").touch()
-        with raises(ValueError, match="asset changed"):
-            _run(self.out, [self.other, self.pair])
-        self.job.assert_called_once()
-        assert not self.result.parent.exists()
 
     @mark.parametrize("source", ["asset", "checkpoint", "data", "robot"])
     @mark.parametrize("during_worker", [False, True])
@@ -648,21 +641,14 @@ class TestResume:
             cli.discover_asset_selections(self.out, {"pot": "pots"})
 
     @mark.parametrize("mode", [0o600, 0o640])
-    def test_summary_permissions(self, mode: int) -> None:
-        assert _run(self.out, [self.pair]) == 0
-        summary = self.out / "evaluation_summary.json"
-        summary.chmod(mode)
-        assert _run(self.out, [self.pair], "--resume") == 0
-        assert summary.stat().st_mode & 0o777 == mode
-        self.job.assert_called_once()
-
-    def test_failed_summary(self) -> None:
+    def test_summary_replacement(self, mode: int) -> None:
         def fail(path: Path, _text: str) -> None:
             path.write_bytes(b"")
             raise OSError("disk full")
 
         assert _run(self.out, [self.pair]) == 0
         summary = self.out / "evaluation_summary.json"
+        summary.chmod(mode)
         before = summary.read_bytes()
         with (
             patch.object(Path, "write_text", fail),
@@ -673,18 +659,25 @@ class TestResume:
         self.job.assert_called_once()
         assert _run(self.out, [self.pair], "--resume") == 0
         assert summary.read_bytes() == before
+        assert summary.stat().st_mode & 0o777 == mode
+        self.job.assert_called_once()
 
 
 @mark.parametrize("pairing", ["by-index", "cartesian"])
 def test_mixed_usd_formats(tmp_path: Path, pairing: str) -> None:
     roles = {"pot": "pots", "cooktop": "cooktops"}
     for role, category in roles.items():
-        for index, ext in enumerate(("usd", "usda", "usdc")):
+        for index, ext in enumerate(("USD", "usda", "usdc")):
             folder = tmp_path / category / f"{role}_{index}"
             folder.mkdir(parents=True)
             (folder / "asset_size.json").write_text("{}")
             (folder / f"{folder.name}.{ext}").touch()
 
+    invalid = tmp_path / "pots/pot_99"
+    directory = invalid / "model.usd"
+    directory.mkdir(parents=True)
+    (invalid / "asset_size.json").write_text("{}")
+    (directory / "nested.usd").touch()
     pairs = cli.discover_asset_selections(tmp_path, roles, pairing=pairing)
     expected = (
         ["0", "1", "2"]
@@ -692,17 +685,3 @@ def test_mixed_usd_formats(tmp_path: Path, pairing: str) -> None:
         else [f"pot_{i}__cooktop_{j}" for i, j in product(range(3), repeat=2)]
     )
     assert [pair.name for pair in pairs] == expected
-
-
-def test_only_root_usd_files_qualify(tmp_path: Path) -> None:
-    for name in ("pot_1", "pot_2"):
-        folder = tmp_path / "pots" / name
-        folder.mkdir(parents=True)
-        (folder / "asset_size.json").write_text("{}")
-    (tmp_path / "pots/pot_1/model.USD").touch()
-    directory = tmp_path / "pots/pot_2/model.usd"
-    directory.mkdir()
-    (directory / "nested.usd").touch()
-
-    pairs = cli.discover_asset_selections(tmp_path, {"pot": "pots"})
-    assert [pair.name for pair in pairs] == ["1"]
