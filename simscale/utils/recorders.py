@@ -10,7 +10,7 @@ import h5py
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 import torch
@@ -1091,7 +1091,7 @@ class LeRobotRecorderManager:
             frames.close()
         self._ensure_env_buffer(env_id)
 
-    def record_frame(self, obs_dict: dict, action: torch.Tensor, env_ids: Sequence[int] | None = None) -> None:
+    def record_frame(self, obs_dict: Mapping[str, object], action: torch.Tensor, env_ids: Sequence[int] | None = None) -> None:
         """Buffer one ``(observation_t, action_t)`` frame per environment.
 
         Each environment's slice is appended to that environment's own episode

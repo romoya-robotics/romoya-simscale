@@ -1,9 +1,10 @@
 import gc
 import weakref
+from concurrent.futures import Future
 from contextlib import closing
 from importlib import import_module
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import Mock, patch
 
 import pytest
@@ -13,6 +14,7 @@ from isaaclab.managers import DatasetExportMode
 from isaaclab.utils.datasets import EpisodeData
 
 from simscale.utils.recorders import (
+    LeRobotRecorderManager,
     ManualControlRecorderManager,
     StreamingHDF5DatasetFileHandler,
     StreamingRecorderManager,
@@ -284,3 +286,207 @@ def test_failed_worker_start_does_not_queue_a_save(path: Path) -> None:
             handler.write_episode(_episode(1), StreamWriteMode.LAST)
         handler.write_episode(_episode(1), StreamWriteMode.LAST)
         assert handler.demo_count == 1
+
+
+def test_interrupted_wait_prevents_duplicate_save(path: Path) -> None:
+    with closing(_open(path)) as handler:
+        handler.write_episode(_episode(9), StreamWriteMode.LAST)
+        error = TimeoutError("wait interrupted")
+        with (
+            patch.object(Future, "result", side_effect=error),
+            patch.object(Future, "exception", side_effect=error),
+            pytest.raises(TimeoutError, match="wait interrupted"),
+        ):
+            handler.write_episode(_episode(1), StreamWriteMode.LAST)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            handler.write_episode(_episode(1), StreamWriteMode.LAST)
+
+    with h5py.File(path, "r") as file:
+        assert list(file["data"]) == ["demo_0", "demo_1"]
+        assert file["data/demo_0/actions"][:].tolist() == [9]
+        assert file["data/demo_1/actions"][:].tolist() == [1]
+
+
+def test_worker_timeout_allows_retry_after_rollback(path: Path) -> None:
+    with closing(_open(path)) as handler:
+        errors = [TimeoutError("flush timed out"), None]
+        with (
+            patch.object(handler, "flush", side_effect=errors),
+            pytest.raises(TimeoutError, match="flush timed out"),
+        ):
+            handler.write_episode(_episode(1), StreamWriteMode.LAST)
+        handler.write_episode(_episode(1), StreamWriteMode.LAST)
+        assert handler.demo_count == 1
+
+
+@pytest.mark.parametrize("failure", ["interrupted", "empty", "error"])
+def test_failed_pair_stops_other_environments(
+    tmp_path: Path, failure: str
+) -> None:
+    def interrupt_wait(future: Future[None]) -> None:
+        future.result()
+        raise TimeoutError("wait interrupted")
+
+    cfg = ActionStateRecorderManagerCfg()
+    cfg.dataset_export_dir_path = str(tmp_path)
+    cfg.dataset_export_mode = DatasetExportMode.EXPORT_SUCCEEDED_ONLY
+    env = Mock(num_envs=2)
+    env.cfg = Mock(seed=42, env_name="test", _mode="mimicgen")
+    interrupted = failure == "interrupted"
+    env.cfg._mimic_total_episode_target = 1 if interrupted else 2
+    env.lerobot_recorder.episode_count = 0
+    env.lerobot_recorder.save_episode.side_effect = [False, True]
+    with closing(ManualControlRecorderManager(cfg, env)) as manager:
+        for i in range(2):
+            episode = manager.get_episode(i)
+            episode.data = {"actions": torch.tensor([100 * (i + 1)])}
+            episode.success = True
+        if interrupted:
+            with (
+                patch.object(Future, "exception", interrupt_wait),
+                pytest.raises(TimeoutError, match="interrupted"),
+            ):
+                manager.export_episodes([0])
+        elif failure == "error":
+            env.lerobot_recorder.save_episode.side_effect = OSError("full")
+            with pytest.raises(OSError, match="full"):
+                manager.export_episodes()
+        else:
+            with pytest.raises(RuntimeError, match=r"LeRobot.*env 0"):
+                manager.export_episodes()
+        with pytest.raises(RuntimeError, match=r"interrupted|LeRobot"):
+            manager.export_episodes([1])
+        if interrupted:
+            env.lerobot_recorder.save_episode.assert_not_called()
+        else:
+            env.lerobot_recorder.save_episode.assert_called_once_with(
+                env_id=0, encode_videos=False
+            )
+    with h5py.File(tmp_path / "dataset.hdf5", "r") as file:
+        assert list(file["data"]) == ["demo_0"]
+        assert file["data/demo_0/actions"][:].tolist() == [100]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "interrupted", "next"])
+def test_lerobot_failure_blocks_later_frames(
+    tmp_path: Path, mode: str
+) -> None:
+    release = Event()
+
+    def fail_save(**_kwargs: object) -> None:
+        if not release.wait(timeout=10):
+            raise TimeoutError("missing second submission")
+        raise OSError("frame write failed")
+
+    factory = "lerobot.common.datasets.lerobot_dataset.LeRobotDataset.create"
+    with patch(factory) as create:
+        recorder = LeRobotRecorderManager(
+            repo_id="local/test",
+            root=str(tmp_path / "robot"),
+            async_save=mode != "sync",
+            max_pending_saves=2 if mode == "async" else 1,
+        )
+    dataset = create.return_value
+    dataset.save_episode.side_effect = fail_save
+    recorder.start_recording()
+    recorder.record_frame({}, torch.arange(28).reshape(2, 14))
+    if mode != "sync":
+        try:
+            assert recorder.save_episode(env_id=0)
+            if mode == "interrupted":
+                error = TimeoutError("wait interrupted")
+                with (
+                    patch.object(Future, "result", side_effect=error),
+                    patch.object(Future, "exception", side_effect=error),
+                    pytest.raises(TimeoutError, match="interrupted"),
+                ):
+                    recorder.save_episode(env_id=1)
+            elif mode == "next":
+                release.set()
+                with pytest.raises(OSError, match="frame write failed"):
+                    recorder.save_episode(env_id=1)
+            else:
+                assert recorder.save_episode(env_id=1)
+        finally:
+            release.set()
+        if mode == "next":
+            with pytest.raises(RuntimeError, match="frame write failed"):
+                recorder.consolidate()
+            recorder.close()
+        else:
+            with pytest.raises(OSError, match="frame write failed"):
+                recorder.close()
+    else:
+        release.set()
+        with pytest.raises(OSError, match="frame write failed"):
+            recorder.save_episode(env_id=0)
+        with pytest.raises(RuntimeError, match="frame write failed"):
+            recorder.save_episode(env_id=1)
+        recorder.close()
+    dataset.add_frame.assert_called_once()
+    dataset.stop_image_writer.assert_called_once()
+
+
+def test_missing_image_blocks_metadata(tmp_path: Path) -> None:
+    root = tmp_path / "robot"
+    robot = Mock(camera_names=["front"])
+    robot.camera_lerobot_key.return_value = "front"
+    recorder = LeRobotRecorderManager(
+        repo_id="local/test",
+        root=str(root),
+        base_width=16,
+        base_height=16,
+        robot_spec=robot,
+    )
+    recorder.start_recording()
+    row = torch.arange(14, dtype=torch.float32).unsqueeze(0)
+    obs = {"front_camera_rgb": torch.zeros((1, 16, 16, 3), dtype=torch.uint8)}
+    obs.update(left_arm_joint_pos=row[:, :7], right_arm_joint_pos=row[:, 7:])
+    recorder.record_frame(obs, row)
+    with patch("PIL.Image.Image.save", side_effect=OSError("no space")):
+        assert recorder.save_episode()
+        with pytest.raises(OSError, match="png"):
+            recorder.close()
+    assert not (root / "meta/episodes.jsonl").exists()
+    assert not list(root.rglob("*.parquet"))
+
+
+def test_trimmed_episode_reports_why(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    factory = "lerobot.common.datasets.lerobot_dataset.LeRobotDataset.create"
+    with patch(factory):
+        recorder = LeRobotRecorderManager(
+            repo_id="local/test",
+            root=str(tmp_path / "robot"),
+            discard_last_n_frames=1,
+        )
+    with closing(recorder):
+        recorder.start_recording()
+        recorder.record_frame({}, torch.zeros((1, 14)))
+        assert not recorder.save_episode()
+        assert "discard_last_n_frames" in capsys.readouterr().out
+
+
+def test_streamed_manager_retries_finalization_once(tmp_path: Path) -> None:
+    cfg = ActionStateRecorderManagerCfg()
+    cfg.dataset_export_dir_path = str(tmp_path)
+    env = Mock(num_envs=1)
+    env.cfg = Mock(seed=42, env_name="test", _resume_hdf5_recording=False)
+    env.action_manager.action = torch.tensor([7])
+    env.obs_buf = {"policy": torch.tensor([7])}
+    with closing(StreamingRecorderManager(cfg, env)) as manager:
+        manager.flush_steps = 1
+        errors = [None, OSError("flush failed"), None]
+        handler = StreamingHDF5DatasetFileHandler
+        with patch.object(handler, "flush", side_effect=errors):
+            manager.record_pre_step()
+            manager.get_episode(0).success = True
+            with pytest.raises(OSError, match="flush failed"):
+                manager.export_episodes()
+        assert manager.exported_successful_episode_count == 0
+        manager.export_episodes()
+        assert manager.exported_successful_episode_count == 1
+    with h5py.File(tmp_path / "dataset.hdf5", "r") as file:
+        assert list(file["data"]) == ["demo_0"]
+        assert file["data/demo_0/actions"][:].tolist() == [7]
