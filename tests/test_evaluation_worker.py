@@ -20,10 +20,9 @@ def _simulation_args(parser: ArgumentParser) -> None:
 def test_invalid_count_stops_rollout(
     tmp_path: Path, initial: object, after_act: int, after_reset: int
 ) -> None:
-    environment = Mock()
+    environment = Mock(cfg=Mock(_image_downsample_factor=1))
     environment.reset.return_value = ({}, {})
     environment.step.return_value = ({}, 0, [True], [False], {})
-    environment.cfg._image_downsample_factor = 1
     tasks = Mock(create_task_environment=Mock(return_value=environment))
 
     def act(_observations: object) -> None:
@@ -53,8 +52,7 @@ def test_invalid_count_stops_rollout(
         patch.dict(sys.modules, modules),
         patch("random.seed"),
         patch("numpy.random.seed"),
-        patch.object(sys, "argv", argv),
-        patch.object(sys, "path", sys.path.copy()),
+        patch.multiple(sys, argv=argv, path=sys.path.copy()),
         pytest.raises(ValueError, match="n_action_steps"),
     ):
         runpy.run_module("simscale.evaluation.worker", run_name="__main__")

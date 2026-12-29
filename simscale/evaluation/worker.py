@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import random
@@ -15,8 +16,18 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 if __name__ == "__main__" and (report := sys._xoptions.get("simscale_report_path")):
+    paths = sys.path.copy()
+    origins = []
+    for name in json.loads(sys._xoptions["simscale_modules"]):
+        try:
+            spec = find_spec(name)
+        except ModuleNotFoundError as exc:
+            if not exc.name or not (name + ".").startswith(exc.name + "."):
+                raise
+            spec = None
+        origins.append(spec.origin if spec else None)
     with Path(report).open("x", encoding="utf-8") as output:
-        json.dump(sys.path, output)
+        json.dump([paths, origins], output)
     raise SystemExit(0)
 
 from simscale.envs.launcher import add_simulation_args, launch_app
