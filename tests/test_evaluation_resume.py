@@ -9,6 +9,7 @@ from os import environ, pathsep, scandir, stat_result, utime
 from pathlib import Path
 from shutil import copyfile
 from subprocess import check_call, run
+from threading import Barrier
 from unittest.mock import DEFAULT, Mock, patch
 from zipfile import ZipFile
 
@@ -453,6 +454,22 @@ class TestResume:
         }.get(damage, "video")
         self.reject([self.pair], error, "--record-video")
 
+    @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py",
+                               "data/pot.npz", "simscale/configs/task.yaml"])
+    def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
+        configs = self.out / "simscale/configs"
+        configs.mkdir(parents=True)
+        monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
+        (self.out / "test_policy.py").touch()
+        source = self.out / file
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("gain = 1")
+        self.job.edit = lambda: source.write_text("gain = 2")
+        with raises(ValueError, match="changed"):
+            _run(self.out, [self.pair, self.other])
+        self.job.assert_called_once()
+        assert not list(self.out.rglob("eval_metadata.json"))
+
     @mark.parametrize("folder", ["data", "configs", "configs/robot"])
     def test_input_directory_swap(
         self, folder: str, monkeypatch: MonkeyPatch,
@@ -483,22 +500,6 @@ class TestResume:
         assert _run(self.out, [self.pair], "--resume") == 0
         assert self.job.call_count == 2
 
-    @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py",
-                               "data/pot.npz", "simscale/configs/task.yaml"])
-    def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
-        configs = self.out / "simscale/configs"
-        configs.mkdir(parents=True)
-        monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
-        (self.out / "test_policy.py").touch()
-        source = self.out / file
-        source.parent.mkdir(parents=True, exist_ok=True)
-        source.write_text("gain = 1")
-        self.job.edit = lambda: source.write_text("gain = 2")
-        with raises(ValueError, match="changed"):
-            _run(self.out, [self.pair, self.other])
-        self.job.assert_called_once()
-        assert not list(self.out.rglob("eval_metadata.json"))
-
     @mark.parametrize("change", ["size", "mesh", "add", "remove"])
     def test_asset_change(self, change: str) -> None:
         mesh = self.asset / "meshes/pot.usd"
@@ -528,7 +529,10 @@ class TestResume:
         *product(("asset", "checkpoint", "model_path"), ("root", "nested")),
         ("asset", "category"), ("asset", "objects"), ("asset", "dataset"),
     ])
-    def test_directory_swap(self, source: str, location: str) -> None:
+    @mark.parametrize("other_run", [False, True])
+    def test_directory_swap(
+        self, source: str, location: str, other_run: bool,
+    ) -> None:
         dataset = self.out / "assets"
         root = self.asset if source == "asset" else self.out / "weights"
         data = root / "nested" if location == "nested" else root
@@ -548,6 +552,8 @@ class TestResume:
             (data / "input").write_bytes(b"replacement")
             folder.rename(self.out / "replacement")
             original.rename(folder)
+            if other_run:
+                (dataset / "second").mkdir()
 
         self.job.edit = swap
         with raises(ValueError, match="changed during this run"):
@@ -576,6 +582,30 @@ class TestResume:
         with raises(ValueError, match="separate"):
             _run(self.asset / "results", [self.pair])
         assert not (self.asset / "results").exists()
+
+    def test_concurrent_output_root(self) -> None:
+        dataset = self.out / "assets"
+        run = dataset / "first"
+        self.job.edit = (dataset / "second").mkdir
+        assert _run(run, [self.pair], f"--assets-root={dataset}") == 0
+        assert (run / "pair/eval_metadata.json").is_file()
+        assert (run / "evaluation_summary.json").is_file()
+
+    def test_both_workers_reject_a_shared_parent_swap(self) -> None:
+        dataset = self.out / "assets"
+
+        def swap() -> None:
+            dataset.rename(self.out / "moved").rename(dataset)
+            (dataset / "second").mkdir()
+
+        self.job.edit = Barrier(2, action=swap, timeout=10).wait
+        with raises(ValueError, match="asset changed"):
+            _run(
+                self.out, [self.pair, self.other],
+                f"--assets-root={dataset}", "--devices=0,1",
+            )
+        assert self.job.call_count == 2
+        assert not list(self.out.rglob("eval_metadata.json"))
 
     def test_shared_asset(self) -> None:
         mesh = self.asset / "object.usd"
