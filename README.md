@@ -377,9 +377,11 @@ To continue a stopped run, add `--resume` to the same command. Keep the output f
 
 With `--save_lerobot`, the recorder saves each HDF5 episode before it queues the matching LeRobot episode. If a save stops partway through, the recorder blocks further exports when the episode counts differ. Stop the run and restart with `--resume`. It keeps the paired episodes and moves extra HDF5 episodes to `_resume_quarantine`. If LeRobot has more episodes than HDF5, resume stops with an error.
 
-Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata. If generation reports an interrupted HDF5 wait or a failed LeRobot save, stop the run. Correct the cause before restarting with `--resume`. If frame trimming left no frames, check `--discard_first_n_frames` and `--discard_last_n_frames`. Use a new output folder if you change these settings.
+Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata. If generation reports an interrupted HDF5 save or a failed LeRobot save, stop the run. Correct the cause before restarting with `--resume`. If frame trimming left no frames, check `--discard_first_n_frames` and `--discard_last_n_frames`. Use a new output folder if you change these settings.
 
-MimicGen buffers each trial until it succeeds or fails. If you stop during a trial, resume generates a new trial. For files written in streaming mode, resume excludes a final episode marked `_in_progress` and moves it to `_resume_quarantine` when the recorder reopens the file for writing.
+A failed metadata write can leave different episode counts in LeRobot’s `meta/info.json` and `meta/episodes.jsonl`. Resume stops if those counts disagree or required metadata is missing. Preserve the original output for inspection and start a new run in a separate folder.
+
+MimicGen buffers each trial until it succeeds or fails. Resetting an environment discards its buffered state and camera frames. Other environments keep their trials. If you stop during a trial, resume generates a new trial. For files written in streaming mode, resume excludes a final episode marked `_in_progress` and moves it to `_resume_quarantine` when the recorder reopens the file for writing.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 

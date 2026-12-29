@@ -1533,14 +1533,6 @@ def enable_nearest_higher_start_subtasks():
                     motion_planner=motion_planner,
                 )
             except MimicTrialRejected as exc:
-                # ``DataGenerator.generate`` resets the HDF5 recorder at the
-                # beginning of the next attempt, but the separately attached
-                # LeRobot recorder owns a per-environment frame buffer that is
-                # not part of that reset.  Drop this rejected attempt now so
-                # its frames cannot be prepended to the next successful demo.
-                lerobot_recorder = getattr(env, "lerobot_recorder", None)
-                if lerobot_recorder is not None:
-                    lerobot_recorder.discard_episode(env_id)
                 generation_module.num_failures += 1
                 generation_module.num_attempts += 1
                 reason = type(exc).__name__
@@ -1555,9 +1547,6 @@ def enable_nearest_higher_start_subtasks():
                     raise
                 # Reject an incompatible exact-replay target without clamping it
                 # or abandoning the other source demonstrations.
-                lerobot_recorder = getattr(env, "lerobot_recorder", None)
-                if lerobot_recorder is not None:
-                    lerobot_recorder.discard_episode(env_id)
                 generation_module.num_failures += 1
                 generation_module.num_attempts += 1
                 print(
