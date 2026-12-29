@@ -37,6 +37,7 @@ class TestResume:
     @fixture(autouse=True)
     def setup(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
         self.out = tmp_path
+        (tmp_path / "test_policy.py").touch()
         self.asset = tmp_path / "assets/objects/pots/pot"
         self.asset.mkdir(parents=True)
         other = tmp_path / "assets/other"
@@ -298,6 +299,9 @@ class TestResume:
                 self.job.assert_called_once()
             else:
                 self.reject([self.pair], "settings or inputs")
+
+    def test_missing_policy(self) -> None:
+        self.reject([self.pair], "missing.module", "--policy=missing.module:p")
 
     def test_linked_checkpoint_directory(self) -> None:
         checkpoint = self.out / "checkpoint"
@@ -647,6 +651,7 @@ def test_invalid_worker_path(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
         (True, "safe-path"),
         (True, "worker-script"),
         (True, "device"),
+        (True, "args"),
         (True, '{"event":"shutdown"}'),
         (True, '["log"]'),
         (False, "done"),
@@ -676,6 +681,7 @@ def test_cli_detects_worker_policy_edit(
     )
     paths = (directory,) if ignore_env else (tmp_path, source)
     condition = {
+        "args": "'PutPotOnCooktop-v0' in sys.argv and sys.argv[-1] == 'cpu'",
         "safe-path": "not sys.flags.safe_path",
         "worker-script": "sys.argv[0].endswith('worker.py')",
         "device": "os.environ.get('CUDA_VISIBLE_DEVICES') == '4'",
