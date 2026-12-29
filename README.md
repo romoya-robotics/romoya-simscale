@@ -324,9 +324,9 @@ The YAM leader polls both arms at 50 Hz by default. Use `--hz` to change the pol
 
 State replay renders each pose and writes a LeRobot dataset. The example keeps every frame, preserves recorded actions and proprioception, and produces new top and wrist camera videos. Use a fresh output directory for each export.
 
-State replay and annotation use the scene just before each action. When the arms stay still, replay checks recorded finger motion to determine whether the recorder saved states before or after each action.
+State replay and annotation pair each action with the scene just before it. If a recording has one more state than actions, replay treats the last state as the result of the final action. When the counts match, replay compares arm and finger observations with saved states. For equal counts without joint observations, it assumes the recorder saved states after each action.
 
-If the log says `Replay timing is ambiguous`, check the named episode's first moving frame against the source before using the export. Replay assumes the states were saved before each action because the first state matches the initial scene. A recorder that saves states after each action can produce the same result when the first action changes nothing.
+If the log says `Replay timing is ambiguous`, compare the named episode's first moving frame with the source before using the export. The observed joints fit both layouts and the first state matches the initial scene. Replay assumes the recorder saved states before each action. If it saved them afterward and the first action changed nothing, motion can appear one frame early.
 
 With `--state_render_only --camera_renderer isaac_rtx --device cuda:0`, replay uses Isaac Lab’s transform conversion to keep camera views aligned with recorded poses between physics steps. Physics stays on the GPU.
 
@@ -358,7 +358,11 @@ uv run scripts/mimic/annotate_demos.py --task PutPotOnCooktop-Mimic-v0 --auto --
     --assets_root_path "$TASK_DIR/objects" --headless
 ```
 
-For manual annotation, omit `--auto` and `--headless`. In the viewer, **N** plays, **B** pauses, **S** marks the next boundary for the current arm, and **Q** skips the episode. To use the published boundaries, pass `"$TASK_DIR/annotated/annotated_pot_000000.hdf5"` directly to generation.
+For manual annotation, omit `--auto` and `--headless`. In the viewer, **N** plays, **B** pauses, **S** marks the next boundary for the current arm, and **Q** skips the episode.
+
+Use the newly generated `"$OUT/annotated.hdf5"` for the next step. In `annotated_pot_000000.hdf5` from dataset revision `cf30d459`, the first joint observation is the reset pose. Each subsequent joint observation matches the preceding frame in the source demonstration.
+
+Use the same physics device when comparing subtask boundaries across runs. CPU and GPU physics can detect release at different frames.
 
 <a name="44-synethetic-data-generation"></a>
 
