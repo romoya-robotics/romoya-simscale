@@ -41,7 +41,12 @@ from pathlib import Path
 import h5py
 
 from simscale.configs.profile import load_task_profile
-from simscale.datasets.metadata import copy_source_metadata, is_finalized_success, quarantine_state_suffix
+from simscale.datasets.metadata import (
+    copy_source_metadata,
+    is_finalized_success,
+    quarantine_state_suffix,
+    validate_paired_actions,
+)
 from simscale.envs.launcher import add_simulation_args, launch_app
 from simscale.rendering.settings import add_camera_resolution_args
 
@@ -594,6 +599,11 @@ def main():
             else:
                 raise
 
+        if args.save_lerobot and 0 < existing_lerobot_episodes <= existing_hdf5_episodes:
+            validate_paired_actions(
+                hdf5_output_file, lerobot_output_dir, existing_lerobot_episodes,
+                args.discard_first_n_frames, args.discard_last_n_frames,
+            )
         if args.save_lerobot and existing_hdf5_episodes > existing_lerobot_episodes:
             _align_state_hdf5_to_lerobot_count(
                 hdf5_output_file,
