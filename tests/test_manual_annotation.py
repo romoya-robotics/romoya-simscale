@@ -30,7 +30,7 @@ def test_manual_marks_cover_generation_signals_once_in_order() -> None:
 )
 def test_shared_boundary_order(grasp: int, count: int) -> None:
     ready = Task(subtask_term_signal="ready", subtask_term_offset_range=(0, 5))
-    both = Task(subtask_term_signal="both", subtask_term_offset_range=(-5, 0))
+    both = Task(subtask_term_signal="both", subtask_term_offset_range=(-5, -1))
     arms = {"left": [ready, ready], "right": [both, ready, ready]}
     marks = {"both": grasp, "ready": 254, "source": 0}
     if (grasp, count) == (210, 261):

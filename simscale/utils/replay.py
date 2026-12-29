@@ -73,9 +73,25 @@ def manual_signal_names(
 
 
 def manual_signals(
-    _subtask_configs: Mapping[str, Sequence[Any]], marks: Mapping[str, int], steps: torch.Tensor
+    subtask_configs: Mapping[str, Sequence[Any]], marks: Mapping[str, int], steps: torch.Tensor
 ) -> dict[str, torch.Tensor]:
-    """Build one flag per action for each manually marked signal."""
+    """Check each arm's boundaries before building per-action signal flags."""
+    for arm, subtasks in subtask_configs.items():
+        for index, subtask in enumerate(subtasks[:-1]):
+            name = subtask.subtask_term_signal
+            frame = marks[name]
+            if frame <= 0:
+                raise ValueError(f"{arm} needs a rising edge after frame 0 for {name}={frame}")
+            following = subtasks[index + 1]
+            final = index + 1 == len(subtasks) - 1
+            next_name = "episode end" if final else following.subtask_term_signal
+            next_frame = len(steps) - 1 if final else marks[next_name]
+            gap = max(0, subtask.subtask_term_offset_range[1] - following.subtask_term_offset_range[0])
+            if frame + gap >= next_frame:
+                raise ValueError(
+                    f"{arm} requires {name}={frame} before {next_name}={next_frame}. "
+                    f"Minimum gap in frames: {gap + 1}"
+                )
     return {name: steps >= frame for name, frame in marks.items()}
 
 

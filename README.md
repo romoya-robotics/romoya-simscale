@@ -369,7 +369,11 @@ For the pot task, mark these signals in order on each pass.
 | Left arm | `left_grasping`, `pot_ready`, `above_obj1`, `post_release_replay_done` |
 | Right arm | `right_motion_started`, `both_grasping` |
 
-Mark `above_obj1` when the pot is over the cooktop. Mark `right_motion_started` when the right arm approaches the pot after the left arm grasps it. If an older manual file lacks either signal, repeat annotation with a fresh output filename and use that file for generation.
+Mark `above_obj1` when the pot is over the cooktop. Mark `right_motion_started` when the right arm approaches the pot after the left arm grasps it.
+
+Both passes use the same frame numbers. Mark `both_grasping` **before** the frame you marked for `pot_ready` on the left pass. For example, if `pot_ready` is at frame 254, mark `both_grasping` at frame 253 or earlier. Mark `post_release_replay_done` at least 16 frames after `pot_ready` to allow for the task’s timing offsets.
+
+Keep subtask boundaries off the first and last frames. If an arm’s boundaries are out of order or too close together, annotation reports the conflict and skips the episode. Repeat annotation with a fresh output filename to correct it. Also repeat annotation if an older manual file lacks `above_obj1` or `right_motion_started`.
 
 Use the newly generated annotations for the next step. In `annotated_pot_000000.hdf5` from dataset revision `cf30d459`, the first joint observation is the reset pose. Each subsequent joint observation matches the preceding frame in the source demonstration.
 
