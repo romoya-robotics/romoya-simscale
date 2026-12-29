@@ -2,7 +2,9 @@ import io
 import json
 import os
 import py_compile as pyc
+import shlex
 import sys
+from argparse import ArgumentParser
 from contextlib import nullcontext
 from itertools import product
 from mmap import mmap
@@ -85,6 +87,56 @@ class TestResume:
             _run(self.out, pairs, "--resume", *args)
         self.job.assert_not_called()
         assert snapshot() == before
+
+    @mark.parametrize(("option", "value"), [
+        ("--task-description", "-x"),
+        ("--task-description", "--"),
+        ("--task-description", "--task-overrides"),
+        ("--task-description", "--policy-config"),
+        ("--task-description", "--output"),
+        ("--task-description", "--help"),
+        ("--task-description", "left"),
+        ("--task-description", ""),
+        ("--task-description", "move -x = 5"),
+        ("--hdris-path", "-lights"),
+        ("--materials-path", "--materials"),
+    ])
+    def test_worker_text(
+        self, option: str, value: str, capsys: CaptureFixture[str],
+    ) -> None:
+        settings = self.out / "settings.json"
+        settings.write_text("{}")
+        flags = (
+            f"{option}={value}",
+            f"--task-overrides={settings}", f"--policy-config={settings}",
+        )
+        parser = ArgumentParser(allow_abbrev=False)
+        parser.add_argument(option, dest="value", required=True)
+        assert _run(self.out, [self.pair], *flags, "--dry-run") == 0
+        preview = shlex.split(capsys.readouterr().out.splitlines()[-1])
+        assert _run(self.out, [self.pair], *flags) == 0
+        for command in (self.job.call_args.args[0], preview):
+            args, _ = parser.parse_known_args(command[2:])
+            assert args.value == value
+
+    def test_worker_paths(
+        self, monkeypatch: MonkeyPatch, capsys: CaptureFixture[str],
+    ) -> None:
+        monkeypatch.chdir(self.out)
+        settings = Path("--task-overrides")
+        settings.write_text("{}")
+        flags = (f"--policy-config={settings}", "--record-video", "--dry-run")
+        assert _run(Path("-runs"), [self.pair], *flags) == 0
+        preview = shlex.split(capsys.readouterr().out.splitlines()[-1])
+        parser = ArgumentParser(allow_abbrev=False)
+        parser.add_argument("--policy-config", type=Path)
+        parser.add_argument("--output", type=Path)
+        parser.add_argument("--record-video-dir", type=Path)
+        args, _ = parser.parse_known_args(preview[2:])
+        pair = self.out / "-runs" / self.pair.name
+        assert args.policy_config.samefile(settings)
+        assert args.output.absolute() == pair / "eval_metadata.json"
+        assert args.record_video_dir.absolute() == pair / "videos"
 
     @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
     def test_config_swap(self, flag: str) -> None:
