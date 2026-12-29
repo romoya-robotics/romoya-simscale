@@ -86,6 +86,19 @@ class TestResume:
         self.job.side_effect = read_settings
         assert _run(self.out, [self.pair], f"{flag}={path}") == 0
 
+    @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
+    def test_settings_order(self, flag: str) -> None:
+        path = self.out / "settings.json"
+        option = f"{flag}={path}"
+        settings = {"sim": {"decimation": 4, "dt": 0.01}}
+        path.write_text(json.dumps(settings))
+        assert _run(self.out, [self.pair], option) == 0
+        path.write_text(json.dumps(settings, indent=2))
+        assert _run(self.out, [self.pair], option, "--resume") == 0
+        self.job.assert_called_once()
+        path.write_text(json.dumps({"sim": {"dt": 0.01, "decimation": 4}}))
+        self.reject([self.pair], "settings", option)
+
     @mark.parametrize("ids", ["GPU-ab,GPU-c", "MIG-a", f"MIG-GPU-{UUID}/1/0"])
     def test_uuid_devices(self, ids: str) -> None:
         assert _run(self.out, [self.pair], "--devices", ids, "--dry-run") == 0
