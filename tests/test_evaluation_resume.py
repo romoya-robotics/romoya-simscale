@@ -245,3 +245,33 @@ class TestResume:
             _run(self.out, [PAIR, OTHER])
         self.job.assert_called_once()
         assert not list(self.out.rglob("eval_metadata.json"))
+
+    @mark.parametrize("folder", ["data", "configs", "configs/robot"])
+    def test_directory_swap(
+        self, folder: str, monkeypatch: MonkeyPatch,
+    ) -> None:
+        (self.out / "test_policy.py").touch()
+        configs = self.out / "configs"
+        configs.mkdir()
+        monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
+        root = self.out / folder
+        root.mkdir(exist_ok=True)
+        name = "pot.npz" if folder == "data" else "task.yaml"
+        (root / name).write_bytes(b"original")
+
+        def swap() -> None:
+            original = self.out / "original"
+            root.rename(original)
+            root.mkdir()
+            (root / name).write_bytes(b"replacement")
+            root.rename(self.out / "replacement")
+            original.rename(root)
+
+        self.job.edit = swap
+        with raises(ValueError, match="changed"):
+            _run(self.out, [PAIR])
+        self.job.assert_called_once()
+        assert not self.result.exists()
+        self.job.edit = Mock()
+        assert _run(self.out, [PAIR], "--resume") == 0
+        assert self.job.call_count == 2
