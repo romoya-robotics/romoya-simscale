@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
 from isaaclab.envs.mdp.recorders import ActionStateRecorderManagerCfg
@@ -320,11 +321,14 @@ def test_interrupted_stream_repair_keeps_original(
         assert archived["actions"][:].tolist() == [1]
 
 
-@pytest.mark.parametrize("stale_total", [0, 1.5, "unknown"])
+@pytest.mark.parametrize(
+    "stale_total",
+    [0, 1.5, "unknown", [], [1], [1, 2], True, 1.0, np.uint8(1)],
+)
 def test_resume_repairs_only_stale_total(
     path: Path,
     capsys: pytest.CaptureFixture[str],
-    stale_total: int | float | str,
+    stale_total: object,
 ) -> None:
     with closing(_open(path)) as handler:
         episode = _episode(
@@ -348,12 +352,43 @@ def test_resume_repairs_only_stale_total(
         assert resumed.demo_count == 1
     assert "Repaired total sample count to 1" in capsys.readouterr().out
     with h5py.File(path, "r") as file:
-        assert file["data"].attrs["total"] == 1
+        total = file["data"].attrs["total"]
+        assert total.shape == () and total.dtype == np.int64
+        assert total == 1
         assert "_resume_quarantine" not in file
     inode = path.stat().st_ino
     with closing(_open(path, resume=True)) as resumed:
         assert resumed.demo_count == 1
     assert path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("stored", [np.uint8(255), [255], [255, 1]])
+def test_resume_appends_after_quarantine(path: Path, stored: object) -> None:
+    def episode(*steps: int) -> EpisodeData:
+        return _episode(
+            *steps,
+            processed_actions=torch.tensor(steps),
+            initial_state={"x": torch.zeros(1)},
+        )
+
+    with closing(_open(path)) as writer:
+        writer.write_episode(episode(*range(255)), StreamWriteMode.LAST)
+        writer.write_episode(episode(9), StreamWriteMode.LAST)
+    with h5py.File(path, "r+") as file:
+        file["data"].attrs["total"] = stored
+
+    quarantine_state_suffix(path, 1)
+    with h5py.File(path, "r") as file:
+        total = file["data"].attrs["total"]
+        assert total.shape == () and total.dtype == np.int64
+        assert total == 255
+    with closing(_open(path, resume=True)) as writer:
+        writer.write_episode(episode(7), StreamWriteMode.LAST)
+    with h5py.File(path, "r") as file:
+        assert file["data"].attrs["total"] == 256
+        assert file["data/demo_1/actions"][:].tolist() == [7]
+        archived = file["_resume_quarantine/demo_1.state_only"]
+        assert archived["actions"][:].tolist() == [9]
 
 
 def test_quarantine_ignores_abandoned_copy(tmp_path: Path) -> None:
