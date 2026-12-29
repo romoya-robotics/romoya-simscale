@@ -567,6 +567,7 @@ def test_invalid_worker_path(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
         (True, None),
         (False, None),
         (True, "stale-pyc"),
+        (True, "safe-path"),
         (True, '{"event":"shutdown"}'),
         (True, '["log"]'),
         (False, "done"),
@@ -594,8 +595,15 @@ def test_cli_detects_worker_policy_edit(
             f"__path__ = [{str(source / 'simscale')!r}]"
         )
     paths = (directory,) if ignore_env else (tmp_path, source)
+    if startup == "safe-path":
+        paths = (tmp_path,)
     site = paths[0] / "sitecustomize.py"
-    if startup == "stale-pyc":
+    if startup == "safe-path":
+        site.write_text(
+            f"import sys\nif not sys.flags.safe_path:\n"
+            f"    sys.path.append({str(directory)!r})\n"
+        )
+    elif startup == "stale-pyc":
         site.write_text(f"import sys\nsys.path.remove({str(directory)!r})")
         with patch.object(sys, "pycache_prefix", None):
             mode = pyc.PycInvalidationMode.UNCHECKED_HASH
