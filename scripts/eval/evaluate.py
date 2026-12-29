@@ -52,8 +52,11 @@ def _raise_scan_error(error: OSError) -> None:
 
 
 def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path) -> tuple[InputFiles, Versions]:
-    launcher = str(Path(__file__).resolve().parent)
-    roots = [str(worker.parent) if i == 1 and p == launcher else p for i, p in enumerate(sys.path)]
+    roots = sys.path.copy()
+    if __name__ == "__main__" and not sys.flags.safe_path:
+        roots.pop(1)
+    if not os.environ.get("PYTHONSAFEPATH"):
+        roots.insert(1, str(worker.parent))
     paths: InputFiles = {}
     versions: Versions = {}
     for key in ("model_path", "checkpoint"):
@@ -91,7 +94,7 @@ def _settings_digest(args: argparse.Namespace, files: InputFiles, policy_config:
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=17, files={})
+    settings.update(signature_version=20, files={})
     for path, bindings in sorted(files.items()):
         with open(path, "rb", opener=regular_opener) as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
