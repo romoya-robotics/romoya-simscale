@@ -61,9 +61,13 @@ This can happen after Isaac Sim starts.
 
 Each command rejects unsupported combinations and unknown names in the inputs it uses.
 
-Evaluation applies the same startup checks before a dry run or a resume, even when no pair needs work.
-A dry run reports deferred checks without resolving them. With both `--dry-run` and `--resume`, the dry run takes precedence and skips saved-result checks.
-With `--resume` and no `--dry-run`, the evaluator separately checks whether saved results match the run. The reader does not inspect saved results.
+Evaluation applies the same startup checks for `--dry-run` and `--resume`, even when no pair needs work.
+After these checks pass, the evaluator discovers local asset pairs. The reader neither performs this discovery nor inspects saved results.
+If discovery fails, the evaluator reports the cause and exits with a nonzero code before starting workers. This also applies to dry runs.
+
+A dry run prints the selected pairs and reports deferred capability checks without resolving them. It starts no workers.
+With both `--dry-run` and `--resume`, the dry run takes precedence and skips saved-result checks.
+With `--resume` alone, the evaluator checks whether saved results match the run.
 
 If the teleoperation follower starts before a controller connects, at least one listed controller must support the resolved run.
 Callers that know the controller use its specific answer. Checking a controller that connects after launch is outside R8.
@@ -197,7 +201,8 @@ List the affected combinations, command modes, and output formats, including tho
 For example, a change to shared replay logic requires separate checks for action replay, state replay with physics, and render-only replay.
 
 R10 also protects successful commands that intentionally run no new episode with valid simulation inputs.
-For example, evaluation `--dry-run` must still exit successfully without starting workers. So must `--resume` when all results are complete and match.
+After successful pair discovery, evaluation `--dry-run` must still list the pairs and exit successfully without starting workers.
+Evaluation `--resume` must also succeed without workers when all pairs have matching, complete results.
 Neither case establishes R5 support.
 
 For each applicable baseline, include these comparisons in the PR.
@@ -280,8 +285,11 @@ CI requires all of the following.
 - For `--batch_size 0 --diagnostics_only` without `--diagnostics_dir`, verify that one replay invocation reports both the invalid count and the missing directory option.
 - Compare the reader and command on every R8 example and each rejection category a command can receive. Verify the exit code and error message for each rejection. Intercept simulator launch. Startup rejections must prevent launch. Accepted commands must reach it when simulation work remains.
 - For evaluation, reject `--dry-run --num-envs 0` before starting any workers. Check that both `--dry-run` and `--resume` reject `--record-video --observations proprioception` even with results for every pair.
-- With valid inputs, evaluation `--dry-run` exits with code 0 without starting workers. Test with and without `--resume`. A resume without a dry run also exits successfully without workers when every asset pair has a matching, complete result.
-- For evaluation `--resume` without `--dry-run`, use the evaluator's existing checks to match saved results. Reject a seed mismatch. On a valid partial resume, start workers for every unfinished pair and skip the completed pairs.
+- Test evaluation `--dry-run` with and without `--resume`. For each case below, verify that the evaluator and reader accept the same otherwise valid inputs before discovery. No workers start and no saved results are checked.
+  - With matching indices, expect the selected pairs and exit code 0.
+  - With a missing category, an empty category, or mismatched indices under `--pairing by-index`, expect a diagnostic and a nonzero exit.
+  - With the same mismatched indices and `--pairing cartesian`, expect every combination and exit code 0.
+- For evaluation `--resume` without `--dry-run`, use the evaluator's existing checks to match saved results. Reject a seed mismatch. When all pairs have matching, complete results, exit with code 0 without workers. On a valid partial resume, start workers for every unfinished pair and skip the completed pairs.
 
 ### Conditions
 
