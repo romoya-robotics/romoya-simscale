@@ -411,7 +411,7 @@ Each instance directory must contain `asset_size.json` and a regular `.usd`, `.u
 
 By default, every category must have the same numeric instance suffixes. The scripted pot policy requires matching indices. For policies that support every combination, use `--pairing cartesian`. Add `--dry-run` to list the selected pairs without starting Isaac Sim.
 
-**Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. List each GPU once. The launcher rejects duplicate IDs, including `0,00`, even with `--dry-run`. Each GPU runs one pair at a time with `--num-envs` parallel environments.
+**Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. List each GPU once. Use one identifier format per run. Choose decimal indices, GPU UUIDs or MIG IDs. Use the same MIG ID format throughout the list. The launcher rejects mixed formats, repeated indices such as `0,00` and overlapping UUID prefixes, even with `--dry-run`. Each listed device runs one pair at a time with `--num-envs` parallel environments.
 
 #### Plug In Your Model
 
@@ -488,7 +488,7 @@ Before publishing or reusing a result, the evaluator checks the episode count, a
 
 The number of recordings labeled `success` must agree with the saved success rate. The first-frame check does not verify later frames. Restore damaged recordings or choose a new output root.
 
-Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths.
+Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths. The launcher takes a private snapshot of the policy settings and task overrides it uses for the run signature. Workers read that snapshot even if the original JSON files move during startup. Keep the originals in place for the launcher's file checks.
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
@@ -510,7 +510,7 @@ Before starting a rollout, the evaluator looks for the policy module on the work
 
 For ordinary packages, Python searches the first regular package it finds. A policy in a later package with the same name can be hidden. The evaluator checks for this before starting Isaac Sim. It tracks matching files and package initializers in search order, including files in packages split with `pkgutil.extend_path`. To detect `extend_path`, the launcher inspects the names in the initializer's compiled code. It can read either `__init__.py` or a standalone `__init__.pyc`. Changing a matching file can invalidate a run even if another file takes precedence. For ZIP imports, the evaluator records matching members and hashes the entire archive. It also tracks files under `checkpoint` or `model_path`.
 
-The evaluator stops if it cannot locate a required module or if pairs or devices resolve different tracked files. The path check does not execute package initializers or verify factory names. A package that changes its search path at runtime can still fail to import in the worker. Keep startup code independent of temporary output names and the evaluator's private `-X` option. The path check and each worker start with separate empty bytecode caches and disable automatic bytecode writes.
+The evaluator stops if it cannot locate a required module or if pairs or devices resolve different tracked files. The path check does not execute package initializers or verify factory or class names. A package that changes its search path at runtime can still fail to import in the worker. The check uses the original JSON paths. The rollout reads private copies. Keep startup imports independent of settings filenames, temporary output names and the evaluator's private `-X` option. The path check and each worker start with separate empty bytecode caches and disable automatic bytecode writes.
 
 The evaluator also tracks `data/*.npz` next to matching policy and model modules and their package initializers. These entries must be regular files. The launcher rejects named pipes before reading them. This check covers the bundled pot trajectories. Changing any of these files requires a new output root, even if the selected pair uses a different trajectory. For other policy data, use `checkpoint` or `model_path` to identify the file or directory, or choose a new output root when the data changes.
 
