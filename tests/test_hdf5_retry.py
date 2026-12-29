@@ -312,13 +312,20 @@ def test_interrupted_stream_repair_keeps_original(
     assert path.read_bytes() == original
     with closing(_open(path, resume=True)) as resumed:
         assert resumed.demo_count == 0
-    assert "_resume_quarantine/demo_0.interrupted" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "_resume_quarantine/demo_0.interrupted" in output
+    assert "Repaired total sample count" not in output
     with h5py.File(path, "r") as file:
         archived = file["_resume_quarantine/demo_0.interrupted"]
         assert archived["actions"][:].tolist() == [1]
 
 
-def test_resume_repairs_only_stale_total(path: Path) -> None:
+@pytest.mark.parametrize("stale_total", [0, 1.5, "unknown"])
+def test_resume_repairs_only_stale_total(
+    path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stale_total: int | float | str,
+) -> None:
     with closing(_open(path)) as handler:
         episode = _episode(
             7,
@@ -327,7 +334,7 @@ def test_resume_repairs_only_stale_total(path: Path) -> None:
         )
         handler.write_episode(episode, StreamWriteMode.LAST)
     with h5py.File(path, "r+") as file:
-        file["data"].attrs["total"] = 0
+        file["data"].attrs["total"] = stale_total
     original = path.read_bytes()
     with (
         closing(StreamingHDF5DatasetFileHandler(resume=True)) as resumed,
@@ -339,6 +346,7 @@ def test_resume_repairs_only_stale_total(path: Path) -> None:
     assert list(path.parent.iterdir()) == [path]
     with closing(_open(path, resume=True)) as resumed:
         assert resumed.demo_count == 1
+    assert "Repaired total sample count to 1" in capsys.readouterr().out
     with h5py.File(path, "r") as file:
         assert file["data"].attrs["total"] == 1
         assert "_resume_quarantine" not in file

@@ -50,7 +50,8 @@ def quarantine_state_suffix(
                 f"expected {count} contiguous episodes and a valid prefix"
             )
         total = sum(int(data[f"demo_{i}"].attrs["num_samples"]) for i in range(keep_count))
-        if keep_count == count and int(data.attrs.get("total", -1)) == total:
+        repair_total = data.attrs.get("total") != total
+        if keep_count == count and not repair_total:
             return
 
     temporary = tempfile.NamedTemporaryFile(
@@ -63,7 +64,8 @@ def quarantine_state_suffix(
                 destination = None
                 for index in reversed(range(keep_count, count)):
                     destination = _archive_episode(staged, index, reason)
-                staged["data"].attrs["total"] = total
+                if repair_total:
+                    staged["data"].attrs["total"] = total
                 staged.flush()
             os.fsync(temporary.fileno())
         os.replace(temporary.name, source)
@@ -73,7 +75,8 @@ def quarantine_state_suffix(
     if reason is QuarantineReason.INTERRUPTED:
         if destination is not None:
             print(f"[HDF5Recorder] Quarantined incomplete demo_{keep_count} as /{destination}")
-        print(f"[HDF5Recorder] Repaired total sample count to {total}")
+        if repair_total:
+            print(f"[HDF5Recorder] Repaired total sample count to {total}")
 
 
 def validate_paired_actions(

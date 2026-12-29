@@ -139,7 +139,7 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 return episode_index
             total_samples += num_samples
 
-        if int(data.attrs.get("total", -1)) != total_samples:
+        if data.attrs.get("total") != total_samples:
             return len(expected_names)
         return None
 
