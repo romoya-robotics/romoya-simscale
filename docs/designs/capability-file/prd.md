@@ -35,8 +35,8 @@ Real robots, camera renderers, throughput benchmarks, and checks of the user's c
 | R7 | The file lists exactly the [state fields and operators](#conditions) that this commit can evaluate in user-defined conditions. Both lists are present and empty until SimScale can evaluate such conditions. |
 | R8 | Each stage command applies the [startup checks](#startup-checks) before starting Isaac Sim. On rejection it exits with a nonzero code. Standard error identifies each invalid input, its value or absence, and the reason. |
 | R9 | Without starting Isaac Sim, CI checks [agreement with the commands and settings](#agreement-with-the-commands-and-settings). The README's guides for adding tasks and robots include the file update. |
-| R10 | Every previously working combination keeps its names, commands, defaults, and output formats. A run that met the [support criteria](#evidence-for-combinations) before this feature must still work unless its randomization request violates R8. |
-| R11 | A PR that upgrades Isaac Sim or Isaac Lab in `uv.lock` must recheck R5, R6, and the R7 entries, including their units and conventions. It may reuse evidence only when it shows that the run uses none of the changed components. |
+| R10 | Every previously working combination keeps its names, commands, defaults, and output formats. A run that met the [support criteria](#evidence-for-combinations) before this feature must still work unless its effective randomization settings violate R8. |
+| R11 | Recheck every entry when `uv.lock` changes an Isaac Sim or Isaac Lab package, even if the capability file is unchanged. This includes upgrades, downgrades, and changes to pinned Git revisions. Supply R5 evidence for every combination and R6 evidence for every property. Verify all R7 fields and operators, including units and conventions. |
 
 ### Startup checks
 
@@ -61,22 +61,28 @@ Ignore that mapping if no enabled property uses it.
 
 #### Randomization
 
-The file lists the controls that enable each property. Apply the command's precedence rules first.
-A command-line option, task profile, or run override that enables the property counts as an explicit request.
-Shared, robot, and task YAML defaults and values inherited from recordings are implicit. A range alone does not count as an explicit request.
-Reject explicit requests for unsupported properties. Ignore implicit settings that the stage never uses.
+The file identifies the controls and values that enable each property. Apply the command's precedence rules first.
+A request is explicit when a command-line option, task profile, or run override supplies an effective enabling value.
+A range that also controls activation counts even if it overrides another enabling value.
+A range that only sets bounds, such as `orientation_range_deg`, never requests sampling by itself.
+A shared switch requests a property only when the other settings also meet its activation conditions.
 
-Validate every randomization setting the run uses, including ranges used to compute scheduled poses.
-Reject invalid forms, nonfinite numbers, values outside the allowed set or limits, missing prerequisites, conflicts, and applicable exceptions.
+Reject explicit requests for properties that cannot affect the episode. YAML defaults and settings inherited from recordings are implicit.
+Ignore unused implicit settings. An inherited reset sample that recorded state replaces does not count as a request.
+
+Validate every randomization setting the run uses, including defaults and ranges used to compute scheduled poses.
+Reject invalid forms, nonfinite numbers, values outside the allowed set or limits, missing prerequisites, and conflicts.
+Enforce the combination's restrictions even when a default activates the property.
 
 | Case | Expected decision with otherwise valid inputs |
 | --- | --- |
 | Replay or annotation restores recorded poses over inherited reset samples | Accept the run. The recording determines those poses, even if a profile sets the pot's `orientation_range_deg` to 30. |
+| Annotation restores recorded joint positions | Reject a profile that sets `config_overrides.kwargs.init_joint_pos_randomization` to `0.1` radians. Any positive profile value requests joint noise, even if the task already specifies `0.05` radians. Accept `0` because it disables the noise. |
 | Teleoperation uses `--enable_pose_schedule` | Accept scheduled poses in place of random draws. Validate the ranges used by the schedule. Reject a one-element `region_size` such as `[0.38]` or a nonfinite yaw range. |
 | Teleoperation inherits lighting ranges | Ignore these unused defaults. The same rule applies to unused ranges of other disabled properties. |
 | Lighting is enabled | Require exactly two finite, nonnegative values in `dome_intensity_range`, lower bound first. Reject `[-1, 20]`, `[20, 1]`, and `[1, 2, 3]`. Accept `[300, 300]` as a fixed intensity. |
 
-Lighting randomization requires both domain randomization and an environment map path. Without a path, lighting stays off.
+Lighting randomization is active only when domain randomization is on and an environment map path is supplied. Otherwise ignore the lighting ranges.
 R8 checks whether the path was supplied. It does not check whether the folder exists or contains usable maps.
 The file flags decisions that depend on local assets. Commands enforce only restrictions they can establish from inputs alone.
 
@@ -87,7 +93,12 @@ The flag requests a split. It does not establish what the folder contains.
 ### Evidence for combinations
 
 The baseline is the PR's merge base with its target branch.
-For each run, record the revision, command, result, and simulator versions from that revision's `uv.lock`.
+For each run, record the revision, command, result, and simulator versions from that revision's `uv.lock`. Include the pinned Git revision for source dependencies.
+
+Under R11, repeat runs for combinations and properties on the proposed revision.
+Reuse a run only if you document that its claim, inputs, relevant code, and dependencies are unchanged.
+Compare the prior and proposed lockfiles for the same platform and options, including all direct and indirect packages the run requires.
+If the comparison is incomplete, repeat the run.
 
 - **Supported.** A run on the proposed revision completes at least one episode and writes the stage's normal output. Replay, annotation, generation, and evaluation must exit with code 0.
 - **Teleoperation.** Use the controller's own client, with simulated device inputs if needed. The follower keeps running. Its run passes when the HDF5 file contains the saved episode.
@@ -120,7 +131,7 @@ The first version covers object position and yaw, starting joint positions, arm 
 
 ### Evidence for properties
 
-Report runs for each affected combination that supports the property, including new uses of an existing property.
+Report runs for each affected combination that supports the property, including new uses of an existing property. Under R11, cover every supported use.
 For teleoperation, one controller that supports the property suffices. One run can cover several properties.
 
 Record the values the stage uses after any state restoration. Separate logs suffice.
@@ -128,12 +139,15 @@ Every sampled value must match the configured bounds or allowed choices in the d
 For a derived value, apply the documented conversion first. For example, compare stiffness against the nominal gain times the scale bounds.
 Two intensities of 100 and 200 fail for `[300, 1200]` even though they differ.
 
-- For each supported sampling time, show a variable case and a fixed case. Observe at least two resets, steps with sampling, or independent startups per case, as applicable.
+- For each supported sampling time, show a variable case and a fixed case. Observe at least two resets, scheduled sampling steps, or independent startups per case, as applicable.
+- Log each draw and the value the stage applies, even when values repeat. Verify that each draw takes effect at the declared time. Check for missing or extra draws and updates.
+- With lighting enabled and `randomize_interval_steps` set to 30, observe 60 control steps after a reset without resetting again. Each scene must sample and apply intensity exactly once at step 30 and once at step 60, and at no other step.
 - The variable case must show at least two distinct values. If draws repeat, collect more observations. The fixed case must show the configured value every time.
-- For each option that disables sampling, verify that no random changes occur at the relevant resets or steps. Check scheduled and recorded poses against their own sources.
+- For each option that disables sampling, verify that no random changes occur over the same period. Check scheduled and recorded poses against their own sources.
 - Where parallel environments are available, compare at least two in the same scene to verify sharing.
 
 For each new or changed limit, exception, or exclusion, identify the affected inputs and cite the constraint or demonstrate it with otherwise valid inputs.
+Under R11, apply this check to every restriction, including unchanged ones. Verify the constraint on the proposed revision.
 Explain why each newly rejected randomization value is invalid. A recommendation alone cannot prohibit a working run.
 
 ### Agreement with the commands and settings
