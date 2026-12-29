@@ -95,6 +95,8 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
 
     @staticmethod
     def _keep_count_if_repair_needed(dataset: h5py.File) -> int | None:
+        from simscale.datasets.metadata import sample_total_is_current
+
         def state_series_is_complete(group: h5py.Group, expected_length: int) -> bool:
             lengths = []
             group.visititems(
@@ -139,7 +141,7 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 return episode_index
             total_samples += num_samples
 
-        if data.attrs.get("total") != total_samples:
+        if not sample_total_is_current(data, total_samples):
             return len(expected_names)
         return None
 

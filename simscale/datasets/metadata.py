@@ -16,6 +16,17 @@ def is_finalized_success(episode: h5py.Group) -> bool:
     return "_in_progress" not in episode.attrs and bool(episode.attrs.get("success", False))
 
 
+def sample_total_is_current(data: h5py.Group, expected: int) -> bool:
+    if "total" not in data.attrs:
+        return False
+    attr = data.attrs.get_id("total")
+    return (
+        attr.shape == ()
+        and attr.dtype.name == "int64"
+        and int(data.attrs["total"]) == expected
+    )
+
+
 class QuarantineReason(StrEnum):
     STATE_ONLY = "state_only"
     INTERRUPTED = "interrupted"
@@ -50,7 +61,7 @@ def quarantine_state_suffix(
                 f"expected {count} contiguous episodes and a valid prefix"
             )
         total = sum(int(data[f"demo_{i}"].attrs["num_samples"]) for i in range(keep_count))
-        repair_total = data.attrs.get("total") != total
+        repair_total = not sample_total_is_current(data, total)
         if keep_count == count and not repair_total:
             return
 

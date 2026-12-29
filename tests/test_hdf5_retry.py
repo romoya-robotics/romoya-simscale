@@ -362,6 +362,16 @@ def test_resume_repairs_only_stale_total(
     assert path.stat().st_ino == inode
 
 
+@pytest.mark.parametrize("dtype", ["<i8", ">i8"])
+def test_resume_preserves_valid_total(path: Path, dtype: str) -> None:
+    with h5py.File(path, "w") as file:
+        file.create_group("data").attrs.create("total", 0, dtype=dtype)
+    inode = path.stat().st_ino
+    with closing(_open(path, resume=True)) as resumed:
+        assert resumed.demo_count == 0
+    assert path.stat().st_ino == inode
+
+
 @pytest.mark.parametrize("stored", [np.uint8(255), [255], [255, 1]])
 def test_resume_appends_after_quarantine(path: Path, stored: object) -> None:
     def episode(*steps: int) -> EpisodeData:
