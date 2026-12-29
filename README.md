@@ -373,7 +373,11 @@ Mark `above_obj1` when the pot is over the cooktop. Mark `right_motion_started` 
 
 Both passes use the same frame numbers. Mark `both_grasping` **before** the frame you marked for `pot_ready` on the left pass. For example, if `pot_ready` is at frame 254, mark `both_grasping` at frame 253 or earlier. Mark `post_release_replay_done` at least 16 frames after `pot_ready` to allow for the task’s timing offsets.
 
-Keep subtask boundaries off the first and last frames. If an arm’s boundaries are out of order or too close together, annotation reports the conflict and skips the episode. Repeat annotation with a fresh output filename to correct it. Also repeat annotation if an older manual file lacks `above_obj1` or `right_motion_started`.
+Keep subtask boundaries off the first and last frames. Manual annotation skips an episode if boundaries are out of order or too close together, or if a timing offset puts a start or target outside the recording. Each arm needs at least one frame per remaining subtask.
+
+By default, generation adds 15 frames to `right_motion_started` for the charger task and to `left_tree_motion_started` for the mug task. In both cases, four subtasks remain on that arm. For a recording with frames 0 through 436, mark the signal by frame 418 so those subtasks can use frames 433 through 436.
+
+To correct a skipped episode, repeat annotation with a fresh output filename. Also repeat annotation if an older manual pot file lacks `above_obj1` or `right_motion_started`.
 
 Use the newly generated annotations for the next step. In `annotated_pot_000000.hdf5` from dataset revision `cf30d459`, the first joint observation is the reset pose. Each subsequent joint observation matches the preceding frame in the source demonstration.
 

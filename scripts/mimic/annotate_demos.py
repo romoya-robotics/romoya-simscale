@@ -2,7 +2,7 @@ r"""Mark the subtask boundaries of recorded demonstrations for DexMimicGen.
 
 Replay restores the available source states and steps the recorded actions so
 the task can measure contacts and motion. Automatic annotation records the
-task's subtask signals. In manual mode, an operator marks boundaries in Kit.
+task's subtask signals. In manual mode, an operator marks signals in Kit.
 The output HDF5 contains the annotated episodes. Set a seed to repeat the
 environment's randomization when regenerating labels.
 
@@ -98,7 +98,7 @@ def skip_episode_cb():
 
 
 def mark_subtask_cb():
-    """Mark a subtask boundary at the current action index (keyboard callback)."""
+    """Mark the next requested signal at the current action index."""
     global current_action_index, marked_subtask_action_indices
     marked_subtask_action_indices.append(current_action_index)
     print(f"Marked subtask signal at action index: {current_action_index}")
@@ -286,7 +286,7 @@ def annotate_episode_manual(
 ) -> bool:
     """Annotates an episode in manual mode.
     
-    The user presses 'S' to mark subtask boundaries during replay.
+    Press 'S' to mark a boundary, source signal or search limit during replay.
 
     Args:
         env (ManagerBasedRLMimicEnv): The environment to replay the episode in.

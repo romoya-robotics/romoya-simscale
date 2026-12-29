@@ -47,9 +47,7 @@ def restore_action_initial_state(scene, state, env_ids):
     scene.write_data_to_sim()
 
 
-def manual_signal_names(
-    subtask_configs: Mapping[str, Sequence[object]],
-) -> dict[str, list[str]]:
+def manual_signal_names(subtask_configs: Mapping[str, Sequence[object]]) -> dict[str, list[str]]:
     """Prompt once per signal, placing source references before each boundary."""
     fields = (
         "source_start_signal",
@@ -77,7 +75,21 @@ def manual_signals(
 ) -> dict[str, torch.Tensor]:
     """Check each arm's boundaries before building per-action signal flags."""
     for arm, subtasks in subtask_configs.items():
-        for index, subtask in enumerate(subtasks[:-1]):
+        for index, subtask in enumerate(subtasks):
+            last_start = len(steps) - (len(subtasks) - index)
+            if index == 0:
+                low, high = getattr(subtask, "first_subtask_start_offset_range", (0, 0))
+                if not 0 <= low <= high <= last_start:
+                    raise ValueError(f"{arm} first start {low}..{high} must fit 0..{last_start}")
+            limits = (("source_start_signal", last_start), ("source_target_signal", len(steps) - 1))
+            for field, limit in limits:
+                signal = getattr(subtask, field, None)
+                if signal is not None:
+                    offset = getattr(subtask, f"{field}_offset_steps", 0)
+                    if not 0 <= marks[signal] + offset <= limit:
+                        raise ValueError(f"{arm} {signal}={marks[signal]}{offset:+} must fit 0..{limit}")
+            if index == len(subtasks) - 1:
+                break
             name = subtask.subtask_term_signal
             frame = marks[name]
             if frame <= 0:
