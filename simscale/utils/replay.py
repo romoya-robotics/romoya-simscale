@@ -2,7 +2,7 @@
 
 import json
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,20 @@ def restore_action_initial_state(scene, state, env_ids):
                 env_ids=env_ids,
             )
     scene.write_data_to_sim()
+
+
+def manual_signal_names(
+    subtask_configs: Mapping[str, Sequence[Any]],
+) -> dict[str, list[str]]:
+    """List the termination signals for each arm in subtask order."""
+    return {
+        arm: [
+            subtask.subtask_term_signal
+            for subtask in subtasks
+            if subtask.subtask_term_signal is not None
+        ]
+        for arm, subtasks in subtask_configs.items()
+    }
 
 
 def _same_state(initial: object, first: object) -> bool:

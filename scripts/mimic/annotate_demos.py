@@ -66,7 +66,7 @@ from isaaclab.utils.datasets import HDF5DatasetFileHandler
 import simscale.envs.tasks
 import simscale.envs.mimic
 
-from simscale.utils.replay import ReplayTimeline
+from simscale.utils.replay import ReplayTimeline, manual_signal_names
 from simscale.utils.recorders import configure_annotation_recorder
 from simscale.utils.task_creation import create_task_environment
 from simscale.utils.assets import load_assets_instance_paths_from_dataset
@@ -442,15 +442,9 @@ def main():
             print("[ERROR] Automatic annotation requires this method. Use manual mode instead.")
             return 0
     
-    # Get subtask term signal names for manual annotation
     subtask_term_signal_names = {}
     if not args.auto:
-        for eef_name, eef_subtask_configs in env.cfg.subtask_configs.items():
-            subtask_term_signal_names[eef_name] = [
-                subtask_config.subtask_term_signal 
-                for subtask_config in eef_subtask_configs
-                if subtask_config.subtask_term_signal is not None
-            ]
+        subtask_term_signal_names = manual_signal_names(env.cfg.subtask_configs)
         print(f"[INFO] Manual annotation mode - signals to annotate: {subtask_term_signal_names}")
     
     # Setup keyboard controls for manual annotation
