@@ -405,7 +405,10 @@ class TestResume:
         *product(("asset", "checkpoint", "model_path"), ("root", "nested")),
         ("asset", "category"), ("asset", "objects"), ("asset", "dataset"),
     ])
-    def test_directory_swap(self, source: str, location: str) -> None:
+    @mark.parametrize("other_run", [False, True])
+    def test_directory_swap(
+        self, source: str, location: str, other_run: bool,
+    ) -> None:
         dataset = self.out / "assets"
         root = self.asset if source == "asset" else self.out / "weights"
         data = root / "nested" if location == "nested" else root
@@ -425,6 +428,8 @@ class TestResume:
             (data / "input").write_bytes(b"replacement")
             folder.rename(self.out / "replacement")
             original.rename(folder)
+            if other_run:
+                (dataset / "second").mkdir()
 
         self.job.edit = swap
         with raises(ValueError, match="changed during this run"):
@@ -453,6 +458,14 @@ class TestResume:
         with raises(ValueError, match="separate"):
             _run(self.asset / "results", [self.pair])
         assert not (self.asset / "results").exists()
+
+    def test_concurrent_output_root(self) -> None:
+        dataset = self.out / "assets"
+        run = dataset / "first"
+        self.job.edit = (dataset / "second").mkdir
+        assert _run(run, [self.pair], f"--assets-root={dataset}") == 0
+        assert (run / "pair/eval_metadata.json").is_file()
+        assert (run / "evaluation_summary.json").is_file()
 
     def test_shared_asset(self) -> None:
         mesh = self.asset / "object.usd"
