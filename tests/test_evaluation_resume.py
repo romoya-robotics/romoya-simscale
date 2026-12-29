@@ -1,8 +1,15 @@
 import io
 import json
 import os
+import py_compile as pyc
+import sys
+from contextlib import nullcontext
+from itertools import product
+from os import stat_result, utime
 from pathlib import Path
+from subprocess import check_call
 from unittest.mock import DEFAULT, Mock, patch
+from zipfile import ZipFile
 
 import numpy as np
 from pytest import MonkeyPatch, fixture, mark, raises
@@ -11,6 +18,10 @@ from scripts.eval import evaluate as cli
 from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
+
+UUID = "12345678-abcd-1234-abcd-123456789abc"
+DURATIONS = (np.timedelta64(2, "ns"), np.timedelta64(2, "s"))
+EXTEND = "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)"
 
 
 def _run(root: Path, pairs: list[Pair], *args: str) -> int:
@@ -26,15 +37,21 @@ class TestResume:
     def setup(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
         self.out = tmp_path
         self.pair = Pair("pair", {"pot": str(tmp_path / "pot")})
+        self.other = Pair("other", {"pot": str(tmp_path / "other-pot")})
         self.result = tmp_path / self.pair.name / "eval_metadata.json"
+        monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
         self.job = Mock(return_value=1)
 
         def finish(command: list[str], **kwargs: object) -> Mock:
             output = Path(command[command.index("--output") + 1])
-            pot = command[command.index("--asset") + 1].split("=", 1)[1]
+            assets: dict[str, str] = {}
+            for i, arg in enumerate(command):
+                if arg == "--asset":
+                    role, path = command[i + 1].split("=", 1)
+                    assets[role] = path
             self.job.edit()
             Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
-                output, assets_instance_paths={"pot": pot}, model_path=None,
+                output, assets_instance_paths=assets, model_path=None,
                 timeout_steps=540, n_action_steps=self.job(command, **kwargs),
             )
             return Mock(returncode=0)
@@ -100,7 +117,56 @@ class TestResume:
         if value is not None:
             metadata[field] = value
         self.result.write_text(json.dumps(metadata))
-        self.reject([self.pair], error)
+        self.reject([self.other, self.pair], error)
+
+    @mark.parametrize("complete", [True, False])
+    def test_asset_role_order(self, complete: bool) -> None:
+        assets = {**self.pair.assets, "cooktop": self.other.assets["pot"]}
+        pair = Pair(self.pair.name, assets)
+        self.job.side_effect = None if complete else InterruptedError
+        for options in ((), ("--resume",)):
+            with nullcontext() if complete else raises(InterruptedError):
+                assert _run(self.out, [pair], *options) == 0
+        assert self.job.call_count == (1 if complete else 2)
+        swapped = Pair(pair.name, dict(reversed(assets.items())))
+        self.reject([swapped], "settings")
+
+    def test_task_order(self) -> None:
+        settings = {"sim": {"dt": 0.01, "decimation": 4}}
+        with patch.object(cli, "get_task_config", return_value=settings):
+            assert _run(self.out, [self.pair]) == 0
+            settings["sim"] = dict(reversed(settings["sim"].items()))
+            self.reject([self.pair], "settings")
+
+    @mark.parametrize("ids", ["GPU-ab,GPU-c", "MIG-a", f"MIG-GPU-{UUID}/1/0"])
+    def test_uuid_devices(self, ids: str) -> None:
+        assert _run(self.out, [self.pair], "--devices", ids, "--dry-run") == 0
+
+    @mark.parametrize("ids", [
+        "0,+0", "0,-0", "0,GPU-abc", "GPU-ab,GPU-abc", "GPU---", "GPU-abc-d",
+        "MIG-123456789", "MIG-GPU-a/1/0", f"MIG-GPU-{UUID}/01/0",
+    ])
+    def test_ambiguous_devices(self, ids: str) -> None:
+        with raises(SystemExit, match="2"):
+            _run(self.out, [self.pair], f"--devices={ids}", "--dry-run")
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    def test_unreadable_checkpoint(self, key: str) -> None:
+        root = self.out / "weights"
+        nested = root / "pack"
+        nested.mkdir(parents=True)
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({key: str(root)}))
+
+        def deny(path: Path | str | int) -> object:
+            if path == nested or path == str(nested):
+                raise PermissionError(str(nested))
+            return DEFAULT
+
+        scan = patch("os.scandir", wraps=os.scandir, side_effect=deny)
+        with scan, raises(PermissionError, match="pack"):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_not_called()
 
     def test_regular_configs(self) -> None:
         policy = self.out / "policy.json"
@@ -150,6 +216,145 @@ class TestResume:
             self.reject([self.pair], f"regular.*{pipe.name}", *args)
         assert pipe.is_fifo()
 
+    @mark.parametrize("arg", ["--devices=0", "--devices=0,1", "--devices=cpu"])
+    @mark.parametrize("case", list(product((True, False), repeat=3)))
+    def test_mode(self, arg: str, case: tuple[bool, bool, bool]) -> None:
+        first, prior, completed = case
+        gpu = ("gpu", "--devices=0", "--devices=1,2")
+        cpu = ("cpu", "--devices= cpu ", "--devices=cpu")
+        previous, initial, retry = gpu if arg == "--devices=cpu" else cpu
+        if prior:
+            self.job.side_effect = InterruptedError
+            with raises(InterruptedError):
+                _run(self.out, [self.other], arg)
+            videos = self.out / self.other.name / "videos"
+            videos.mkdir()
+            (videos / "prior.mp4").write_bytes(b"earlier video")
+        self.job.side_effect = None if completed else InterruptedError
+        outcome = nullcontext() if completed else raises(InterruptedError)
+        with outcome:
+            assert _run(self.out, [self.pair], initial) == 0
+        pairs = [self.pair, self.other] if first else [self.other, self.pair]
+        self.reject(pairs, f"saved physics mode is {previous}", arg)
+        signature = self.out / self.pair.name / ".eval_run_signature"
+        utime(signature, (1, 1))
+        with outcome:
+            assert _run(self.out, [self.pair], retry, "--resume") == 0
+        assert self.job.call_count == (0 if completed else 1)
+        assert signature.stat().st_mtime == 1
+        signature.write_text(signature.read_text().rpartition(":")[2])
+        self.reject([self.pair], "saved physics mode is unknown", retry)
+
+    @mark.parametrize("artifact", ["worker.log", "videos/episode.mp4"])
+    def test_unsigned_output(self, artifact: str) -> None:
+        previous = self.out / self.pair.name / artifact
+        previous.parent.mkdir(parents=True)
+        previous.write_bytes(b"prior evaluation")
+        self.reject([self.pair], "saved physics mode is unknown")
+
+    @mark.parametrize("steps", [1, 2, np.int64(2), np.uint64(2), *DURATIONS])
+    def test_steps(self, steps: object) -> None:
+        self.job.return_value = steps
+        if isinstance(steps, np.timedelta64):
+            with raises(ValueError, match="n_action_steps"):
+                _run(self.out, [self.pair])
+            return
+        assert _run(self.out, [self.pair], "--devices=0") == 0
+        (self.out / self.other.name).mkdir()
+        summary_path = self.out / "evaluation_summary.json"
+        original = json.loads(summary_path.read_text())["results"][0]
+        saved = json.loads(self.result.read_text()) | {"success_rate": 0}
+        self.job.edit = lambda: self.result.write_text(json.dumps(saved))
+        pairs = [self.pair, self.other]
+        assert _run(self.out, pairs, "--devices=4,7", "--resume") == 0
+        assert self.job.call_count == 2
+        assert self.job.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "7"
+        summary = json.loads(summary_path.read_text())
+        assert original in summary["results"]
+        assert summary["global_success_rate"] == 1
+        assert summary["n_action_steps"] == steps
+        assert summary["n_total_episodes"] == len(summary["results"]) == 2
+
+    @mark.parametrize("case", ["cpu", "0,1", "swap", "resume", "duplicate"])
+    def test_mixed_results(self, case: str) -> None:
+        def stat(path: Path, *, follow_symlinks: bool = True) -> stat_result:
+            info = original(path, follow_symlinks=follow_symlinks)
+            if path.parent.parent == self.out and path.suffix == ".json":
+                raise OSError("Published file unavailable")
+            return info
+
+        self.job.side_effect = [1, 2]
+        if case == "duplicate":
+            pairs = [self.pair, Pair(self.pair.name, self.other.assets)]
+            self.reject(pairs, "Duplicate evaluation", "--devices=0,1")
+        elif case in ("cpu", "0,1"):
+            original = Path.stat
+            conflict = raises(ValueError, match="does not match")
+            with patch.object(Path, "stat", stat), conflict:
+                _run(self.out, [self.pair, self.other], f"--devices={case}")
+            assert len(list(self.out.glob("*/eval_metadata.json"))) == 1
+        else:
+            assert _run(self.out, [self.pair]) == 0
+            if case == "swap":
+                other = self.out / "other-run"
+                assert _run(other, [self.pair], "--devices=0") == 0
+                replacement = other / self.pair.name / self.result.name
+                self.result.write_bytes(replacement.read_bytes())
+                self.reject([self.other, self.pair], "result")
+            else:
+                assert _run(self.out, [self.other]) == 0
+                fresh = Pair("fresh", self.pair.assets)
+                self.reject([fresh, self.pair, self.other], "does not match")
+
+    @mark.parametrize("key", ["checkpoint", "model_path", "dir", "split"])
+    def test_policy_config(self, key: str) -> None:
+        self.job.side_effect = InterruptedError
+        model = self.out / "team/latest.py"
+        model.parent.mkdir()
+        config = self.out / "policy.json"
+        settings = {key: str(model)}
+        if key == "dir":
+            settings = {"checkpoint": str(model.parent), "model_path": "id"}
+            model.write_text("gain = 0")
+            mode = pyc.PycInvalidationMode.UNCHECKED_HASH
+            with patch.object(sys, "pycache_prefix", None):
+                pyc.compile(str(model), doraise=True, invalidation_mode=mode)
+            model.with_name("fresh.py").touch()
+        elif key == "split":
+            pkg = self.out / "extra/team"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").write_text(EXTEND)
+            sys.path.insert(0, str(pkg.parent))
+            settings = {"model": "team.latest:Policy"}
+        model.write_text("gain = 1")
+        flag = f"--policy-config={config}"
+        config.write_text(json.dumps(settings | {"n_action_steps": 2.9}))
+        self.reject([self.pair], "n_action_steps", flag)
+        config.write_text(json.dumps(settings))
+        with raises(InterruptedError):
+            _run(self.out, [self.pair], flag)
+        if key == "dir":
+            env = self.job.call_args.kwargs["env"]
+            code = "import fresh, latest; assert latest.gain == 1"
+            check_call([sys.executable, "-c", code], env=env, cwd=model.parent)
+        model.write_text("gain = 2")
+        self.reject([self.pair], "settings", flag)
+        model.write_text("gain = 1")
+        with raises(InterruptedError):
+            _run(self.out, [self.pair], flag, "--resume")
+
+    def test_zip_import(self) -> None:
+        archive = self.out / "policy.zip"
+        for gain in (1, 2):
+            with ZipFile(archive, "w") as policy:
+                policy.writestr("test_policy.py", f"gain = {gain}")
+                policy.writestr("alt/test_policy.py", "gain = 3")
+            with patch.object(sys, "path", [str(archive), *sys.path]):
+                if gain == 1:
+                    assert _run(self.out, [self.pair]) == 0
+                    sys.path.insert(0, str(archive / "alt"))
+                self.reject([self.pair], "settings")
+
     @mark.parametrize("damage", [
         "partial", "slot", "empty", "corrupt", "missing", "outcome",
     ])
@@ -178,3 +383,51 @@ class TestResume:
             "slot": "Unexpected episode video",
         }.get(damage, "video")
         self.reject([self.pair], error, "--record-video")
+
+    @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py",
+                               "simscale/evaluation/test_policy.py",
+                               "data/pot.npz", "simscale/configs/task.yaml"])
+    def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        monkeypatch.setattr(cli, "__file__", self.out / "scripts/eval/run.py")
+        configs = self.out / "simscale/configs"
+        configs.mkdir(parents=True)
+        monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
+        (self.out / "test_policy.py").touch()
+        source = self.out / file
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("gain = 1")
+        self.job.edit = lambda: source.write_text("gain = 2")
+        with raises(ValueError, match="changed"):
+            _run(self.out, [self.pair, self.other])
+        self.job.assert_called_once()
+        assert not list(self.out.rglob("eval_metadata.json"))
+
+    @mark.parametrize("folder", ["data", "configs", "configs/robot"])
+    def test_input_directory_swap(
+        self, folder: str, monkeypatch: MonkeyPatch,
+    ) -> None:
+        (self.out / "test_policy.py").touch()
+        configs = self.out / "configs"
+        configs.mkdir()
+        monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
+        root = self.out / folder
+        root.mkdir(exist_ok=True)
+        name = "pot.npz" if folder == "data" else "task.yaml"
+        (root / name).write_bytes(b"original")
+
+        def swap() -> None:
+            original = root.rename(self.out / "original")
+            root.mkdir()
+            (root / name).write_bytes(b"replacement")
+            root.rename(self.out / "replacement")
+            original.rename(root)
+
+        self.job.edit = swap
+        with raises(ValueError, match="changed"):
+            _run(self.out, [self.pair])
+        self.job.assert_called_once()
+        assert not self.result.exists()
+        self.job.edit = Mock()
+        assert _run(self.out, [self.pair], "--resume") == 0
+        assert self.job.call_count == 2
