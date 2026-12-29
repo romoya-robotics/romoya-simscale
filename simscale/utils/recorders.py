@@ -7,10 +7,12 @@ import os
 import subprocess
 import tempfile
 import h5py
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 import torch
@@ -168,13 +170,20 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
             self.executor = ThreadPoolExecutor(max_workers=1)
             self.file_handler = file_handler
             self._started = False
+            self._interrupted = False
             self._terminal_error: BaseException | None = None
 
         def _raise_if_failed(self) -> None:
             if self._terminal_error is not None:
                 raise RuntimeError(f"HDF5 recording failed: {self._terminal_error}") from self._terminal_error
 
-        def write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
+        def require_uninterrupted(self) -> None:
+            if self._interrupted:
+                raise RuntimeError("HDF5 save interrupted. Close and reopen the dataset before continuing.")
+
+        def write_episode(
+            self, episode: EpisodeData, write_mode: StreamWriteMode, *, on_accept: Callable[[], None] | None = None
+        ) -> None:
             """Submit an episode write with an independently owned, compact data snapshot.
 
             Start the worker before queuing data because a failed thread start leaves its task queued.
@@ -183,16 +192,25 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 episode (EpisodeData): Episode data to append.
                 write_mode (StreamWriteMode): LAST blocks for the result (final chunk); APPEND
                     returns after submitting the chunk.
+                on_accept: Caller-side bookkeeping after submission or successful finalization.
             """
             self._raise_if_failed()
+            self.require_uninterrupted()
             episode_copy = copy.copy(episode)
             episode_copy.data = _copy_episode_data_for_writer(episode.data)
             if not self._started:
                 self.executor.submit(self._raise_if_failed).result()
                 self._started = True
-            future = self.executor.submit(self._do_write_episode, episode_copy, write_mode)
-            if write_mode == StreamWriteMode.LAST:
-                future.result()
+            try:
+                future = self.executor.submit(self._do_write_episode, episode_copy, write_mode)
+                error = future.exception() if write_mode == StreamWriteMode.LAST else None
+                if error is None and on_accept is not None:
+                    on_accept()
+            except BaseException:
+                self._interrupted = True
+                raise
+            if error is not None:
+                raise error
 
         def _do_write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
             """Append (or create) and extend the episode's datasets, then flush to disk.
@@ -293,6 +311,12 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 raise error
 
     @property
+    def demo_count(self) -> int:
+        """An interrupted save can still advance the count before its frames are queued."""
+        self._writer.require_uninterrupted()
+        return super().demo_count
+
+    @property
     def chunks_length(self) -> int:
         """HDF5 chunk size along the time axis, in samples."""
         return self._chunks_length
@@ -310,24 +334,30 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
     def compression(self, compression: str | None):
         self._compression = compression
 
-    def write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
+    def write_episode(
+        self, episode: EpisodeData, write_mode: StreamWriteMode, *, on_accept: Callable[[], None] | None = None
+    ) -> None:
         """Append an episode to its demo group, updating sample counts and metadata.
 
         Each episode is stored under a ``demo_<index>`` group. On the finalizing
         (StreamWriteMode.LAST) write, the global total-sample count and demo count are advanced.
         APPEND returns after submission. LAST waits for queued writes.
+        The optional on_accept callback runs on the caller thread at that point.
 
         An empty LAST finalizes pending chunks without creating an empty episode.
         Snapshot errors occur before submission and leave the writer usable.
-        A failed LAST can be retried after rollback. A background APPEND failure
-        or a rollback failure blocks further writes and is reported on close.
+        A failed LAST can be retried after rollback. If submission, the wait,
+        or on_accept is interrupted, close and reopen the dataset to check what was saved.
+        A background APPEND failure or rollback failure blocks further writes
+        and is reported on close.
         """
         self._raise_if_not_initialized()
-        self._writer.write_episode(episode, write_mode)
+        self._writer.write_episode(episode, write_mode, on_accept=on_accept)
 
     def _discard_pending(self) -> None:
+        self._writer.require_uninterrupted()
         self._writer.executor.submit(self._writer._raise_if_failed).result()
-        del self._hdf5_data_group[f"demo_{self._demo_count}"]
+        self._hdf5_data_group.pop(f"demo_{self._demo_count}", None)
 
     def close(self) -> None:
         """Flush the background writer and close the underlying HDF5 file."""
@@ -409,20 +439,31 @@ class StreamingRecorderManager(RecorderManager):
         msg += super().__str__()
         return msg
 
-    def reset(self, env_ids: Sequence[int] | slice | None = None) -> dict[str, torch.Tensor]:
-        if self._has_pending_chunks:
-            selected = range(1)[env_ids] if isinstance(env_ids, slice) else env_ids
-            if selected is None or 0 in selected:
-                self._dataset_file_handler._discard_pending()
-                self._has_pending_chunks = False
-                self._env_steps_record.zero_()
-        return super().reset(env_ids)
+    def reset(self, env_ids: Sequence[int] | torch.Tensor | slice | None = None) -> dict[str, torch.Tensor]:
+        """Discard state and paired frames for only the environments starting new trials."""
+        if env_ids is None:
+            selected = list(range(self._env.num_envs))
+        elif isinstance(env_ids, slice):
+            selected = list(range(self._env.num_envs)[env_ids])
+        elif isinstance(env_ids, torch.Tensor):
+            selected = env_ids.tolist()
+        else:
+            selected = list(env_ids)
+
+        if self._has_pending_chunks and 0 in selected:
+            self._dataset_file_handler._discard_pending()
+            self._has_pending_chunks = False
+        self._env_steps_record[selected] = 0
+        recorder = getattr(self._env, "lerobot_recorder", None)
+        if recorder is not None and getattr(self._env.cfg, "_mode", None) == "mimicgen":
+            for env_id in selected:
+                recorder.discard_episode(env_id=env_id)
+        return super().reset(selected)
 
     def start_episode(self) -> None:
         """Clear the recording buffers and capture the current scene before the first action."""
         env_ids = list(range(self._env.num_envs))
         self.reset(env_ids)
-        self._env_steps_record.zero_()
         self.record_post_reset(env_ids)
 
     def record_pre_step(self) -> None:
@@ -460,36 +501,28 @@ class StreamingRecorderManager(RecorderManager):
             if not self._episodes[env_id].is_empty() or (not from_step and self._has_pending_chunks):
                 if self._env.cfg.seed is not None:
                     self._episodes[env_id].seed = self._env.cfg.seed
-                episode_succeeded = self._episodes[env_id].success
-                target_dataset_file_handler = None
-                
-                # Determine which file handler to use based on export mode
-                if self.cfg.dataset_export_mode == DatasetExportMode.EXPORT_ALL:
-                    target_dataset_file_handler = self._dataset_file_handler
-                elif self.cfg.dataset_export_mode == DatasetExportMode.EXPORT_SUCCEEDED_ONLY:
-                    # Only export successful episodes
-                    if episode_succeeded:
-                        target_dataset_file_handler = self._dataset_file_handler
-                    else:
-                        # Clear failed episode data without exporting
-                        self._clear_episode_cache([env_id])
-                        self._exported_failed_episode_count[env_id] = self._exported_failed_episode_count.get(env_id, 0) + 1
-                        continue
-                
-                if target_dataset_file_handler is not None:
+                mode = self.cfg.dataset_export_mode
+                if mode == DatasetExportMode.EXPORT_ALL or (
+                    mode == DatasetExportMode.EXPORT_SUCCEEDED_ONLY and self._episodes[env_id].success
+                ):
                     write_mode = StreamWriteMode.APPEND if from_step else StreamWriteMode.LAST
-                    target_dataset_file_handler.write_episode(self._episodes[env_id], write_mode)
-                    self._has_pending_chunks = from_step
-                    self._clear_episode_cache([env_id])
-                    if from_step:
-                        continue
-                    
-                if episode_succeeded:
-                    self._exported_successful_episode_count[env_id] = (
-                        self._exported_successful_episode_count.get(env_id, 0) + 1
+                    self._dataset_file_handler.write_episode(
+                        self._episodes[env_id], write_mode, on_accept=partial(self._finish_export, env_id, from_step)
                     )
                 else:
-                    self._exported_failed_episode_count[env_id] = self._exported_failed_episode_count.get(env_id, 0) + 1
+                    self._finish_export(env_id, from_step)
+
+    def _finish_export(self, env_id: int, from_step: bool) -> None:
+        if self.cfg.dataset_export_mode != DatasetExportMode.EXPORT_NONE:
+            self._has_pending_chunks = from_step
+            self._clear_episode_cache([env_id])
+        if not from_step:
+            counts = (
+                self._exported_successful_episode_count
+                if self._episodes[env_id].success
+                else self._exported_failed_episode_count
+            )
+            counts[env_id] = counts.get(env_id, 0) + 1
 
     def _clear_episode_cache(self, env_ids: Sequence[int] | None = None) -> None:
         """Drop the buffered episode data and reset the step counter for the given environments.
@@ -500,8 +533,7 @@ class StreamingRecorderManager(RecorderManager):
         if env_ids is None:
             env_ids = list(range(self._env.num_envs))
         for env_id in env_ids:
-            del self._episodes[env_id]._data
-            self._episodes[env_id].data = dict()
+            self._episodes[env_id].data = {}
             self._env_steps_record[env_id] = 0
 
 class ManualControlRecorderManager(StreamingRecorderManager):
@@ -619,10 +651,13 @@ class ManualControlRecorderManager(StreamingRecorderManager):
                             # The parent writes/finalizes this one episode, updates its
                             # accounting, and clears only this environment's state cache.
                             super().export_episodes([env_id], from_step=False)
-                            print(f"[HDF5Recorder] Saved successful MimicGen episode (env {env_id})")
                         if save_lerobot:
-                            lerobot_recorder.save_episode(env_id=env_id, encode_videos=False)
-                        if not save_hdf5:
+                            accepted = lerobot_recorder.save_episode(env_id=env_id, encode_videos=False)
+                            if not accepted:
+                                raise RuntimeError(f"LeRobot rejected the episode for env {env_id}")
+                        if save_hdf5:
+                            print(f"[HDF5Recorder] Saved successful MimicGen episode (env {env_id})")
+                        else:
                             self._clear_episode_cache([env_id])
                             self._exported_successful_episode_count[env_id] = (
                                 self._exported_successful_episode_count.get(env_id, 0) + 1
@@ -733,9 +768,11 @@ class LeRobotRecorderManager:
 
         self._image_downsample_factor = image_downsample_factor
 
-        self._async_save = async_save
         self._max_pending_saves = max_pending_saves
-        self._pending_saves = []
+        self._pending_saves: list[Future[None]] = []
+        self._save_error: BaseException | None = None
+        self._save_worker_started = False
+        self._save_interrupted = False
         # Single worker ensures saves are sequential (LeRobot requires ordered episodes).
         self._save_executor = ThreadPoolExecutor(max_workers=1) if async_save else None
         # Replay saves episode metadata synchronously, then encodes the completed
@@ -743,10 +780,6 @@ class LeRobotRecorderManager:
         # from _save_executor avoids racing LeRobot's ordered metadata writes.
         self._replay_encode_executor = None
         self._pending_replay_encodes = []
-        self._save_lock = None
-        if async_save:
-            import threading
-            self._save_lock = threading.Lock()
 
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
@@ -1087,9 +1120,9 @@ class LeRobotRecorderManager:
         frames = self._episode_frames.pop(env_id, None)
         if isinstance(frames, DiskFrameBuffer):
             frames.close()
-        self._ensure_env_buffer(env_id)
+        self._episode_frame_index.pop(env_id, None)
 
-    def record_frame(self, obs_dict: dict, action: torch.Tensor, env_ids: Sequence[int] | None = None) -> None:
+    def record_frame(self, obs_dict: Mapping[str, object], action: torch.Tensor, env_ids: Sequence[int] | None = None) -> None:
         """Buffer one ``(observation_t, action_t)`` frame per environment.
 
         Each environment's slice is appended to that environment's own episode
@@ -1364,7 +1397,7 @@ class LeRobotRecorderManager:
     def _wait_for_one_replay_encode(self) -> None:
         if not self._pending_replay_encodes:
             return
-        from concurrent.futures import FIRST_COMPLETED, wait
+        from concurrent.futures import FIRST_COMPLETED
 
         done, _ = wait(
             self._pending_replay_encodes,
@@ -1387,130 +1420,122 @@ class LeRobotRecorderManager:
         Only the given environment's buffer is flushed and cleared; the recording
         session stays open so other environments keep accumulating their own
         episodes. The last ``discard_last_n_frames`` frames are dropped. With
-        ``async_save=True`` the write runs in a background thread on a deep copy of
-        the frames, and the episode count is incremented immediately.
+        ``async_save=True`` the episode count includes queued saves. A failed
+        worker start leaves the frames buffered for retry. A failed write stops
+        the queue and surfaces on the next save, drain, or close.
 
         Args:
             env_id: Environment index whose buffered episode to save.
             encode_videos: Encode video inline (default False; done in consolidate).
 
         Returns:
-            True if an episode was queued/saved, False if its buffer was empty or
+            True for a submitted save. False if inactive or the buffer was empty or
             fully consumed by ``discard_last_n_frames``.
         """
         if not self._recording_active:
             print("[LeRobotRecorder] No active recording to save")
             return False
 
-        try:
-            frames = self._episode_frames.get(env_id, [])
-            valid_end = len(frames) - self._discard_last_n_frames
+        while self._pending_saves and (
+            self._pending_saves[0].done() or len(self._pending_saves) >= self._max_pending_saves
+        ):
+            error = self._pending_saves[0].exception()
+            self._pending_saves.pop(0)
+            if error is not None:
+                raise error
+        self._raise_if_save_failed()
 
-            if valid_end <= 0:
-                print(f"[LeRobotRecorder] env {env_id}: discard_last_n_frames ({self._discard_last_n_frames}) >= frames in buffer ({len(frames)}). Discarding episode.")
-                self._reset_env_buffer(env_id)
-                return False
-
-            if isinstance(frames, DiskFrameBuffer):
-                frames_to_save = frames.take(valid_end)
-                self._episode_frames.pop(env_id)
-            else:
-                frames_to_save = frames[:valid_end]
-            num_frames = len(frames_to_save)
-            episode_index = self._episode_count
-
-            self._episode_count += 1
-            self._reset_env_buffer(env_id)
-
-            if self._async_save and self._save_executor is not None:
-                self._cleanup_completed_saves()
-                if len(self._pending_saves) >= self._max_pending_saves:
-                    self._wait_for_one_save()
-
-                frames_copy = (frames_to_save if isinstance(frames_to_save, DiskFrameBuffer)
-                               else copy.deepcopy(frames_to_save))
-                future = self._save_executor.submit(
-                    self._do_save_episode_sync,
-                    frames_copy,
-                    encode_videos,
-                    episode_index,
-                    num_frames,
-                )
-                self._pending_saves.append(future)
-                print(f"[LeRobotRecorder] Queued episode {episode_index} (env {env_id}) for async save ({num_frames} frames)")
-            else:
-                self._do_save_episode_sync(frames_to_save, encode_videos, episode_index, num_frames)
-
-            return True
-        except Exception as e:
-            print(f"[LeRobotRecorder] Failed to save episode (env {env_id}): {e}")
-            import traceback
-            traceback.print_exc()
+        frames = self._episode_frames.get(env_id, [])
+        valid_end = len(frames) - self._discard_last_n_frames
+        if valid_end <= 0:
+            print(
+                f"[LeRobotRecorder] No frames left for env {env_id}: "
+                f"{len(frames)} buffered, discard_last_n_frames={self._discard_last_n_frames}"
+            )
             self._reset_env_buffer(env_id)
             return False
 
-    def _do_save_episode_sync(self, frames: list, encode_videos: bool, episode_index: int, num_frames: int):
-        """Save one episode in the caller's thread or the configured background worker."""
+        if self._save_executor is not None and not self._save_worker_started:
+            self._save_executor.submit(self._raise_if_save_failed).result()
+            self._save_worker_started = True
+
+        if isinstance(frames, DiskFrameBuffer):
+            frames_to_save = frames.take(valid_end)
+            self._episode_frames.pop(env_id)
+        else:
+            frames_to_save = frames[:valid_end]
+            if self._save_executor is not None:
+                frames_to_save = copy.deepcopy(frames_to_save)
+
+        self._reset_env_buffer(env_id)
         try:
-            if self._save_lock is not None:
-                self._save_lock.acquire()
+            if self._save_executor is None:
+                self._do_save_episode_sync(frames_to_save, encode_videos)
+            else:
+                future = self._save_executor.submit(self._do_save_episode_sync, frames_to_save, encode_videos)
+                self._pending_saves.append(future)
+            self._episode_count += 1
+        except BaseException:
+            self._save_interrupted = True
+            raise
+        if self._save_executor is not None:
+            print(f"[LeRobotRecorder] Queued episode {self._episode_count - 1} (env {env_id}, {valid_end} frames)")
+        return True
 
-            try:
-                for frame in frames:
-                    self.dataset.add_frame(frame)
-                    if isinstance(frames, DiskFrameBuffer):
-                        writer = getattr(self.dataset, "image_writer", None)
-                        if writer is not None and writer.queue.qsize() >= 240:
-                            self.dataset._wait_image_writer()
+    def _raise_if_save_failed(self) -> None:
+        if self._save_error is not None:
+            self.wait_for_pending_saves()
+            raise RuntimeError(
+                f"Cannot continue after LeRobot save failure: {self._save_error}"
+            ) from self._save_error
+        if self._save_interrupted:
+            raise RuntimeError("LeRobot save interrupted. Close and reopen the dataset before continuing.")
 
-                self.dataset.save_episode(
-                    task=self.task_name,
-                    encode_videos=encode_videos,
-                )
-            finally:
-                if self._save_lock is not None:
-                    self._save_lock.release()
+    def _check_camera_images(self) -> None:
+        """LeRobot logs failed writes, so check for the last PNG chunk before publishing metadata."""
+        buffer = self.dataset.episode_buffer
+        png_end_chunk = b"\0\0\0\0IEND\xae\x42\x60\x82"
+        for key in self.dataset.meta.camera_keys:
+            paths = buffer[key]
+            if len(paths) != buffer["size"]:
+                raise ValueError(f"Camera {key} has {len(paths)} frames, expected {buffer['size']}")
+            for path in paths:
+                with open(path, "rb") as image:
+                    size = image.seek(0, os.SEEK_END)
+                    image.seek(max(0, size - len(png_end_chunk)))
+                    if image.read() != png_end_chunk:
+                        raise OSError(f"Incomplete camera image: {path}")
+
+    def _do_save_episode_sync(self, frames: list | DiskFrameBuffer, encode_videos: bool) -> None:
+        try:
+            if self._save_error is not None:
+                return
+            for frame in frames:
+                self.dataset.add_frame(frame)
                 if isinstance(frames, DiskFrameBuffer):
-                    frames.close()
+                    writer = getattr(self.dataset, "image_writer", None)
+                    if writer is not None and writer.queue.qsize() >= 240:
+                        self.dataset._wait_image_writer()
+            self.dataset._wait_image_writer()
+            self._check_camera_images()
+            episode_index = self.dataset.episode_buffer["episode_index"]
+            self.dataset.save_episode(task=self.task_name, encode_videos=encode_videos)
+            print(f"[LeRobotRecorder] Saved episode {episode_index} ({len(frames)} frames)")
+        except BaseException as error:
+            self._save_error = error
+            raise
+        finally:
+            if isinstance(frames, DiskFrameBuffer):
+                frames.close()
 
-            print(f"[LeRobotRecorder] Saved episode {episode_index} ({num_frames} frames, skipped first {self._discard_first_n_frames} and last {self._discard_last_n_frames})")
-        except Exception as e:
-            print(f"[LeRobotRecorder] Failed to save episode {episode_index}: {e}")
-            import traceback
-            traceback.print_exc()
-
-    def _cleanup_completed_saves(self):
-        """Remove completed futures from the pending list."""
-        self._pending_saves = [f for f in self._pending_saves if not f.done()]
-
-    def _wait_for_one_save(self):
-        """Block until at least one pending save completes."""
-        if self._pending_saves:
-            from concurrent.futures import wait, FIRST_COMPLETED
-            done, _ = wait(self._pending_saves, return_when=FIRST_COMPLETED)
-            for future in done:
-                try:
-                    future.result()
-                except Exception as e:
-                    print(f"[LeRobotRecorder] Async save error: {e}")
-            self._cleanup_completed_saves()
-
-    def wait_for_pending_saves(self):
-        """Block until all pending async saves complete.
-
-        Call this before consolidate() or whenever all episodes must be flushed.
-        """
+    def wait_for_pending_saves(self) -> None:
+        """Drain all submitted episodes and report the first failed save."""
         if self._pending_saves:
             print(f"[LeRobotRecorder] Waiting for {len(self._pending_saves)} pending saves...")
-            from concurrent.futures import wait
-            done, _ = wait(self._pending_saves)
-            for future in done:
-                try:
-                    future.result()
-                except Exception as e:
-                    print(f"[LeRobotRecorder] Async save error: {e}")
-            self._pending_saves = []
-            print("[LeRobotRecorder] All pending saves completed")
+            wait(self._pending_saves)
+            pending, self._pending_saves = self._pending_saves, []
+            for future in pending:
+                future.result()
 
     def discard_episode(self, env_id: int = 0) -> None:
         """Discard one environment's buffered episode without saving.
@@ -1523,7 +1548,7 @@ class LeRobotRecorderManager:
         Args:
             env_id: Environment index whose buffered episode to discard.
         """
-        if self._recording_active:
+        if self._recording_active and env_id in self._episode_frames:
             self._reset_env_buffer(env_id)
             print(f"[LeRobotRecorder] Discarded current episode (env {env_id})")
 
@@ -1537,6 +1562,7 @@ class LeRobotRecorderManager:
             run_compute_stats: Whether to compute dataset statistics.
         """
         self.wait_for_pending_saves()
+        self._raise_if_save_failed()
         self.wait_for_pending_replay_encodes()
 
         print(f"[LeRobotRecorder] Consolidating dataset...")
@@ -1720,23 +1746,25 @@ class LeRobotRecorderManager:
 
     @property
     def episode_count(self) -> int:
-        """Number of saved episodes."""
+        """Number of accepted episodes, including pending saves."""
         return self._episode_count
 
-    def close(self):
-        """Wait for pending saves, shutdown the executor, and stop the image writer."""
-        self.wait_for_pending_saves()
-        self.wait_for_pending_replay_encodes()
+    def close(self) -> None:
+        """Close both executors and release frames even if a save failed."""
+        try:
+            self.wait_for_pending_saves()
+            self.wait_for_pending_replay_encodes()
+        finally:
+            self._release_resources()
 
+    def _release_resources(self) -> None:
         if self._save_executor is not None:
             self._save_executor.shutdown(wait=True)
             self._save_executor = None
-
         if self._replay_encode_executor is not None:
             self._replay_encode_executor.shutdown(wait=True)
             self._replay_encode_executor = None
-
-        if hasattr(self.dataset, 'image_writer') and self.dataset.image_writer is not None:
+        if getattr(self.dataset, "image_writer", None) is not None:
             self.dataset.stop_image_writer()
         for frames in self._episode_frames.values():
             if isinstance(frames, DiskFrameBuffer):
