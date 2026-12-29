@@ -32,6 +32,7 @@ from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
 type InputFiles = dict[Path, list[tuple[str, str]]]
+_POLICY_DATA = "data/*.npz"
 _file_version = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
 
@@ -58,6 +59,8 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
             specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
             for rank, spec in enumerate(specs):
                 if spec.origin:
+                    for data in Path(spec.origin).absolute().parent.glob(_POLICY_DATA):
+                        paths.setdefault(data, [])
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
             search = [loc for spec in specs for loc in spec.submodule_search_locations or ()]
@@ -80,6 +83,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     for path, bindings in files.items():
         with path.open("rb") as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
+    settings["policy_data"] = _POLICY_DATA
     encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
 
@@ -167,6 +171,8 @@ def main() -> int:
     task_name = args.task.rsplit("-v", 1)[0]
     args.assets_root = args.assets_root or Path("objects")
     args.output_root = args.output_root or Path("results") / task_name
+    config_root = Path(__file__).resolve().parents[2] / "simscale/configs"
+    configs = {p: _file_version(p.stat()) for p in config_root.rglob("*.yaml")}
     roles = dict(args.asset_category) if args.asset_category else task_roles(args.task)
     if args.asset_category and len(roles) != len(args.asset_category):
         parser.error("Pass each task object once")
@@ -219,7 +225,7 @@ def main() -> int:
             print(" ".join(command))
         return 0
 
-    configs = {p: _file_version(p.stat()) for p in (args.policy_config, args.task_overrides) if p}
+    configs.update((p, _file_version(p.stat())) for p in (args.policy_config, args.task_overrides) if p)
     policy_config = json.loads(args.policy_config.read_text()) if args.policy_config else {}
     task_overrides = json.loads(args.task_overrides.read_text()) if args.task_overrides else {}
     if not isinstance(policy_config, dict):
@@ -239,6 +245,8 @@ def main() -> int:
         for path in current.keys() | versions.keys():
             if current.get(path) != files.get(path) or _file_version(path.stat()) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
+        if added := set(config_root.rglob("*.yaml")) - versions.keys():
+            raise ValueError(f"Evaluation inputs changed during this run: {min(added)}")
 
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
     type Job = tuple[Path, list[str], Path, str]
