@@ -301,10 +301,11 @@ class TestResume:
     def test_missing_policy(self) -> None:
         self.reject([self.pair], "missing.module", "--policy=missing.module:p")
 
-    def test_shadowed_policy(self) -> None:
+    @mark.parametrize("init", ["", '"""Package __path__ documentation."""'])
+    def test_shadowed_policy(self, init: str) -> None:
         for root in (self.out, self.out / "back"):
             (root / "team").mkdir(parents=True)
-            (root / "team/__init__.py").touch()
+            (root / "team/__init__.py").write_text(init)
         (self.out / "back/team/policy.py").touch()
         sys.path.append(str(self.out / "back"))
         self.reject([self.pair], "team.policy", "--policy=team.policy:p")
@@ -652,21 +653,12 @@ def test_invalid_worker_path(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
 
 
 @mark.parametrize("module", [True, False])
-@mark.parametrize(
-    ("ignore_env", "startup"),
-    [
-        (True, None),
-        (False, None),
-        (True, "stale-pyc"),
-        (True, "safe-path"),
-        (True, "worker-script"),
-        (True, "device"),
-        (True, "args"),
-        (True, '{"event":"shutdown"}'),
-        (True, '["log"]'),
-        (False, "done"),
-    ],
-)
+@mark.parametrize("ignore_env,startup", [
+    (False, None), (False, "done"), (True, None),
+    (True, "stale-pyc"), (True, "safe-path"), (True, "worker-script"),
+    (True, "device"), (True, "args"),
+    (True, '{"event":"shutdown"}'), (True, '["log"]'),
+])
 def test_cli_detects_worker_policy_edit(
     tmp_path: Path, module: bool, ignore_env: bool, startup: str | None
 ) -> None:

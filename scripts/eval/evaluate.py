@@ -96,18 +96,31 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
                 versions.update(directories)
             elif root.is_file():
                 paths[root] = []
+    requires_model = args.policy == "simscale.evaluation.yam_policy_wrapper:create_policy"
     for module in (m for m in (args.policy, config.get("model")) if isinstance(m, str) and m):
-        search = roots
+        search = reachable = roots
         for part in module.partition(":")[0].split("."):
-            specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
+            found = {entry: spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))}
+            specs = found.values()
             for rank, spec in enumerate(specs):
                 if spec.origin:
                     if (data := Path(spec.origin).absolute().parent / "data").is_dir():
                         paths.update((p, []) for p in data.iterdir() if p.name.endswith(".npz") and p not in paths)
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
-            search = tuple(loc for spec in specs for loc in spec.submodule_search_locations or ())
-        if (module == args.policy or ":" in module) and not any(spec.origin for spec in specs):
+            candidates = [found[entry] for entry in reachable if entry in found]
+            selected = next((spec for spec in candidates if spec.origin), None)
+            if selected and len(candidates) > 1:
+                portions = candidates
+                candidates = [selected]
+                if selected.submodule_search_locations and selected.origin.endswith(".py"):
+                    source = selected.loader.get_source(part)
+                    names = compile(source, selected.origin, "exec", dont_inherit=True).co_names
+                    if "extend_path" in names and "__path__" in names:
+                        candidates.extend(spec for spec in portions if spec is not selected)
+            reachable = tuple(loc for spec in candidates for loc in spec.submodule_search_locations or ())
+            search = [loc for spec in specs for loc in spec.submodule_search_locations or ()]
+        if (module == args.policy or requires_model) and not selected:
             raise ValueError(f"Cannot resolve module {module!r} on all requested devices {args.devices}")
     versions.update((path, _file_version(path.stat())) for path in paths if path not in versions)
     return paths, versions
