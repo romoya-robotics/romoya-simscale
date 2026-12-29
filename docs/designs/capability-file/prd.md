@@ -40,19 +40,24 @@ Real robots, camera renderers, throughput benchmarks, and checks of the user's c
 
 ### Startup checks
 
-The file describes how each command resolves defaults, YAML settings, recordings, profiles, and command-line overrides.
+The file gives each command's defaults, including task and variant settings from YAML, and the order in which overrides apply.
+The caller supplies the reader with the command options and any values the command uses from recordings, profiles, or other overrides.
 A reader with the same inputs must reach the same decision without running SimScale.
 For example, evaluation defaults to GPU 0 even when the charger task's YAML specifies CPU physics.
 
 Report all independent errors together. If an unknown task prevents a role check, still report an invalid environment count.
 
 The file flags decisions that depend on local assets. Startup checks use the resolved inputs alone.
-When asset availability is unknown, the command and reader defer only the checks that depend on it.
+The command and reader defer only checks that depend on whether local asset directories exist or what they contain.
 Both identify the deferred checks and accept otherwise valid inputs without inspecting the assets.
 The command applies each deferred check as soon as normal asset resolution supplies the missing information, before using the setting.
 This can happen after Isaac Sim starts.
 
 Each command rejects unsupported combinations and unknown names in the inputs it uses.
+
+Evaluation applies the same startup checks before a dry run or a resume, even when no pair needs work.
+A dry run reports deferred checks without resolving them.
+
 If the teleoperation follower starts before a controller connects, at least one listed controller must support the resolved run.
 Callers that know the controller use its specific answer. Checking a controller that connects after launch is outside R8.
 
@@ -99,7 +104,9 @@ For example, accept `--state_render_only --batch_size 0 --num_envs 4` as four en
 | `--diagnostics_dir` | 1 |
 | `--resume` | Greater than 1, with `--state_render_only` in state mode |
 
-The count must satisfy every applicable row. Report `--resume` and `--diagnostics_dir` as conflicting because no count satisfies both.
+The count must satisfy every applicable row.
+Reject `--resume` alone because it requires `--state_render_only` and more than one environment.
+Report `--resume` and `--diagnostics_dir` as conflicting because no count satisfies both.
 `--diagnostics_only` requires `--diagnostics_dir` and cannot be combined with `--state_render_only`.
 
 #### Randomization
@@ -132,6 +139,8 @@ Enforce the combination's restrictions even when a default activates the propert
 
 Lighting randomization requires both domain randomization and an environment map path. Otherwise ignore the lighting ranges.
 When domain randomization is off, ignore the map path even if supplied on the command line.
+In replay, determine whether lighting can change from the mode and settings, regardless of recording length.
+For example, accept a 20-step action replay with a 30-step interval and reset sampling off. The episode ends before the first draw.
 In render-only replay, reject an explicit lighting request when `randomize_on_reset` is false. No control steps occur, so an interval cannot trigger a draw.
 R8 checks whether the path was supplied. It does not check whether the folder exists or contains usable maps.
 
@@ -216,16 +225,21 @@ Explain why each newly rejected randomization value is invalid. A recommendation
 
 CI requires all of the following.
 
+- Parse the file at the README path with a standard JSON parser. Verify that the independent reader stops on an unknown version and ignores an unknown field in a known version.
+- When the baseline contains a capability file, check format changes against R2. For example, a field rename without a version increase must fail.
 - All R3 names, including controllers, match their allowed inputs. Required roles match each stage and task. Device arguments, defaults, precedence, and compute mode mappings agree with the commands and settings.
 - Environment counts agree with each command's options, aliases, defaults, and restrictions. Replay cases cover the default batch size, both flag names and their precedence, nonpositive counts, 1, and larger batches across replay modes, `--state_render_only`, diagnostics, and resume. Check these decisions with randomization off and on.
 - Every R4 combination has exactly one answer. Every unsupported answer has a reason.
 - R6 entries match the available properties, options, YAML paths, activation rules, defaults, value forms, limits, dependencies, and exceptions.
 - The R7 lists and all entry details match the fields and operators the commit can evaluate.
-- For every combination, property, and option requirement, compare the command's startup decision with an independent reader's decision on the same available inputs. The reader uses the JSON file and its documented rules without running SimScale. Test each option conflict with valid and invalid inputs. Every shipped configuration passes for its supported uses.
+- For every combination, property, and option requirement, give the command and an independent reader the same inputs. Compare their startup decisions and lists of deferred checks. The reader uses the JSON file and its documented rules without running SimScale. Test each option conflict with valid and invalid inputs. Every shipped configuration passes for its supported uses.
 - When the controller is unknown at startup, compare the follower and reader using the rule that at least one controller must support the run. Check each named controller's answer separately against R4.
 - For pot replay, verify that the command and reader defer the mapping check when material library availability is unknown. Test the deferred check separately by simulating both directory states, present and absent. Cover the explicit material options and the invalid asset role.
 - For `--batch_size 0 --diagnostics_only` without `--diagnostics_dir`, verify that one replay invocation reports both the invalid count and the missing directory option.
-- Tests cover every R8 example and each rejection category a command can receive. Verify the exit code and error message for each rejection. Intercept simulator launch to verify that accepted inputs reach it and rejected startup inputs do not.
+- Test every R8 example and each rejection category a command can receive. Verify the exit code and error message for each rejection. Intercept simulator launch. Startup rejections must prevent launch. Accepted commands must reach it when simulation work remains.
+- For evaluation, reject `--dry-run --num-envs 0` before starting any workers. Check that both `--dry-run` and `--resume` reject `--record-video --observations proprioception` even with results for every pair.
+- With valid inputs, evaluation `--dry-run` exits with code 0 without starting workers. The same applies to `--resume` when every asset pair has a matching, complete result.
+- For evaluation `--resume` without `--dry-run`, use the evaluator's existing checks to match saved results. Reject a seed mismatch. On a valid partial resume, start workers for every unfinished pair and skip the completed pairs.
 
 ### Conditions
 
