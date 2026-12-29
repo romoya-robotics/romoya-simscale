@@ -8,21 +8,43 @@ or per-episode model call is launched.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import file_digest, sha256
+from importlib.machinery import PathFinder
+from itertools import pairwise
 import json
+import math
+from operator import attrgetter
 import os
 from pathlib import Path
+import re
+import select
+from shutil import copyfileobj
+from stat import S_ISREG
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from threading import Lock
+from typing import Any
+
+from inotify_simple import INotify, flags
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
+from simscale.configs import loader
 from simscale.evaluation.assets import discover_asset_selections, task_roles
-from simscale.evaluation.protocol import summarize_results
+from simscale.evaluation.files import check_file, read_text, regular_opener, write_text
+from simscale.evaluation.protocol import episode_targets, result_checksum, summarize_results
+from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
+
+type Versions = dict[Path, tuple[int, ...]]
+type InputFiles = dict[Path, list[tuple[str, str]]]
+_file_version = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
 
 def _asset_category(value: str) -> tuple[str, str]:
@@ -32,39 +54,102 @@ def _asset_category(value: str) -> tuple[str, str]:
     return role, category
 
 
-def _module_source_hash(specification: str | None) -> str | None:
-    """Hash an importable policy module without importing the model."""
-    if not isinstance(specification, str) or not specification:
-        return None
-    module_name = specification.partition(":")[0]
-    relative = Path(*module_name.split("."))
-    for entry in sys.path:
-        root = Path(entry or os.curdir)
-        for source in (root / relative.with_suffix(".py"), root / relative / "__init__.py"):
-            if source.is_file():
-                return sha256(source.read_bytes()).hexdigest()
-    return None
+def _raise_scan_error(error: OSError) -> None:
+    raise error
 
 
-def _run_signature(args, assets: dict[str, str], policy_config: dict, task_overrides: dict) -> str:
-    """Identify the policy and rollout settings used for one asset selection."""
+def _scan_tree(root: Path) -> tuple[Versions, Versions]:
+    files: Versions = {}
+    directories: Versions = {}
+    for directory, _, names in root.walk(on_error=_raise_scan_error):
+        directories[directory] = _file_version(directory.stat())
+        for name in names:
+            path = directory / name
+            info = path.stat()
+            if not S_ISREG(info.st_mode):
+                raise ValueError(f"Expected a regular evaluation input file: {path}")
+            files[path] = _file_version(info)
+    return files, directories
+
+
+def _input_files(
+    args: argparse.Namespace, config: dict[str, Any], worker: Path, checkpoints: set[Path],
+) -> tuple[InputFiles, Versions]:
+    roots = sys.path.copy()
+    if __name__ == "__main__" and not sys.flags.safe_path:
+        roots.pop(1)
+    if not os.environ.get("PYTHONSAFEPATH"):
+        roots.insert(1, str(worker.parent))
+    paths: InputFiles = {}
+    versions: Versions = {}
+    for root in checkpoints:
+        if root.is_dir():
+            for directory, _, names in root.walk(on_error=_raise_scan_error):
+                versions[directory] = _file_version(directory.stat())
+                paths.update((directory / name, []) for name in names)
+        elif root.exists():
+            paths[root] = []
+    for module in (m for m in (args.policy, config.get("model")) if isinstance(m, str) and m):
+        search = list(dict.fromkeys(roots))
+        for part in module.partition(":")[0].split("."):
+            specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
+            for rank, spec in enumerate(specs):
+                if spec.origin:
+                    if (data := Path(spec.origin).absolute().parent / "data").is_dir():
+                        versions[data] = _file_version(data.stat())
+                        paths.update((p, []) for p in data.iterdir() if p.name.endswith(".npz") and p not in paths)
+                    path = Path(getattr(spec.loader, "archive", spec.origin))
+                    paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
+            search = [loc for spec in specs for loc in spec.submodule_search_locations or ()]
+    for path in paths:
+        info = path.stat()
+        if not S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular evaluation input file: {path}")
+        versions[path] = _file_version(info)
+    return paths, versions
+
+
+def _settings_digest(
+    args: argparse.Namespace, files: InputFiles, versions: Versions, policy_config: dict, task_overrides: dict,
+) -> str:
     excluded = {
         "asset_category", "assets_root", "devices", "dry_run", "output_root",
         "pairing", "policy_config", "resume", "task_overrides",
     }
     settings = {key: value for key, value in vars(args).items() if key not in excluded}
-    settings["assets"] = {
-        role: str(Path(path).expanduser().resolve()) for role, path in assets.items()
-    }
     settings["policy_config_contents"] = policy_config
     settings["task_overrides_contents"] = task_overrides
-    settings["policy_module_source"] = _module_source_hash(args.policy)
-    settings["model_module_source"] = _module_source_hash(policy_config.get("model"))
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
+    directories = sorted(str(path) for path in versions.keys() - files.keys())
+    settings.update(signature_version=24, directories=directories, files={})
+    for path, bindings in sorted(files.items()):
+        with open(path, "rb", opener=regular_opener) as stream:
+            settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
+    encoded = json.dumps(settings, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
+
+
+def _read_result(output: Path) -> dict[str, Any]:
+    try:
+        result = json.loads(read_text(output))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid result in {output}: {exc}") from exc
+    if not isinstance(result, dict):
+        raise ValueError(f"Expected an evaluation result object in {output}")
+    if missing := {"assets_instance_paths", "model_path", "success_rate", "q_score"} - result.keys():
+        raise ValueError(f"Missing {sorted(missing)} in {output}")
+    for key in ("n_episodes", "n_action_steps", "timeout_steps"):
+        if type(value := result.get(key)) is not int or value <= 0:
+            raise ValueError(f"Invalid {key} in {output}: {value!r}")
+    if type(rate := result["success_rate"]) not in (int, float) or not 0 <= rate <= 1:
+        raise ValueError(f"Invalid success_rate in {output}: {rate!r}")
+    if (score := result["q_score"]) is not None and (type(score) not in (int, float) or not math.isfinite(score)):
+        raise ValueError(f"Invalid q_score in {output}: {score!r}")
+    if result.get("result_sha256") != result_checksum(result):
+        raise ValueError(f"Invalid result checksum in {output}")
+    return result
 
 
 def _prepare_video_directory(directory: Path, *, resume: bool) -> None:
@@ -87,6 +172,11 @@ def _prepare_video_directory(directory: Path, *, resume: bool) -> None:
 
 def main() -> int:
     """Distribute asset selections across devices and write the rollout summary."""
+    with ExitStack() as resources:
+        return _evaluate(resources)
+
+
+def _evaluate(resources: ExitStack) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--assets-root", type=Path,
@@ -127,18 +217,46 @@ def main() -> int:
     task_name = args.task.rsplit("-v", 1)[0]
     args.assets_root = args.assets_root or Path("objects")
     args.output_root = args.output_root or Path("results") / task_name
+
+    def config_paths(root: Path = Path(loader.__file__).parent) -> set[Path]:
+        paths: set[Path] = set()
+        for directory, _, names in root.walk(on_error=_raise_scan_error):
+            paths.add(directory)
+            paths.update(directory / name for name in names if name.endswith(".yaml"))
+        return paths
+
+    configs = {p: _file_version(p.stat()) for p in config_paths()}
     roles = dict(args.asset_category) if args.asset_category else task_roles(args.task)
     if args.asset_category and len(roles) != len(args.asset_category):
         parser.error("Pass each task object once")
     devices = [item.strip() for item in args.devices.split(",")]
     if not devices or any(not item for item in devices) or ("cpu" in devices and len(devices) != 1):
         parser.error("--devices must be comma-separated GPU IDs or cpu")
+    duplicate = False
+    if all(re.fullmatch("[0-9]{1,10}", d) and int(d) < 2**31 for d in devices):
+        devices = [str(int(d)) for d in devices]
+        duplicate = len(set(devices)) != len(devices)
+    elif devices != ["cpu"]:
+        uuid = "00000000-0000-0000-0000-000000000000"
+        if devices[0].startswith("MIG-GPU-"):
+            full = uuid.replace("0", "[0-9a-fA-F]")
+            index = "(?:0|[1-9][0-9]*)"
+            valid = all(re.fullmatch(f"MIG-GPU-{full}/{index}/{index}", d) for d in devices)
+            duplicate = len({d.lower() for d in devices}) != len(devices)
+        else:
+            shapes = [re.sub("[0-9a-fA-F]", "0", d) for d in devices]
+            valid = any(all(len(s) > len(prefix) and (prefix + uuid).startswith(s) for s in shapes)
+                        for prefix in ("GPU-", "MIG-"))
+            duplicate = any(b.startswith(a) for a, b in pairwise(sorted(d.lower() for d in devices)))
+        if not valid:
+            parser.error(f"Invalid --devices list. Use GPU indices, GPU UUIDs or MIG IDs in one format: {args.devices}")
+    if duplicate:
+        parser.error(f"Duplicate GPU IDs in --devices: {args.devices}")
     if args.record_video and "rgb" not in [part.strip() for part in args.observations.split(",")]:
         parser.error("--record-video requires rgb observations")
     pairs = discover_asset_selections(args.assets_root, roles, pairing=args.pairing)
     if not pairs:
         parser.error("No asset selections found")
-    args.output_root.mkdir(parents=True, exist_ok=True)
     worker = Path(__file__).resolve().parents[2] / "simscale/evaluation/worker.py"
     records = []
     for pair in pairs:
@@ -150,8 +268,9 @@ def main() -> int:
                    "--observations", args.observations]
         if args.headless:
             command.append("--headless")
-        for role, path in pair.assets.items():
-            command += ["--asset", f"{role}={path}"]
+        if args.dry_run:
+            for role, path in pair.assets.items():
+                command += ["--asset", f"{role}={path}"]
         for flag, value in [
             ("--policy-config", args.policy_config),
             ("--task-description", args.task_description),
@@ -180,88 +299,239 @@ def main() -> int:
             print(" ".join(command))
         return 0
 
-    policy_config = json.loads(args.policy_config.read_text()) if args.policy_config else {}
-    task_overrides = json.loads(args.task_overrides.read_text()) if args.task_overrides else {}
+    destination = args.output_root / "evaluation_summary.json"
+    check_file(destination)
+    for _, output, _ in records:
+        check_file(output)
+        check_file(output.parent / ".eval_run_signature")
+        check_file(output.parent / "worker.log")
+    parent_watch = resources.enter_context(INotify())
+    watched: set[Path] = set()
+
+    def watch_parents(paths: Iterable[Path]) -> None:
+        mask = flags.MOVE_SELF | flags.DELETE_SELF | flags.ONLYDIR
+        for path in paths:
+            for parent in path.absolute().parents:
+                if parent in watched:
+                    break
+                try:
+                    parent_watch.add_watch(parent, mask)
+                except OSError as error:
+                    raise OSError(error.errno, error.strerror, parent) from error
+                watched.add(parent)
+
+    configs.update((p, _file_version(p.stat())) for p in (args.policy_config, args.task_overrides) if p)
+    watch_parents(configs)
+    policy_config = json.loads(read_text(args.policy_config)) if args.policy_config else {}
+    task_overrides = json.loads(read_text(args.task_overrides)) if args.task_overrides else {}
     if not isinstance(policy_config, dict):
         parser.error("--policy-config must contain a JSON object")
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
+    checkpoints: set[Path] = set()
+    for key in ("model_path", "checkpoint"):
+        value = policy_config.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{key} must be a string, got {value!r}")
+        if value:
+            checkpoints.add(Path(value).expanduser().absolute())
+    watch_parents(root for root in checkpoints if root.exists())
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
-    expected_n_action_steps = int(policy_config.get("n_action_steps", 1))
+    expected_steps = policy_config.get("n_action_steps")
+    if "n_action_steps" in policy_config and (type(expected_steps) is not int or expected_steps <= 0):
+        raise ValueError(f"n_action_steps must be a positive integer, got {expected_steps!r}")
+    files, versions = _input_files(args, policy_config, worker, checkpoints)
 
-    def run_queue(device: str, jobs):
-        results = []
-        for pair, output, command in jobs:
-            signature = _run_signature(args, pair.assets, policy_config, task_overrides)
-            signature_file = output.parent / ".eval_run_signature"
+    paths = {path for pair in pairs for path in pair.assets.values()}
+    resolved = {path: Path(path).expanduser().resolve(strict=True) for path in paths}
+    roots = set(resolved.values())
+    dataset = args.assets_root.expanduser().resolve()
+    parents = {p for root in roots for p in root.parents if p.is_relative_to(dataset)}
+    output_root = args.output_root.resolve()
+    if output_root in parents or any(output_root.is_relative_to(root) for root in roots):
+        raise ValueError(f"Choose an output directory separate from asset directories: {output_root}")
+    watch_parents(roots)
+    watch_parents(versions)
+    settings_digest = _settings_digest(args, files, versions, policy_config, task_overrides)
+    versions_by_root = {root: _scan_tree(root) for root in roots}
+    staging = Path(resources.enter_context(TemporaryDirectory())).resolve()
+    copies = {root: staging / str(i) / root.parent.name / root.name for i, root in enumerate(roots)}
+    digests = {}
+    for root, (members, directories) in versions_by_root.items():
+        contents: dict[str, str | None] = {str(path.relative_to(root)): None for path in directories}
+        for directory in contents:
+            (copies[root] / directory).mkdir(parents=True, exist_ok=True)
+        for member in members:
+            relative = member.relative_to(root)
+            with open(member, "rb", opener=regular_opener) as source, (copies[root] / relative).open("x+b") as copy:
+                copyfileobj(source, copy)
+                os.fchmod(copy.fileno(), 0o400)
+                copy.seek(0)
+                contents[str(relative)] = file_digest(copy, "sha256").hexdigest()
+        digests[root] = sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
+
+    def check_inputs(roots: Iterable[Path]) -> None:
+        poller = select.poll()
+        poller.register(parent_watch, select.POLLIN)
+        if poller.poll(0):
+            raise ValueError("An input or asset changed during this run. A parent directory moved or was deleted.")
+        for root in roots:
+            if _scan_tree(root) != versions_by_root[root]:
+                raise ValueError(f"Evaluation asset changed during this run: {root}")
+        current, current_versions = _input_files(args, policy_config, worker, checkpoints)
+        for path in current_versions.keys() | versions.keys():
+            if current.get(path) != files.get(path) or current_versions.get(path) != versions.get(path):
+                raise ValueError(f"Evaluation inputs changed during this run: {path}")
+        for path in configs.keys() | config_paths():
+            if _file_version(path.stat()) != configs.get(path):
+                raise ValueError(f"Evaluation inputs changed during this run: {path}")
+
+    targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
+
+    def read_pair(output: Path, assets: dict[str, str], signature: str, staged: Path | None = None) -> dict[str, Any]:
+        path = staged or output
+        result = _read_result(path)
+        expected = {
+            "n_episodes": args.episodes,
+            "assets_instance_paths": assets,
+            "model_path": expected_model_path,
+            "timeout_steps": args.timeout_steps,
+        }
+        if staged is None or "run_signature" in result:
+            expected["run_signature"] = signature
+        for field, value in expected.items():
+            if result.get(field) != value:
+                raise ValueError(f"Evaluation result {field}={result.get(field)!r} does not match {value!r} in {path}")
+        rate = result["success_rate"]
+        if round(rate * args.episodes) / args.episodes != rate:
+            raise ValueError(f"Invalid success_rate={rate} for n_episodes={args.episodes} in {path}")
+        if targets:
+            validate_episode_videos(output.parent / "videos", targets, rate)
+        return result
+
+    def check_steps(steps: int, path: Path) -> None:
+        if expected_steps is not None and steps != expected_steps:
+            raise ValueError(f"n_action_steps {steps} does not match {expected_steps} in {path}")
+
+    snapshots = {
+        flag: json.dumps(settings)
+        for flag, source, settings in (("--policy-config", args.policy_config, policy_config),
+                                       ("--task-overrides", args.task_overrides, task_overrides))
+        if source is not None
+    }
+    type Job = tuple[Path, list[str], dict[str, str], str]
+    queues: list[list[Job]] = [[] for _ in devices]
+    asset_sources: dict[Path, dict[str, Path]] = {}
+    completed: dict[Path, tuple[dict[str, Any], float]] = {}
+    publication_lock = Lock()
+    physics_mode = "cpu" if devices == ["cpu"] else "gpu"
+    for index, (pair, output, command) in enumerate(records):
+        if output in asset_sources:
+            raise ValueError(f"Duplicate evaluation output: {output}")
+        instances = {role: resolved[path] for role, path in pair.assets.items()}
+        asset_sources[output] = instances
+        assets = {role: str(root) for role, root in instances.items()}
+        content = {role: digests[root] for role, root in instances.items()}
+        encoded = json.dumps([settings_digest, assets, content])
+        signature = f"{physics_mode}:{sha256(encoded.encode()).hexdigest()}"
+        signature_file = output.parent / ".eval_run_signature"
+        if output.parent.exists() and any(output.parent.iterdir()):
+            if not args.resume:
+                raise FileExistsError(f"Evaluation exists in {output.parent}. Pass --resume or choose a new output root.")
+            stored = read_text(signature_file).strip() if signature_file.is_file() else ""
+            if (previous := stored.rpartition(":")[0] or "unknown") != physics_mode:
+                raise ValueError(f"{output.parent}: saved physics mode is {previous}, requested {physics_mode}. Use a new output root.")
+            if stored != signature:
+                raise ValueError(f"Evaluation has different run settings or inputs: {output.parent}. Choose a new output root.")
             if output.exists():
-                if not args.resume:
-                    raise FileExistsError(f"Result exists; pass --resume or choose a new output root: {output}")
-                if not signature_file.exists() or signature_file.read_text().strip() != signature:
-                    raise ValueError(
-                        f"Existing result has different or unverifiable run settings: {output}. "
-                        "Choose a new output root."
-                    )
-                saved = json.loads(output.read_text())
-                if (saved.get("n_episodes") != args.episodes
-                    or saved.get("assets_instance_paths") != {
-                        role: str(Path(path).expanduser().resolve())
-                        for role, path in pair.assets.items()
-                    }
-                    or saved.get("model_path") != expected_model_path
-                    or saved.get("timeout_steps") != args.timeout_steps
-                    or saved.get("n_action_steps") != expected_n_action_steps):
-                    raise ValueError(f"Existing result does not match this run: {output}")
-                if args.record_video and len(list((output.parent / "videos").glob("*.mp4"))) != args.episodes:
-                    raise ValueError(f"Existing result is missing episode videos: {output.parent / 'videos'}")
-                results.append(output)
+                saved = read_pair(output, assets, signature)
+                check_steps(saved["n_action_steps"], output)
+                completed[output] = saved, output.stat().st_mtime
+                expected_steps = saved["n_action_steps"]
                 continue
+        queues[index % len(devices)].append((output, command, assets, signature))
+
+    def run_queue(device: str, jobs: list[Job]) -> None:
+        nonlocal expected_steps
+        for output, command, assets, signature in jobs:
+            sources = asset_sources[output]
+            check_inputs(sources.values())
+            staged_assets = {role: str(copies[root]) for role, root in sources.items()}
+            for role, path in staged_assets.items():
+                command += ["--asset", f"{role}={path}"]
+            signature_file = output.parent / ".eval_run_signature"
             output.parent.mkdir(parents=True, exist_ok=True)
+            if any(output.parent.iterdir()) and (not signature_file.is_file() or output.exists()):
+                raise FileExistsError(f"Evaluation directory changed after preflight: {output.parent}")
             if signature_file.exists():
                 if not args.resume:
                     raise FileExistsError(
                         f"An interrupted evaluation exists in {output.parent}; pass --resume or choose a new output root"
                     )
-                if signature_file.read_text().strip() != signature:
+                if read_text(signature_file).strip() != signature:
                     raise ValueError(
                         f"Interrupted evaluation has different run settings: {output.parent}. "
                         "Choose a new output root."
                     )
+            else:
+                with TemporaryDirectory(dir=args.output_root) as directory:
+                    pending = Path(directory) / signature_file.name
+                    pending.write_text(signature + "\n")
+                    pending.rename(signature_file)
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
-            signature_file.write_text(signature + "\n")
             environment = os.environ.copy()
             if device != "cpu":
                 environment["CUDA_VISIBLE_DEVICES"] = device
             command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
-            with (output.parent / "worker.log").open("w") as log:
-                completed = subprocess.run(command, env=environment, stdout=log,
+            with TemporaryDirectory(dir=output.parent) as directory, open(output.parent / "worker.log", "w", opener=regular_opener) as log:
+                environment.update(PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
+                for flag, contents in snapshots.items():
+                    snapshot = Path(directory) / f"{flag[2:]}.json"
+                    snapshot.write_text(contents)
+                    command[command.index(flag) + 1] = str(snapshot)
+                staged = Path(directory) / output.name
+                command[command.index("--output") + 1] = str(staged)
+                execution = subprocess.run(command, env=environment, stdout=log,
                                            stderr=subprocess.STDOUT, check=False)
-            if completed.returncode:
-                raise RuntimeError(f"{pair.name} failed on {device}; see {output.parent / 'worker.log'}")
-            if not output.exists():
-                raise RuntimeError(f"{pair.name} exited without writing {output}")
-            results.append(output)
-        return results
+                if execution.returncode:
+                    raise RuntimeError(f"{output.parent.name} failed on {device}. See {log.name}")
+                if not staged.is_file():
+                    raise RuntimeError(f"{output.parent.name} exited without writing {output}")
+                saved = read_pair(output, staged_assets, signature, staged)
+                check_inputs(sources.values())
+                with publication_lock:
+                    check_steps(saved["n_action_steps"], staged)
+                    saved["assets_instance_paths"] = {role: str(root) for role, root in sources.items()}
+                    saved["run_signature"] = signature
+                    saved["result_sha256"] = result_checksum(saved)
+                    write_text(staged, json.dumps(saved, indent=2) + "\n")
+                    modified = staged.stat().st_mtime
+                    staged.replace(output)
+                    expected_steps = saved["n_action_steps"]
+                    completed[output] = saved, modified
+                print(f"[evaluation] Published {output}", file=log)
 
-    queues = [[] for _ in devices]
-    for index, record in enumerate(records):
-        queues[index % len(devices)].append(record)
-    completed = []
+    check_inputs(roots)
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
-        futures = [pool.submit(run_queue, device, jobs) for device, jobs in zip(devices, queues)]
+        futures = [pool.submit(run_queue, device, jobs) for device, jobs in zip(devices, queues, strict=True) if jobs]
         for future in as_completed(futures):
-            completed.extend(future.result())
+            future.result()
     per_asset = []
     for output in sorted(completed):
-        saved = json.loads(output.read_text())
+        saved, modified = completed[output]
         per_asset.append({
             **saved,
-            "timestamp": datetime.fromtimestamp(output.stat().st_mtime, timezone.utc)
+            "timestamp": datetime.fromtimestamp(modified, timezone.utc)
             .isoformat(timespec="seconds").replace("+00:00", "Z"),
         })
     summary = summarize_results(per_asset)
-    destination = args.output_root / "evaluation_summary.json"
-    destination.write_text(json.dumps(summary, indent=2) + "\n")
+    with TemporaryDirectory(dir=args.output_root) as directory:
+        pending = Path(directory) / destination.name
+        pending.write_text(json.dumps(summary, indent=2) + "\n")
+        check_file(destination)
+        if destination.exists():
+            pending.chmod(destination.stat().st_mode & 0o777)
+        pending.replace(destination)
     print(f"{len(completed)} asset selections; global success="
           f"{summary['global_success_rate']:.3f}; {destination}")
     return 0

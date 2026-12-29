@@ -9,6 +9,7 @@ this module and receive the observations emitted by their adapter.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -55,9 +56,13 @@ class Evaluation:
 
     def save(
         self, path: str | Path, *, assets_instance_paths: dict[str, str],
-        model_path: str | None, timeout_steps: int, n_action_steps: int,
+        model_path: str | None, timeout_steps: int, n_action_steps: int | np.integer[Any],
     ) -> None:
         """Write the per-asset rollout result without replacing an existing file."""
+        if isinstance(n_action_steps, np.integer) and n_action_steps.dtype.kind in ("i", "u"):
+            n_action_steps = int(n_action_steps)
+        if type(n_action_steps) is not int or n_action_steps <= 0:
+            raise ValueError(f"n_action_steps must be a positive integer, got {n_action_steps!r}")
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
@@ -71,7 +76,13 @@ class Evaluation:
             "n_action_steps": n_action_steps,
             "n_episodes": len(self.episodes),
         }
+        payload["result_sha256"] = result_checksum(payload)
         destination.write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def result_checksum(result: dict[str, Any]) -> str:
+    payload = {key: value for key, value in result.items() if key != "result_sha256"}
+    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:

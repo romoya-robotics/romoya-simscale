@@ -14,6 +14,7 @@ import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.envs.launcher import add_simulation_args, launch_app
+from simscale.evaluation.files import read_text
 from simscale.rendering.settings import add_camera_resolution_args
 
 
@@ -84,8 +85,8 @@ def main() -> int:
     from simscale.configs import resolve_device
 
     args.device = resolve_device(args.task, "evaluation", args.device)
-    policy_config = json.loads(args.policy_config.read_text()) if args.policy_config else {}
-    task_overrides = json.loads(args.task_overrides.read_text()) if args.task_overrides else {}
+    policy_config = json.loads(read_text(args.policy_config)) if args.policy_config else {}
+    task_overrides = json.loads(read_text(args.task_overrides)) if args.task_overrides else {}
     if not isinstance(policy_config, dict) or not isinstance(task_overrides, dict):
         raise TypeError("Policy config and task overrides must be JSON objects")
     session = launch_app(args)
@@ -122,7 +123,7 @@ def main() -> int:
         policy = None
         recorder = None
         try:
-            policy = _factory(args.policy)(env=env, assets=assets, config=policy_config)
+            policy = _factory(args.policy)(env=env, assets=assets.copy(), config=policy_config.copy())
             act = policy.act if hasattr(policy, "act") else policy
             if not callable(act):
                 raise TypeError("Policy factory must return a callable or an object with act(observations)")
@@ -167,8 +168,7 @@ def main() -> int:
             model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
             if model_path is not None and not isinstance(model_path, str):
                 raise TypeError("model_path or checkpoint in policy config must be a string")
-            n_action_steps = int(getattr(policy, "n_action_steps",
-                                         policy_config.get("n_action_steps", 1)))
+            n_action_steps = getattr(policy, "n_action_steps", policy_config.get("n_action_steps", 1))
             result.save(
                 args.output, assets_instance_paths=assets, model_path=model_path,
                 timeout_steps=args.timeout_steps, n_action_steps=n_action_steps,

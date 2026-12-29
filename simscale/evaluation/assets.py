@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
+import os
 from pathlib import Path
 import re
 from typing import Mapping
+
+from simscale.utils.assets import USD_EXTENSIONS
 
 
 def task_roles(task: str) -> dict[str, str]:
@@ -36,13 +39,16 @@ class AssetSelection:
 def _instances(directory: Path) -> list[Path]:
     if not directory.is_dir():
         raise FileNotFoundError(f"Asset category is missing: {directory}")
-    instances = sorted(
-        path for path in directory.iterdir()
-        if path.is_dir() and (path / "asset_size.json").is_file() and any(path.glob("*.usd"))
-    )
+    instances: list[Path] = []
+    for path in directory.iterdir():
+        if not path.is_dir() or not (path / "asset_size.json").is_file():
+            continue
+        with os.scandir(path) as entries:
+            if any(Path(entry.name).suffix.lower() in USD_EXTENSIONS and entry.is_file() for entry in entries):
+                instances.append(path)
     if not instances:
         raise ValueError(f"No USD asset instances with asset_size.json in {directory}")
-    return instances
+    return sorted(instances)
 
 
 def _index(path: Path) -> str:
