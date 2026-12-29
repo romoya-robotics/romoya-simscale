@@ -163,3 +163,89 @@ def test_failed_rollback_prevents_retry(tmp_path: Path) -> None:
             handler.close()
     assert closed.value is failure.value
     handler.close()
+
+
+@pytest.mark.parametrize("finish", [False, True])
+def test_resume_after_failed_final_flush(tmp_path: Path, finish: bool) -> None:
+    path = tmp_path / "episodes.hdf5"
+    handler = StreamingHDF5DatasetFileHandler()
+    handler.create(str(path))
+    chunk = _episode(1)
+    chunk.data = {
+        "actions": torch.tensor([1]),
+        "processed_actions": torch.tensor([1]),
+        "initial_state": {"joints": torch.tensor([0])},
+        "states": {"joints": torch.tensor([10])},
+    }
+    final = _episode(2)
+    final.success = False
+    try:
+        errors = [None, OSError("flush failed"), None]
+        with patch.object(handler, "flush", side_effect=errors):
+            handler.write_episode(chunk, StreamWriteMode.APPEND)
+            with pytest.raises(OSError, match="flush failed"):
+                handler.write_episode(final, StreamWriteMode.LAST)
+        if finish:
+            handler.write_episode(EpisodeData(), StreamWriteMode.LAST)
+            assert handler.demo_count == 1
+    finally:
+        handler.close()
+
+    resumed = StreamingHDF5DatasetFileHandler(resume=True)
+    try:
+        resumed.create(str(path))
+        assert resumed.demo_count == int(finish)
+        resumed.write_episode(_episode(3), StreamWriteMode.LAST)
+    finally:
+        resumed.close()
+
+    with h5py.File(path, "r") as file:
+        data = file["data"]
+        assert data.attrs["total"] == 1 + int(finish)
+        assert data[f"demo_{int(finish)}/actions"][:].tolist() == [3]
+        prior = (
+            "data/demo_0"
+            if finish
+            else "_resume_quarantine/demo_0.interrupted"
+        )
+        assert file[prior]["actions"][:].tolist() == [1]
+
+
+def test_empty_last_finishes_only_an_open_episode(tmp_path: Path) -> None:
+    path = tmp_path / "episodes.hdf5"
+    handler = StreamingHDF5DatasetFileHandler()
+    handler.create(str(path))
+    final = EpisodeData()
+    final.success = False
+    try:
+        handler.write_episode(_episode(1, 2), StreamWriteMode.APPEND)
+        handler.write_episode(final, StreamWriteMode.LAST)
+        handler.write_episode(EpisodeData(), StreamWriteMode.LAST)
+        handler.write_episode(_episode(3), StreamWriteMode.LAST)
+        assert handler.demo_count == 2
+    finally:
+        handler.close()
+
+    with h5py.File(path, "r") as file:
+        data = file["data"]
+        assert data["demo_0/actions"][:].tolist() == [1, 2]
+        assert not data["demo_0"].attrs["success"]
+        assert data["demo_1/actions"][:].tolist() == [3]
+        assert data.attrs["total"] == 3
+
+
+def test_snapshot_failure_allows_retry(tmp_path: Path) -> None:
+    path = tmp_path / "episodes.hdf5"
+    handler = StreamingHDF5DatasetFileHandler()
+    handler.create(str(path))
+    invalid = EpisodeData()
+    invalid.data = {"actions": [torch.tensor([1]), torch.tensor([2, 3])]}
+    try:
+        with pytest.raises(RuntimeError, match="stack"):
+            handler.write_episode(invalid, StreamWriteMode.APPEND)
+        handler.write_episode(_episode(4), StreamWriteMode.LAST)
+    finally:
+        handler.close()
+
+    with h5py.File(path, "r") as file:
+        assert file["data/demo_0/actions"][:].tolist() == [4]
