@@ -439,6 +439,44 @@ class TestResume:
         self.job.assert_called_once()
         assert not self.result.exists()
 
+    @mark.parametrize("source", [
+        "asset", "checkpoint", "model_path", "file", "policy_config",
+    ])
+    def test_enclosing_directory_swap(self, source: str) -> None:
+        dataset = self.out / "assets"
+        folder = self.out / "release"
+        weights = folder / "current/weights"
+        weights.mkdir(parents=True)
+        config = self.out / "policy.json"
+        tracked = weights / "model.bin"
+        if source == "asset":
+            folder = dataset
+            tracked = self.asset / "pot.usd"
+        elif source == "policy_config":
+            config = tracked = folder / "current/policy.json"
+        elif source == "file":
+            config.write_text(json.dumps({"checkpoint": str(tracked)}))
+        else:
+            config.write_text(json.dumps({source: str(weights)}))
+        tracked.write_text('{"version": 1}')
+
+        def swap() -> None:
+            original = folder.rename(self.out / "original")
+            tracked.parent.mkdir(parents=True)
+            tracked.write_text('{"version": 2}')
+            folder.rename(self.out / "replacement")
+            original.rename(folder)
+
+        self.job.edit = swap
+        args = [f"--assets-root={dataset / 'objects'}"]
+        if config.exists():
+            args.append(f"--policy-config={config}")
+        with raises(ValueError, match="changed during this run"):
+            _run(self.out, [self.pair], *args)
+        self.job.assert_called_once()
+        assert not self.result.exists()
+        assert not (self.out / "evaluation_summary.json").exists()
+
     def test_unchanged_pair_can_be_reused(self) -> None:
         mesh = self.asset / "object.usd"
         mesh.write_bytes(b"original")
