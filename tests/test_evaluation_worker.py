@@ -1,4 +1,3 @@
-import json
 import runpy
 import sys
 from argparse import ArgumentParser
@@ -19,18 +18,13 @@ def _simulation_args(parser: ArgumentParser) -> None:
     [(0, 1, 1), (True, 1, 1), (1.0, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2)],
 )
 def test_invalid_count_stops_rollout(
-    tmp_path: Path,
-    initial: object,
-    after_act: int,
-    after_reset: int,
+    tmp_path: Path, initial: object, after_act: int, after_reset: int
 ) -> None:
-    launcher = Mock(add_simulation_args=_simulation_args)
     environment = Mock()
     environment.reset.return_value = ({}, {})
     environment.step.return_value = ({}, 0, [True], [False], {})
     environment.cfg._image_downsample_factor = 1
     tasks = Mock(create_task_environment=Mock(return_value=environment))
-    policy = Mock(n_action_steps=initial)
 
     def act(_observations: object) -> None:
         policy.n_action_steps = after_act
@@ -38,21 +32,19 @@ def test_invalid_count_stops_rollout(
     def reset(_slot: int) -> None:
         policy.n_action_steps = after_reset
 
-    policy.act.side_effect = act
-    policy.on_episode_end.side_effect = reset
+    policy = Mock(n_action_steps=initial, act=act, on_episode_end=reset)
     config = tmp_path / "policy.json"
-    config.write_text(json.dumps({"n_action_steps": 1}))
+    config.write_text('{"n_action_steps": 1}')
     output = tmp_path / "result.json"
     modules = {
-        "simscale.envs.launcher": launcher,
+        "simscale.envs.launcher": Mock(add_simulation_args=_simulation_args),
         "torch": Mock(no_grad=nullcontext),
         "simscale.evaluation.observations": Mock(),
         "simscale.utils.task_creation": tasks,
-        "example_policy": Mock(create=Mock(return_value=policy)),
+        "example": Mock(create=Mock(return_value=policy)),
     }
     argv = [
-        "worker", "--task=PutPotOnCooktop-v0",
-        "--policy=example_policy:create",
+        "worker", "--task=PutPotOnCooktop-v0", "--policy=example:create",
         f"--policy-config={config}", f"--asset=pot={tmp_path}",
         f"--output={output}", "--seed=17", "--num-envs=1",
         "--episodes=2", "--device=cpu",
@@ -69,9 +61,6 @@ def test_invalid_count_stops_rollout(
     policy.close.assert_called_once()
     if after_act == after_reset == 1:
         environment.reset.assert_not_called()
-    if after_reset == 2:
-        environment.step.assert_called_once()
-    else:
-        environment.step.assert_not_called()
+    assert environment.step.call_count == (1 if after_reset == 2 else 0)
     environment.close.assert_called_once()
     assert not output.exists()

@@ -22,6 +22,8 @@ from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation, result_checksum
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
 
+ROOT = Path(cli.__file__).resolve().parents[2]
+WORKER = ROOT / "simscale/evaluation/worker.py"
 DURATIONS = (np.timedelta64(2, "ns"), np.timedelta64(2, "s"))
 EXTEND = "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)"
 
@@ -66,10 +68,9 @@ class TestResume:
             self.job.written(output)
             return Mock(returncode=0)
 
-        def worker_path(command: list[str], **_kwargs: object) -> int:
+        def worker_path(command: list[str], **_kwargs: object) -> None:
             report = Path(command[2].partition("=")[2])
-            report.write_bytes(json.dumps(sys.path).encode())
-            return 0
+            report.write_text(json.dumps(sys.path))
 
         monkeypatch.setattr(cli.subprocess, "check_call", worker_path)
         monkeypatch.setattr(cli.subprocess, "run", finish)
@@ -329,9 +330,7 @@ class TestResume:
         policy = self.out / "simscale/evaluation/test_policy.py"
         policy.parent.mkdir(parents=True)
         policy.write_text("gain = 1")
-        source = Path(cli.__file__).resolve().parents[2]
-        worker = source / "simscale/evaluation/worker.py"
-        copyfile(worker, policy.with_name("worker.py"))
+        copyfile(WORKER, policy.with_name("worker.py"))
         monkeypatch.setattr(cli.subprocess, "check_call", check_call)
         with patch.object(cli, "__file__", str(launcher)):
             assert _run(self.out, [self.pair]) == 0
@@ -345,14 +344,30 @@ class TestResume:
     def test_missing_policy(self) -> None:
         self.reject([self.pair], "missing.module", "--policy=missing.module:p")
 
-    @mark.parametrize("init", ["", '"""Package __path__ documentation."""'])
-    def test_shadowed_policy(self, init: str) -> None:
+    @mark.parametrize("model", [None, 3, "", ":Class", "team:", "team:a:b"])
+    def test_invalid_yam_model(self, model: object) -> None:
+        cfg = self.out / "policy.json"
+        cfg.write_text(json.dumps({} if model is None else {"model": model}))
+        yam = "--policy=simscale.evaluation.yam_policy_wrapper:create_policy"
+        self.reject([self.pair], "MODULE:CLASS", yam, f"--policy-config={cfg}")
+
+    @mark.parametrize("init", ["", '"""__path__ documentation."""', EXTEND])
+    @mark.parametrize("bytecode", [False, True])
+    def test_package_search(self, init: str, bytecode: bool) -> None:
         for root in (self.out, self.out / "back"):
             (root / "team").mkdir(parents=True)
             (root / "team/__init__.py").write_text(init)
         (self.out / "back/team/policy.py").touch()
         sys.path.append(str(self.out / "back"))
-        self.reject([self.pair], "team.policy", "--policy=team.policy:p")
+        if bytecode:
+            src = self.out / "team/__init__.py"
+            pyc.compile(str(src), str(src.with_suffix(".pyc")), doraise=True)
+            src.unlink()
+        policy = "--policy=team.policy:p"
+        if init == EXTEND:
+            assert _run(self.out, [self.pair], policy) == 0
+        else:
+            self.reject([self.pair], "team.policy", policy)
 
     @mark.parametrize("model", ["local://pot/v1", "vendor:revision"])
     def test_custom_model_id(self, model: str) -> None:
@@ -381,11 +396,9 @@ class TestResume:
         assert "pair1" in preview and "device=7" not in preview
         self.job.assert_not_called()
         assert _run(self.out, pairs, *flags) == 0
-        devices = [
-            call.kwargs["env"]["CUDA_VISIBLE_DEVICES"]
-            for call in self.job.call_args_list
-        ]
-        assert len(devices) == 3 and set(devices) == {"4", "7"}
+        envs = [call.kwargs["env"] for call in self.job.call_args_list]
+        assert len(envs) == 3
+        assert {e["CUDA_VISIBLE_DEVICES"] for e in envs} == {"4", "7"}
 
     @mark.parametrize("field,wrong", [
         ("n_episodes", 2), ("timeout_steps", 1),
@@ -784,8 +797,7 @@ def test_cli_detects_worker_policy_edit(
     copyfile(cli.__file__, launcher)
     worker = tmp_path / "simscale/evaluation/worker.py"
     worker.parent.mkdir(parents=True)
-    source = Path(cli.__file__).resolve().parents[2]
-    copyfile(source / "simscale/evaluation/worker.py", worker)
+    copyfile(WORKER, worker)
     directory = tmp_path / "policies" if ignore_env else worker.parent
     directory.mkdir(exist_ok=True)
     policy = directory / "local_policy.py"
@@ -794,17 +806,17 @@ def test_cli_detects_worker_policy_edit(
     (asset / "asset_size.json").write_text("{}")
     (asset / "001.usd").touch()
     (tmp_path / "simscale/__init__.py").write_text(
-        f"import sys\n__path__ = [{str(source / 'simscale')!r}]\n"
+        f"import sys\n__path__ = [{str(ROOT / 'simscale')!r}]\n"
         f"if sys.argv[0] == {str(worker)!r}:\n"
         "    import local_policy\n    raise SystemExit(1)\n"
     )
-    paths = (directory,) if ignore_env else (tmp_path, source)
     condition = {
         "args": "'PutPotOnCooktop-v0' in sys.argv and sys.argv[-1] == 'cpu'",
         "safe-path": "not sys.flags.safe_path",
         "worker-script": "sys.argv[0].endswith('worker.py')",
         "device": "os.environ.get('CUDA_VISIBLE_DEVICES') == '4'",
     }.get(startup or "")
+    paths = (directory,) if ignore_env else (tmp_path, ROOT)
     if condition:
         paths = (tmp_path,)
     site = paths[0] / "sitecustomize.py"
@@ -824,15 +836,12 @@ def test_cli_detects_worker_policy_edit(
             f"import atexit\natexit.register(print, {startup!r})\n"
         )
     encoding = "utf-16-le" if ignore_env else "utf-8"
-    env = dict(
-        environ,
-        PYTHONPATH=pathsep.join(map(str, paths)),
-        PYTHONIOENCODING=encoding,
-    )
-    for key in (
-        "CUDA_VISIBLE_DEVICES", "PYTHONSAFEPATH", "PYTHONPYCACHEPREFIX",
-    ):
-        env.pop(key, None)
+    env = environ.copy()
+    env["PYTHONPATH"] = pathsep.join(map(str, paths))
+    env["PYTHONIOENCODING"] = encoding
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env.pop("PYTHONSAFEPATH", None)
+    env.pop("PYTHONPYCACHEPREFIX", None)
     entry = ["-m", "scripts.eval.evaluate"] if module else [str(launcher)]
     device = "4" if startup == "device" else "cpu"
     command = [
