@@ -111,6 +111,7 @@ def copy_source_metadata(source_file, destination, *, asset_paths=None) -> None:
         for name, value in source["data"].attrs.items():
             if name not in destination.attrs:
                 destination.attrs[name] = value
+    destination.file.flush()
 
 
 def copy_dataset_metadata(input_file: str, output_file: str, *, asset_paths=None):
