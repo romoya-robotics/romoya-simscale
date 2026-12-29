@@ -59,6 +59,10 @@ class TestResume:
             self.job.written(output)
             return Mock(returncode=0)
 
+        def worker_path(*_args: object, **_kwargs: object) -> bytes:
+            return json.dumps(sys.path).encode()
+
+        monkeypatch.setattr(cli.subprocess, "check_output", worker_path)
         monkeypatch.setattr(cli.subprocess, "run", finish)
 
     def reject(self, pairs: list[Pair], error: str, *args: str) -> None:
@@ -472,24 +476,40 @@ class TestResume:
 
 
 @mark.parametrize("module", [True, False])
-def test_cli_detects_worker_policy_edit(tmp_path: Path, module: bool) -> None:
+@mark.parametrize("ignore_env", [True, False])
+def test_cli_detects_worker_policy_edit(
+    tmp_path: Path, module: bool, ignore_env: bool
+) -> None:
     launcher = tmp_path / "scripts/eval/evaluate.py"
     launcher.parent.mkdir(parents=True)
     copyfile(cli.__file__, launcher)
     worker = tmp_path / "simscale/evaluation/worker.py"
     worker.parent.mkdir(parents=True)
     worker.write_text("import local_policy\nraise SystemExit(1)\n")
-    policy = worker.with_name("local_policy.py")
+    directory = tmp_path / "policies" if ignore_env else worker.parent
+    directory.mkdir(exist_ok=True)
+    policy = directory / "local_policy.py"
     asset = tmp_path / "objects/Pot/001"
     asset.mkdir(parents=True)
     (asset / "asset_size.json").write_text("{}")
     (asset / "001.usd").touch()
     source = Path(cli.__file__).resolve().parents[2]
-    env = dict(environ, PYTHONPATH=pathsep.join(map(str, (tmp_path, source))))
+    if ignore_env:
+        (tmp_path / "simscale/__init__.py").write_text(
+            f"__path__ = [{str(source / 'simscale')!r}]"
+        )
+    paths = (directory,) if ignore_env else (tmp_path, source)
+    encoding = "utf-16-le" if ignore_env else "utf-8"
+    env = dict(
+        environ,
+        PYTHONPATH=pathsep.join(map(str, paths)),
+        PYTHONIOENCODING=encoding,
+    )
     env.pop("PYTHONSAFEPATH", None)
     entry = ["-m", "scripts.eval.evaluate"] if module else [str(launcher)]
     command = [
         sys.executable,
+        *(["-E"] if ignore_env else []),
         *entry,
         "--task=PutPotOnCooktop-v0",
         "--policy=local_policy:create",
@@ -500,6 +520,8 @@ def test_cli_detects_worker_policy_edit(tmp_path: Path, module: bool) -> None:
         "--resume",
     ]
     for gain, message in [(1, "failed on cpu"), (2, "different run settings")]:
-        policy.write_text(f"gain = {gain}")
+        policy.write_text(f"print('loaded gain {gain}')")
         result = run(command, cwd=tmp_path, env=env, capture_output=True)
         assert result.returncode != 0 and message in result.stderr.decode()
+        log = tmp_path / "out/001/worker.log"
+        assert "loaded gain 1" in log.read_text(encoding=encoding)
