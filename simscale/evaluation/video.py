@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -47,7 +48,7 @@ class EpisodeVideoRecorder:
         """Finalized video paths from this recorder instance."""
         return tuple(self._saved)
 
-    def record(self, observations) -> None:
+    def record(self, observations: Mapping[str, Any]) -> None:
         """Append one RGB frame for each slot that still has episodes to record."""
         import av
 
