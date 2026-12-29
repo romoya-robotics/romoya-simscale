@@ -41,3 +41,23 @@ def test_shared_boundary_order(grasp: int, count: int) -> None:
         arm = "left" if count == 260 else "right"
         with pytest.raises(ValueError, match=arm):
             manual_signals(arms, marks, torch.arange(count))
+
+
+@pytest.mark.parametrize("arm, index", [("right", 2), ("left", 7)])
+@pytest.mark.parametrize("frame", [418, 419, 421, 422])
+def test_source_start_leaves_room(arm: str, index: int, frame: int) -> None:
+    frames = [*range(100, 100 + index), 423, 425, 427, 429]
+    marks = {str(i): value for i, value in enumerate(frames)}
+    tasks = [
+        Task(subtask_term_signal=name, subtask_term_offset_range=(0, 0))
+        for name in marks
+    ]
+    tasks[index].source_start_signal = "motion"
+    tasks[index].source_start_signal_offset_steps = 15
+    marks["motion"] = frame
+    steps = torch.arange(437)
+    if frame == 418:
+        assert manual_signals({arm: tasks}, marks, steps)["motion"][frame]
+    else:
+        with pytest.raises(ValueError, match="motion"):
+            manual_signals({arm: tasks}, marks, steps)
