@@ -501,9 +501,18 @@ class TestResume:
 
 
 @mark.parametrize("module", [True, False])
-@mark.parametrize("ignore_env", [True, False])
+@mark.parametrize(
+    ("ignore_env", "shutdown"),
+    [
+        (True, None),
+        (False, None),
+        (True, '{"event":"shutdown"}'),
+        (True, '["log"]'),
+        (False, "done"),
+    ],
+)
 def test_cli_detects_worker_policy_edit(
-    tmp_path: Path, module: bool, ignore_env: bool
+    tmp_path: Path, module: bool, ignore_env: bool, shutdown: str | None
 ) -> None:
     launcher = tmp_path / "scripts/eval/evaluate.py"
     launcher.parent.mkdir(parents=True)
@@ -524,6 +533,10 @@ def test_cli_detects_worker_policy_edit(
             f"__path__ = [{str(source / 'simscale')!r}]"
         )
     paths = (directory,) if ignore_env else (tmp_path, source)
+    if shutdown is not None:
+        (paths[0] / "sitecustomize.py").write_text(
+            f"import atexit\natexit.register(print, {shutdown!r})\n"
+        )
     encoding = "utf-16-le" if ignore_env else "utf-8"
     env = dict(
         environ,
