@@ -1,10 +1,15 @@
-"""Portable HDF5 asset references shared by recording, generation and replay."""
+"""HDF5 episode metadata and portable asset references."""
 
 import json
 import os
 import re
 
 import h5py
+
+
+def is_finalized_success(episode: h5py.Group) -> bool:
+    """A streamed chunk can already carry a success flag before the final write."""
+    return "_in_progress" not in episode.attrs and bool(episode.attrs.get("success", False))
 
 
 def _portable_asset_path(recorded_path: str) -> str:

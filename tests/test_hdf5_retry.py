@@ -1,19 +1,30 @@
 import gc
 import weakref
+from contextlib import closing
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import patch
+from threading import Thread
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from isaaclab.envs.mdp.recorders import ActionStateRecorderManagerCfg
+from isaaclab.managers import DatasetExportMode
 from isaaclab.utils.datasets import EpisodeData
 
 from simscale.utils.recorders import (
     StreamingHDF5DatasetFileHandler,
+    StreamingRecorderManager,
     StreamWriteMode,
 )
 
 h5py = import_module("h5py")
+
+
+def _open(path: Path, resume: bool = False) -> StreamingHDF5DatasetFileHandler:
+    handler = StreamingHDF5DatasetFileHandler(resume=resume)
+    handler.create(str(path))
+    return handler
 
 
 def _episode(*steps: int) -> EpisodeData:
@@ -28,8 +39,7 @@ def _episode(*steps: int) -> EpisodeData:
 @pytest.mark.parametrize("streamed", [False, True])
 def test_retry_after_flush_error(tmp_path: Path, streamed: bool) -> None:
     path = tmp_path / "episodes.hdf5"
-    handler = StreamingHDF5DatasetFileHandler()
-    handler.create(str(path))
+    handler = _open(path)
     flush = handler.flush
     fail_on = 2 if streamed else 1
 
@@ -40,7 +50,7 @@ def test_retry_after_flush_error(tmp_path: Path, streamed: bool) -> None:
         if fail_on == 0:
             raise OSError("flush failed")
 
-    try:
+    with closing(handler):
         handler.write_episode(_episode(9), StreamWriteMode.LAST)
         final = _episode(1, 2)
         final.seed = 7
@@ -61,8 +71,6 @@ def test_retry_after_flush_error(tmp_path: Path, streamed: bool) -> None:
             else:
                 assert "demo_1" not in data
         handler.write_episode(final, StreamWriteMode.LAST)
-    finally:
-        handler.close()
 
     with h5py.File(path, "r") as file:
         data = file["data"]
@@ -84,8 +92,7 @@ def test_failed_append_blocks_finalization(
     tmp_path: Path, empty: bool
 ) -> None:
     path = tmp_path / "episodes.hdf5"
-    handler = StreamingHDF5DatasetFileHandler()
-    handler.create(str(path))
+    handler = _open(path)
     error = OSError("append failed")
     final = EpisodeData() if empty else _episode(3)
     try:
@@ -111,9 +118,7 @@ def test_retry_can_include_new_steps_and_drop_failed_fields(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "episodes.hdf5"
-    handler = StreamingHDF5DatasetFileHandler()
-    handler.create(str(path))
-    try:
+    with closing(_open(path)) as handler:
         handler.write_episode(_episode(1), StreamWriteMode.APPEND)
         invalid = _episode(2)
         invalid.data = {
@@ -126,8 +131,6 @@ def test_retry_can_include_new_steps_and_drop_failed_fields(
         with pytest.raises(TypeError, match="broadcast"):
             handler.write_episode(invalid, StreamWriteMode.LAST)
         handler.write_episode(_episode(2, 3), StreamWriteMode.LAST)
-    finally:
-        handler.close()
 
     with h5py.File(path, "r") as file:
         demo = file["data/demo_0"]
@@ -139,8 +142,7 @@ def test_retry_can_include_new_steps_and_drop_failed_fields(
 
 def test_failed_rollback_prevents_retry(tmp_path: Path) -> None:
     path = tmp_path / "episodes.hdf5"
-    handler = StreamingHDF5DatasetFileHandler()
-    handler.create(str(path))
+    handler = _open(path)
     errors = [OSError("write failed"), OSError("rollback failed")]
     try:
         with (
@@ -166,10 +168,9 @@ def test_failed_rollback_prevents_retry(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("finish", [False, True])
-def test_resume_after_failed_final_flush(tmp_path: Path, finish: bool) -> None:
+@pytest.mark.parametrize("fail_on", [2, 3])
+def test_stream_resume(tmp_path: Path, finish: bool, fail_on: int) -> None:
     path = tmp_path / "episodes.hdf5"
-    handler = StreamingHDF5DatasetFileHandler()
-    handler.create(str(path))
     chunk = _episode(1)
     chunk.data = {
         "actions": torch.tensor([1]),
@@ -179,8 +180,8 @@ def test_resume_after_failed_final_flush(tmp_path: Path, finish: bool) -> None:
     }
     final = _episode(2)
     final.success = False
-    try:
-        errors = [None, OSError("flush failed"), None]
+    with closing(_open(path)) as handler:
+        errors = [None] * (fail_on - 1) + [OSError("flush failed"), None]
         with patch.object(handler, "flush", side_effect=errors):
             handler.write_episode(chunk, StreamWriteMode.APPEND)
             with pytest.raises(OSError, match="flush failed"):
@@ -188,43 +189,30 @@ def test_resume_after_failed_final_flush(tmp_path: Path, finish: bool) -> None:
         if finish:
             handler.write_episode(EpisodeData(), StreamWriteMode.LAST)
             assert handler.demo_count == 1
-    finally:
-        handler.close()
 
-    resumed = StreamingHDF5DatasetFileHandler(resume=True)
-    try:
-        resumed.create(str(path))
+    with closing(_open(path, resume=True)) as resumed:
         assert resumed.demo_count == int(finish)
         resumed.write_episode(_episode(3), StreamWriteMode.LAST)
-    finally:
-        resumed.close()
 
     with h5py.File(path, "r") as file:
         data = file["data"]
         assert data.attrs["total"] == 1 + int(finish)
         assert data[f"demo_{int(finish)}/actions"][:].tolist() == [3]
-        prior = (
-            "data/demo_0"
-            if finish
-            else "_resume_quarantine/demo_0.interrupted"
-        )
-        assert file[prior]["actions"][:].tolist() == [1]
+        old = "_resume_quarantine/demo_0.interrupted"
+        demo = file["data/demo_0" if finish else old]
+        assert demo["actions"][:].tolist() == [1]
 
 
 def test_empty_last_finishes_only_an_open_episode(tmp_path: Path) -> None:
     path = tmp_path / "episodes.hdf5"
-    handler = StreamingHDF5DatasetFileHandler()
-    handler.create(str(path))
     final = EpisodeData()
     final.success = False
-    try:
+    with closing(_open(path)) as handler:
         handler.write_episode(_episode(1, 2), StreamWriteMode.APPEND)
         handler.write_episode(final, StreamWriteMode.LAST)
         handler.write_episode(EpisodeData(), StreamWriteMode.LAST)
         handler.write_episode(_episode(3), StreamWriteMode.LAST)
         assert handler.demo_count == 2
-    finally:
-        handler.close()
 
     with h5py.File(path, "r") as file:
         data = file["data"]
@@ -236,16 +224,57 @@ def test_empty_last_finishes_only_an_open_episode(tmp_path: Path) -> None:
 
 def test_snapshot_failure_allows_retry(tmp_path: Path) -> None:
     path = tmp_path / "episodes.hdf5"
-    handler = StreamingHDF5DatasetFileHandler()
-    handler.create(str(path))
     invalid = EpisodeData()
     invalid.data = {"actions": [torch.tensor([1]), torch.tensor([2, 3])]}
-    try:
+    with closing(_open(path)) as handler:
         with pytest.raises(RuntimeError, match="stack"):
             handler.write_episode(invalid, StreamWriteMode.APPEND)
         handler.write_episode(_episode(4), StreamWriteMode.LAST)
-    finally:
-        handler.close()
 
     with h5py.File(path, "r") as file:
         assert file["data/demo_0/actions"][:].tolist() == [4]
+
+
+@pytest.mark.parametrize("count,filtered", [(1, False), (2, False), (1, True)])
+def test_manager_keeps_episodes_separate(
+    tmp_path: Path, count: int, filtered: bool
+) -> None:
+    cfg = ActionStateRecorderManagerCfg()
+    cfg.dataset_export_dir_path = str(tmp_path)
+    if filtered:
+        cfg.dataset_export_mode = DatasetExportMode.EXPORT_SUCCEEDED_ONLY
+    env = Mock(num_envs=count)
+    env.cfg = Mock(seed=42, env_name="test", _resume_hdf5_recording=False)
+    env.action_manager.action = torch.arange(count)
+    env.obs_buf = {"policy": torch.arange(count)}
+    with closing(StreamingRecorderManager(cfg, env)) as manager:
+        manager.flush_steps = 1
+        manager.record_pre_step()
+        streamed = count == 1 and not filtered
+        assert manager.get_episode(0).is_empty() == streamed
+        if filtered:
+            manager.export_episodes()
+        else:
+            manager.reset()
+        manager.record_pre_step()
+        for i in range(count):
+            manager.get_episode(i).success = True
+        manager.export_episodes()
+        assert manager.exported_successful_episode_count == count
+
+    with h5py.File(tmp_path / "dataset.hdf5", "r") as file:
+        assert file["data"].attrs["total"] == count
+        rows = [d["actions"][:].tolist() for d in file["data"].values()]
+        assert rows == [[i] for i in range(count)]
+
+
+def test_failed_worker_start_does_not_queue_a_save(tmp_path: Path) -> None:
+    with closing(_open(tmp_path / "episodes.hdf5")) as handler:
+        error = RuntimeError("thread unavailable")
+        with (
+            patch.object(Thread, "start", side_effect=error),
+            pytest.raises(RuntimeError, match="thread unavailable"),
+        ):
+            handler.write_episode(_episode(1), StreamWriteMode.LAST)
+        handler.write_episode(_episode(1), StreamWriteMode.LAST)
+        assert handler.demo_count == 1

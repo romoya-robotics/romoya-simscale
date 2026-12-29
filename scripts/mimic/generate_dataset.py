@@ -41,7 +41,7 @@ from pathlib import Path
 import h5py
 
 from simscale.configs.profile import load_task_profile
-from simscale.datasets.metadata import copy_source_metadata
+from simscale.datasets.metadata import copy_source_metadata, is_finalized_success
 from simscale.envs.launcher import add_simulation_args, launch_app
 from simscale.rendering.settings import add_camera_resolution_args
 
@@ -252,7 +252,7 @@ def _existing_hdf5_episode_count(file_path: str) -> int:
                 num_samples = int(episode.attrs.get("num_samples", -1))
                 complete = (
                     num_samples > 0
-                    and bool(episode.attrs.get("success", False))
+                    and is_finalized_success(episode)
                     and "initial_state" in episode
                     and "states" in episode
                     and "actions" in episode

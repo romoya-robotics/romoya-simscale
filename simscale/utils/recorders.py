@@ -22,6 +22,7 @@ from isaaclab.managers import RecorderManager, RecorderTerm, RecorderTermCfg, Da
 from isaaclab.envs import ManagerBasedEnv
 from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManagerCfg
 
+from simscale.datasets.metadata import is_finalized_success
 from simscale.robot.spec import get_robot
 from simscale.utils.video_tools import find_working_video_tools, working_video_tools_on_path
 from simscale.utils.frame_buffer import DiskFrameBuffer
@@ -112,7 +113,7 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 or processed_actions is None
                 or int(actions.shape[0]) != num_samples
                 or int(processed_actions.shape[0]) != num_samples
-                or not bool(episode.attrs.get("success", False))
+                or not is_finalized_success(episode)
                 or "initial_state" not in episode
                 or "states" not in episode
                 or (
@@ -158,8 +159,15 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
         """Serializes episode writes onto a single background thread to keep HDF5 access ordered."""
 
         def __init__(self, file_handler: "StreamingHDF5DatasetFileHandler") -> None:
+            """Initialize the writer with a single-worker executor bound to ``file_handler``.
+
+            Args:
+                file_handler (StreamingHDF5DatasetFileHandler): Owning handler whose chunking and
+                    compression settings the writes use.
+            """
             self.executor = ThreadPoolExecutor(max_workers=1)
             self.file_handler = file_handler
+            self._started = False
             self._terminal_error: BaseException | None = None
 
         def _raise_if_failed(self) -> None:
@@ -169,20 +177,31 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 ) from self._terminal_error
 
         def write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
+            """Submit an episode write with an independently owned, compact data snapshot.
+
+            Start the worker before queuing data because a failed thread start leaves its task queued.
+
+            Args:
+                episode (EpisodeData): Episode data to append.
+                write_mode (StreamWriteMode): LAST blocks for the result (final chunk); APPEND
+                    returns after submitting the chunk.
+            """
             self._raise_if_failed()
             episode_copy = copy.copy(episode)
             episode_copy.data = _copy_episode_data_for_writer(episode.data)
+            if not self._started:
+                self.executor.submit(self._raise_if_failed).result()
+                self._started = True
             future = self.executor.submit(self._do_write_episode, episode_copy, write_mode)
             if write_mode == StreamWriteMode.LAST:
                 future.result()
 
         def _do_write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
             self._raise_if_failed()
-            if episode.is_empty():
-                return
             handler = self.file_handler
             rollback = ExitStack()
             rollback.callback(handler.flush)
+            committing_demo = None
 
             def set_attribute(group: h5py.Group, key: str, value: int | bool) -> None:
                 attrs = group.attrs
@@ -192,37 +211,46 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                     rollback.callback(attrs.pop, key, None)
                 attrs[key] = value
 
-            def append(group: h5py.Group, key: str, value: dict | list | torch.Tensor) -> None:
+            def create_dataset_helper(group: h5py.Group, key: str, value: dict | list | torch.Tensor) -> None:
                 exists = key in group
                 if not exists:
                     rollback.callback(group.pop, key, None)
                 if isinstance(value, dict):
-                    child = group[key] if exists else group.create_group(key)
+                    if not exists:
+                        key_group = group.create_group(key)
+                    else:
+                        key_group = group[key]
                     for sub_key, sub_value in value.items():
-                        append(child, sub_key, sub_value)
-                    return
-
-                data = (torch.stack(value) if isinstance(value, list) else value).cpu().numpy()
-                if exists:
-                    dataset = group[key]
-                    start = dataset.shape[0]
-                    rollback.callback(dataset.resize, start, axis=0)
-                    dataset.resize(start + data.shape[0], axis=0)
-                    dataset[start:] = data
+                        create_dataset_helper(key_group, sub_key, sub_value)
                 else:
-                    group.create_dataset(
-                        key,
-                        data=data,
-                        maxshape=(None, *data.shape[1:]),
-                        chunks=(handler.chunks_length, *data.shape[1:]),
-                        compression=handler.compression,
-                    )
+                    if isinstance(value, list):
+                        data = torch.stack(value).cpu().numpy()
+                    else:
+                        data = value.cpu().numpy()
+                    if not exists:
+                        group.create_dataset(
+                            key,
+                            data=data,
+                            maxshape=(None, *data.shape[1:]),
+                            chunks=(self.file_handler.chunks_length, *data.shape[1:]),
+                            compression=self.file_handler.compression,
+                        )
+                    else:
+                        dataset = group[key]
+                        start = dataset.shape[0]
+                        rollback.callback(dataset.resize, start, axis=0)
+                        dataset.resize(start + data.shape[0], axis=0)
+                        dataset[start:] = data
 
             try:
                 data_group = handler._hdf5_data_group
                 name = f"demo_{handler._demo_count}"
-                append(data_group, name, episode.data)
+                if episode.is_empty() and (write_mode == StreamWriteMode.APPEND or name not in data_group):
+                    return
+                create_dataset_helper(data_group, name, episode.data)
                 demo = data_group[name]
+                if write_mode == StreamWriteMode.APPEND and "_in_progress" not in demo.attrs:
+                    set_attribute(demo, "_in_progress", True)
                 num_samples = len(demo.get("actions", ()))
                 set_attribute(demo, "num_samples", num_samples)
                 if episode.seed is not None:
@@ -231,9 +259,15 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                     set_attribute(demo, "success", episode.success)
                 if write_mode == StreamWriteMode.LAST:
                     set_attribute(data_group, "total", data_group.attrs["total"] + num_samples)
+                    if "_in_progress" in demo.attrs:
+                        handler.flush()
+                        committing_demo = demo
+                        del demo.attrs["_in_progress"]
                 handler.flush()
             except BaseException as error:
                 try:
+                    if committing_demo is not None:
+                        committing_demo.attrs["_in_progress"] = True
                     rollback.close()
                 except BaseException as rollback_error:
                     self._terminal_error = rollback_error
@@ -247,7 +281,7 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 handler._demo_count += 1
 
         def shutdown(self) -> None:
-            """Report background failures even when no final write was submitted."""
+            """Wait for all queued writes to finish and shut the executor down."""
             self.executor.shutdown(wait=True)
             if self._terminal_error is not None:
                 error, self._terminal_error = self._terminal_error, None
@@ -272,13 +306,24 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
         self._compression = compression
 
     def write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
-        """Queue APPEND asynchronously. LAST waits for all queued writes, even when empty.
+        """Append an episode to its demo group, updating sample counts and metadata.
 
-        A failed LAST can be retried after rollback. An APPEND or rollback failure
-        stops further writes and is reported again on close.
+        Each episode is stored under a ``demo_<index>`` group. On the finalizing
+        (StreamWriteMode.LAST) write, the global total-sample count and demo count are advanced.
+        APPEND returns after submission. LAST waits for queued writes.
+
+        An empty LAST finalizes pending chunks without creating an empty episode.
+        Snapshot errors occur before submission and leave the writer usable.
+        A failed LAST can be retried after rollback. A background APPEND failure
+        or a rollback failure blocks further writes and is reported on close.
         """
         self._raise_if_not_initialized()
         self._writer.write_episode(episode, write_mode)
+
+    def _discard_pending(self) -> None:
+        """Wait for queued appends before discarding a reset episode."""
+        self._writer.executor.submit(self._writer._raise_if_failed).result()
+        del self._hdf5_data_group[f"demo_{self._demo_count}"]
 
     def close(self) -> None:
         """Flush the background writer and close the underlying HDF5 file."""
@@ -291,9 +336,8 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
 class StreamingRecorderManager(RecorderManager):
     """Recorder manager that streams episodes to HDF5 in chunks instead of buffering whole episodes.
 
-    Installs the streaming HDF5 file handler and flushes each environment's buffered samples once
-    they reach ``flush_steps``. Supports the EXPORT_ALL, EXPORT_NONE, and EXPORT_SUCCEEDED_ONLY
-    export modes.
+    The writer has one open episode. Only single-environment EXPORT_ALL runs stream
+    partial chunks. Other runs buffer each episode until its final export.
     """
 
     def __init__(self, cfg: object, env: ManagerBasedEnv) -> None:
@@ -327,6 +371,7 @@ class StreamingRecorderManager(RecorderManager):
 
         self._env_steps_record = torch.zeros(self._env.num_envs)
         self._flush_steps = 100
+        self._has_pending_chunks = False
         self._compression = None
         if self._dataset_file_handler is not None:
             self._dataset_file_handler.chunks_length = self._flush_steps
@@ -360,6 +405,15 @@ class StreamingRecorderManager(RecorderManager):
         msg += super().__str__()
         return msg
 
+    def reset(self, env_ids: Sequence[int] | slice | None = None) -> dict[str, torch.Tensor]:
+        if self._has_pending_chunks:
+            selected = range(1)[env_ids] if isinstance(env_ids, slice) else env_ids
+            if selected is None or 0 in selected:
+                self._dataset_file_handler._discard_pending()
+                self._has_pending_chunks = False
+                self._env_steps_record.zero_()
+        return super().reset(env_ids)
+
     def start_episode(self) -> None:
         """Clear the recording buffers and capture the current scene before the first action."""
         env_ids = list(range(self._env.num_envs))
@@ -377,9 +431,7 @@ class StreamingRecorderManager(RecorderManager):
         """Export buffered episode data per environment, honoring the configured export mode.
 
         For EXPORT_SUCCEEDED_ONLY, failed episodes are discarded without writing. When called
-        from a step (``from_step=True``), only environments that have buffered at least
-        ``flush_steps`` samples are flushed (as an APPEND chunk); otherwise all selected
-        environments are finalized (LAST).
+        from a step, only a single EXPORT_ALL environment can flush a partial chunk.
 
         Args:
             env_ids (Sequence[int] or None): Environment indices to export; None exports all.
@@ -388,14 +440,20 @@ class StreamingRecorderManager(RecorderManager):
         if len(self.active_terms) == 0:
             return
 
+        if from_step and (
+            self._env.num_envs != 1 or self.cfg.dataset_export_mode != DatasetExportMode.EXPORT_ALL
+        ):
+            return
+
         if env_ids is None:
             env_ids = list(range(self._env.num_envs))
         if isinstance(env_ids, torch.Tensor):
             env_ids = env_ids.tolist()
 
-        # Export episode data through dataset exporter
         for env_id in env_ids:
-            if env_id in self._episodes and not self._episodes[env_id].is_empty() and (self._env_steps_record[env_id] >= self._flush_steps or not from_step):
+            if env_id not in self._episodes or (from_step and self._env_steps_record[env_id] < self._flush_steps):
+                continue
+            if not self._episodes[env_id].is_empty() or (not from_step and self._has_pending_chunks):
                 if self._env.cfg.seed is not None:
                     self._episodes[env_id].seed = self._env.cfg.seed
                 episode_succeeded = self._episodes[env_id].success
@@ -417,7 +475,10 @@ class StreamingRecorderManager(RecorderManager):
                 if target_dataset_file_handler is not None:
                     write_mode = StreamWriteMode.APPEND if from_step else StreamWriteMode.LAST
                     target_dataset_file_handler.write_episode(self._episodes[env_id], write_mode)
+                    self._has_pending_chunks = from_step
                     self._clear_episode_cache([env_id])
+                    if from_step:
+                        continue
                     
                 if episode_succeeded:
                     self._exported_successful_episode_count[env_id] = (
