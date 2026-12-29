@@ -2,71 +2,130 @@
 
 ## Goal
 
-People and programs that start SimScale need to know whether it supports a run before they launch Isaac Sim.
+People and programs need to know whether SimScale supports a run before they start Isaac Sim.
+Today they must piece together the answer from the README, YAML settings, and Python code.
+The settings loader accepts a negative light intensity and gives an unknown task the shared defaults.
 
-Today they must search the README, the YAML settings, and the Python code. Some limits exist only as README text, such as CPU physics for pot evaluation with held-out materials. Some mistakes pass the settings check. For example, it accepts a negative light intensity and gives an unknown task the shared default settings.
-
-They need one file that answers the question without starting Isaac Sim.
+One JSON file must give callers the same answers as SimScale's commands.
 
 ## Scope
 
-The file describes the commit that contains it. It covers five stages: teleoperation in simulation, replay, annotation, generation, and evaluation.
+The file describes the commit that contains it. It covers teleoperation in simulation, replay, annotation, generation, and evaluation.
 
-- A **combination** is a stage, task ID, robot, and compute mode. For teleoperation, it also includes the controller.
-- The **compute modes** are hybrid, with physics on the CPU, and GPU, with physics on the GPU. Both render cameras on the GPU.
-- A **randomizable property** is a value that users can vary between episodes through a command option or the YAML settings, such as an object's starting position.
+- A **combination** consists of a stage, task ID, robot, and compute mode. Teleoperation also includes the controller.
+- The **compute modes** are hybrid, with CPU physics, and GPU, with GPU physics. Both render cameras on the GPU.
+- A **randomizable property** is a value that SimScale samples according to a command option or YAML setting.
 
-These items are out of scope:
+A pose schedule sets poses in a fixed order. The file describes its effect on random sampling.
+Variation controlled only by task code, such as motion noise during generation, falls outside the file.
 
-- New robots, controllers, tasks, randomizable properties, or condition operators. The feature that adds one also adds its entry to the file.
-- Variation that only a task's Python code controls, such as motion noise during generation.
-- Checks of the user's computer or asset files.
-- Real robots, camera renderers, and the throughput benchmark.
-
-SimScale cannot yet evaluate success conditions that users write outside Python. R7 defines how the file describes them once it can.
+This feature adds no robots, controllers, tasks, randomizable properties, or condition operators.
+A feature that adds one must update the file in the same change.
+Real robots, camera renderers, throughput benchmarks, and checks of the user's computer or asset files are out of scope.
 
 ## Requirements
 
 | ID | Acceptance criterion |
 | --- | --- |
-| R1 | The repo contains the file as JSON at one path given in the README. A program can read it from a checkout with a standard JSON parser. It does not need to install SimScale, run its code, or have a GPU. |
-| R2 | The file has an integer format version. Adding entries or fields keeps the version. Removing or renaming a field, or changing its meaning, increases it. The README describes every field. |
-| R3 | The file lists every robot, controller, compute mode, and task ID, plus the object names of each task. Task IDs and object names match the values that the commands accept. For each compute mode, the file gives the device argument that each stage's command accepts. |
-| R4 | For every combination of listed names, the file gives exactly one answer, supported or unsupported. Each unsupported answer includes a reason. A name that is not in the file is unsupported. |
-| R5 | The PR that adds or changes an answer gives [evidence](#evidence-for-combinations) for it. "Not tested" is not a reason to mark a combination unsupported. |
-| R6 | The file lists every randomizable property with the details [below](#randomizable-properties). The PR that adds an entry lists runs for every combination that the entry supports, with any one controller for teleoperation. The runs show that the property varies between resets when its setting allows several values and stays fixed when the setting allows only one. One run can cover several properties. |
-| R7 | The file lists every state field and operator that a user-defined condition can use, with the details [below](#conditions). It lists only those that the same commit can evaluate. Until SimScale can evaluate such conditions, both lists are present and empty. |
-| R8 | SimScale's commands agree with the file. Given an unsupported combination or randomization value, a command exits with a nonzero code before Isaac Sim starts. The error names each unsupported value and gives the reason. This check covers only the names that the command receives and the randomization that the run enables. For example, teleoperation still starts with the shared lighting defaults, which it does not use. |
-| R9 | CI fails, without a simulator, if the file and SimScale's settings disagree on a robot, task ID, object name, or randomizable property. The README's guides for adding a task or robot include the step that updates the file. |
-| R10 | Every combination that works before this feature stays supported. Its commands, defaults, and output formats stay the same. The only exception is that commands reject randomization values outside the limits in the file, even if they accepted those values before. |
+| R1 | The README gives one path to the JSON file in the repo. A program can read it with a standard JSON parser without installing SimScale, running its code, or using a GPU. |
+| R2 | The file has an integer format version. The README describes each field. Readers stop on unknown versions and ignore unknown fields in known versions. Removing, renaming, or redefining a field increases the version. Additions keep the version unless ignoring them could give an older reader a wrong answer. In that case the version increases. |
+| R3 | The file lists all stages, task IDs, robots, controllers, compute modes, and each task's object names. For each command it maps accepted device arguments and defaults to compute modes. For example, evaluation uses hybrid mode for `--devices cpu` and GPU mode for `--devices 0,1`. |
+| R4 | Every combination of listed names has exactly one answer, supported or unsupported. Each unsupported answer gives a reason. Unknown names are unsupported. A supported combination can still have restrictions on individual settings. |
+| R5 | A PR that adds or changes an answer provides [evidence for that combination](#evidence-for-combinations). |
+| R6 | The file describes every [randomizable property](#randomizable-properties). A PR that adds or changes a property entry supplies [evidence for the affected combinations](#evidence-for-properties). |
+| R7 | The file lists exactly the [state fields and operators](#conditions) that this commit can evaluate in user-defined conditions. Both lists are present and empty until SimScale can evaluate such conditions. |
+| R8 | Each stage command applies the [startup checks](#startup-checks) before starting Isaac Sim. On rejection, it exits with a nonzero code and reports each invalid input, its value, and the reason on standard error. |
+| R9 | Without starting Isaac Sim, CI checks [agreement with the commands and settings](#agreement-with-the-commands-and-settings). The README's guides for adding tasks and robots include the file update. |
+| R10 | Every previously working combination keeps its names, commands, defaults, and output formats. A run that met the [support criteria](#evidence-for-combinations) before this feature must still work unless its randomization request violates R8. |
+| R11 | A PR that upgrades Isaac Sim or Isaac Lab in `uv.lock` must recheck the claims in R5 and R6. It may reuse evidence only when it shows that the run uses none of the changed components. |
+
+### Startup checks
+
+The file describes how each command resolves defaults, YAML settings, profiles, and command-line overrides.
+Given the same inputs, a reader must be able to determine the task, robot, compute mode, and active randomization settings without running SimScale.
+For example, evaluation defaults to GPU 0 even when the charger task's YAML specifies CPU physics.
+
+Each command checks the names it receives or can resolve before launch, including object names in profiles and recordings.
+The teleoperation follower may start before the controller connects. In that case, at least one listed controller must support the resolved task, robot, compute mode, and settings together.
+Callers that know the controller use its specific answer. Checking a controller that connects after launch is outside R8.
+
+The command rejects the following inputs.
+
+- An unknown name, an unsupported combination, or an object name outside the selected task. For example, `--asset mug=example` is invalid for `PutPotOnCooktop-v0` regardless of the path.
+- A request to enable a property the combination does not support.
+- An active randomization setting with the wrong form, an invalid value, a missing prerequisite, a conflict, or an applicable exception in the file.
+
+A randomization setting is active when the resolved options enable sampling for that property.
+Unused ranges for disabled properties do not trigger these checks. For example, teleoperation ignores the shared lighting defaults.
+
+The file identifies decisions that depend on local assets, such as whether a folder contains held-out materials.
+When the inputs alone cannot settle a decision, the file tells callers what remains unknown. R8 enforces only restrictions the command can establish from its inputs.
 
 ### Evidence for combinations
 
-- **Supported.** A run with the simulator versions in `uv.lock` completes at least one episode and writes the stage's normal output. The PR lists the command and result.
-- **Unsupported.** The PR lists a failing run on the commit before the change, or links to the code or documentation that sets the limit.
+The baseline is the last commit before the PR. Each run uses the versions in the tested commit's `uv.lock`.
+The PR records each command and result.
 
-Replay, annotation, generation, and evaluation runs must exit with code 0. The teleoperation command has no normal end, so its run passes when the HDF5 file contains the saved episode. Stopping the command afterward does not count as a failure.
+- **Supported.** A run on the proposed revision completes at least one episode and writes the stage's normal output. Replay, annotation, generation, and evaluation must exit with code 0.
+- **Unsupported.** The PR cites code or documentation that rules out the combination, or shows a baseline failure caused by the combination with otherwise valid inputs. Missing files, machine problems, and lack of testing cannot establish a restriction.
 
-A teleoperation run uses the controller's own client program. Simulated device inputs may replace the hardware.
+Teleoperation uses the controller's own client, which may use simulated device inputs.
+The follower keeps running. Its run passes when the HDF5 file contains the saved episode.
+
+If a baseline run meets the support criteria, it takes precedence over a conflicting reference. The PR corrects the reference or narrows it to the affected setting.
+An answer without evidence blocks release.
 
 ### Randomizable properties
 
-The first version covers object position and yaw, starting joint positions, arm controller gains, materials, and lighting. Each entry gives the following details.
+The first version covers object position and yaw, starting joint positions, arm controller gains, materials, and lighting.
 
 | Detail | Content |
 | --- | --- |
-| Setting | The name and location that a user sets, and the objects, arms, or joints it applies to. |
-| Value | The form of the value: one number, one number each for X and Y, a lower and upper bound, or a set of names. For names that come from a user's folder, the entry says which option selects the folder. |
-| Meaning | What each number measures. For example, `region_size` is a full width that includes the object's footprint, `position_range` is a distance to either side of the object's center, and `kp_scale` multiplies the nominal gain. |
-| Unit | The unit of each number, or a statement that it has none. |
-| Limits | The smallest and largest allowed numbers, if any, and whether each limit is itself allowed. In a lower and upper bound, the lower number never exceeds the upper. |
-| Support | The exact combinations that can vary it. |
-| Exceptions | Values that only some combinations support. Each exception names the value and the exact combinations that do not support it. For example, the README requires CPU physics for pot evaluation with held-out materials. If a command cannot detect the value, such as the contents of a user's folder, the exception says so and R8 does not apply to it. |
-| Dependencies | Options that it requires and settings that it cannot be combined with. For example, lighting requires a folder of environment maps, and an object cannot set both `region_size` and `position_range`. |
-| Timing | Whether the value changes only at reset or also during an episode. If a setting or command option decides this, the entry names it and gives the result of each choice. |
-| Sharing | Whether each parallel environment gets its own value. All of them share the lighting, for example. |
+| Setting | Each option and YAML path, its default, what activates or disables sampling, and the objects, arms, or joints it affects. |
+| Value | The accepted form and number of values, including X and Y pairs and lower and upper bounds. The entry lists built-in choices and names the option for any user-supplied folder. |
+| Meaning | What each number measures. For example, `region_size` gives the full width including the object's footprint. `position_range` gives the distance to either side of the center. `kp_scale` multiplies the nominal gain. |
+| Unit | Each number's unit or a statement that it has none. |
+| Limits | Minimum and maximum values, if any, and whether each endpoint is included. Range endpoints must be finite. The lower bound cannot exceed the upper bound. |
+| Support | The combinations and options under which the sampled value affects the episode. The entry identifies when recorded state replaces it. |
+| Exceptions | Each restricted value, the combinations it excludes, and how a command can detect it. For example, the README calls for CPU physics when evaluating the pot task with held-out materials. |
+| Dependencies | Required options and conflicting settings. Lighting needs a folder of environment maps. An object cannot set both `region_size` and `position_range`. |
+| Timing | When sampling occurs, including resets and changes within an episode. The entry names each option or setting that changes this behavior and explains each choice. |
+| Sharing | Which combinations allow parallel environments and whether they sample separately. Environments in one simulator scene share the lighting. Separate evaluation workers have independent scenes. |
+
+With lighting enabled, `dome_intensity_range` requires exactly two finite, nonnegative numbers in order.
+The command rejects `[-1, 20]`, `[20, 1]`, and `[1, 2, 3]` before startup. It accepts `[300, 300]` as a fixed intensity.
+
+With `--enable_pose_schedule`, each scheduled object follows its listed poses instead of sampling position and yaw randomly.
+The file identifies this as an override. The schedule can still use the configured ranges to compute poses.
+
+### Evidence for properties
+
+The PR reports simulator runs for each affected combination that supports the property. This includes new uses of an existing property.
+For teleoperation, one controller that supports the property suffices. One run can cover several properties.
+
+The recorded values must show what the stage uses after any state restoration. Separate logs suffice.
+For example, replay and annotation can replace sampled poses with recorded poses before the first action.
+
+- For each timing option, show a variable case and a fixed case. Observe at least two resets for reset sampling or two sampling events for changes within an episode.
+- The variable case must show at least two distinct values. If draws repeat, collect more observations. The fixed case must show the configured value every time.
+- Where parallel environments are available, compare at least two in the same scene to verify sharing.
+
+For each new or changed limit, exception, or exclusion, the PR identifies the affected inputs.
+It cites the constraint or demonstrates it with otherwise valid inputs. A recommendation alone cannot prohibit a working run.
+For each newly rejected value, the PR explains why the value is invalid.
+
+### Agreement with the commands and settings
+
+CI requires all of the following.
+
+- All R3 names match, including controllers. Device arguments, defaults, precedence, and compute mode mappings agree with the commands and settings.
+- Every R4 combination has exactly one answer. Every unsupported answer has a reason.
+- R6 entries match the available properties, options, YAML paths, activation rules, defaults, value forms, limits, dependencies, and exceptions.
+- The R7 lists match the fields and operators the commit can evaluate.
+- For every combination and property, the command's startup decision agrees with the file for inputs the command can resolve. Every shipped configuration passes for its supported uses.
+- Tests cover valid requests and each R8 rejection category, including the intensity examples. They verify the exit code, error message, and that Isaac Sim never starts on rejection.
 
 ### Conditions
 
-- Each **state field** entry gives its name, value type, shape, unit, and reference frame. It also names the robots, tasks, and objects or arms that provide it. Quaternion fields state their component order.
+- Each **state field** entry gives its name, value type, shape, unit, and reference frame. It names the robots, tasks, and objects or arms that provide it. Quaternion fields state their component order.
 - Each **operator** entry gives its name, the number and types of its operands, its result type, and the limits of any parameter. If operands must have matching units, the entry says so.
