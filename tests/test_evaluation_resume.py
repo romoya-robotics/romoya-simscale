@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import py_compile as pyc
@@ -81,6 +82,36 @@ class TestResume:
             _run(self.out, pairs, "--resume", *args)
         self.job.assert_not_called()
         assert snapshot() == before
+
+    @mark.parametrize("devices", ["0,0", "1, 1", "01,1", "GPU-abc,GPU-abc"])
+    @mark.parametrize("dry_run", [True, False])
+    def test_duplicate_devices(
+        self, devices: str, dry_run: bool, capsys: CaptureFixture[str],
+    ) -> None:
+        options = ["--dry-run"] if dry_run else []
+        with raises(SystemExit) as error:
+            _run(self.out, [self.pair], f"--devices={devices}", *options)
+        assert error.value.code == 2
+        assert devices in capsys.readouterr().err
+        self.job.assert_not_called()
+        assert not self.result.parent.exists()
+
+    def test_trajectory_pipe(self) -> None:
+        (self.out / "test_policy.py").touch()
+        pipe = self.out / "data/invalid.npz"
+        pipe.parent.mkdir()
+        os.mkfifo(pipe)
+
+        def guard(path: Path, *_args: object, **kwargs: object) -> object:
+            if path == pipe and not kwargs.get("opener"):
+                raise AssertionError("Blocking open on a named pipe")
+            return DEFAULT
+
+        with (
+            patch("io.open", wraps=io.open, side_effect=guard),
+            patch("builtins.open", wraps=open, side_effect=guard),
+        ):
+            self.reject([self.pair], "regular.*invalid.npz")
 
     @mark.parametrize("arg", ["--devices=0", "--devices=0,1", "--devices=cpu"])
     @mark.parametrize("case", list(product((True, False), repeat=3)))
