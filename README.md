@@ -383,13 +383,16 @@ Matching episode counts alone cannot confirm that older recordings are paired co
 
 If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata. Before deleting the PNGs, the recorder decodes each camera video. It keeps the source images if decoding fails, a frame is marked corrupt, or either the reported or decoded frame count differs from the episode length.
+LeRobot video encoding and the camera tests require `ffmpeg` with `libx264` and `ffprobe`. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
 
-For generation, fix the encoding problem and restart with `--resume`. If the recorder reports a file access or decoder error, fix that error first. The recorder leaves the video in place in those cases.
+Generation and streamed replay check for missing, truncated or wrong-sized PNGs before publishing episode metadata. The recorder decodes each numbered PNG before encoding and checks each video for corrupt frames before deleting its source images. Each video's reported and decoded frame counts must match the episode length. Its resolution, frame rate and frame timestamps must match the dataset.
 
-Resume can rebuild missing videos, videos with incorrect frame counts, and videos with detected frame corruption. It checks that it can read every numbered PNG needed for recovery before moving damaged videos aside.
+If a camera check fails, fix any file access, disk space or decoder problems first. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. For other replay modes, use a new output folder. For generation, check whether LeRobot saved the episode.
 
-If a PNG check fails, inspect the affected camera's episode folder under `images/`. The numbered PNGs must start at `frame_000000.png` and match the episode's `length` in `meta/episodes.jsonl` without gaps. For a two-frame episode, keep only `frame_000000.png` and `frame_000001.png`. Move extra PNGs outside the dataset and restore missing or damaged originals from a backup. Retry with `--resume`. If you cannot restore the originals, start a new run in a different output folder.
+- **Before the episode appears in `meta/episodes.jsonl`**, PNGs alone cannot restore it. LeRobot creates this file on the first successful save. It can be absent when `meta/info.json` reports zero episodes. Fix the recording problem and restart with `--resume` to generate a replacement trial.
+- **After the episode appears**, retry with `--resume`. The recorder reuses valid videos even if cleanup removed some PNGs. Before moving damaged videos to `.resume_quarantine/`, it checks that it can decode every PNG needed to rebuild missing or invalid videos.
+
+If a rebuild fails a PNG check, inspect the camera's episode folder under `images/`. Each PNG must match the camera dimensions in `meta/info.json`. The filenames must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset and restore missing or damaged originals from a backup. Retry with `--resume`. If you cannot restore the originals, start a new run in a different output folder.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 

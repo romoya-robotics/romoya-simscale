@@ -441,7 +441,7 @@ def main():
                               args.discard_first_n_frames, args.discard_last_n_frames, args.max_steps)
         # Complete pending encodes from durable PNGs before rendering new episodes.
         for episode_index in range(recorder.episode_count):
-            recorder._encode_replay_episode_and_cleanup(episode_index)
+            recorder.encode_replay_episode_and_cleanup(episode_index)
         episode_ids_to_replay = episode_ids_to_replay[recorder.episode_count:]
         print(f"[INFO] Preserved {recorder.episode_count} episodes; replaying {len(episode_ids_to_replay)} remaining")
     cameras = [sensor for sensor in task_env.scene.sensors.values() if isinstance(sensor, Camera)]
