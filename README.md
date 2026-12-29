@@ -480,7 +480,7 @@ Use regular files for policy configuration, task overrides, run signatures, meta
 
 The launcher gives each worker a private snapshot of the policy settings and task overrides. Keep the original JSON files in place during evaluation. A custom policy can read keys in insertion order, so reordering keys in either file requires a new output root. Changing only whitespace does not. Use a new output root for runs saved before this change.
 
-On resume with `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. The number of recordings labeled `success` must agree with the saved success rate. The first-frame check does not verify later frames. Restore damaged recordings or choose a new output root.
+Resume checks the saved fields and the `result_sha256` checksum in each completed `eval_metadata.json`. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. The number of recordings labeled `success` must agree with the saved success rate. The first-frame check does not verify later frames. Restore damaged recordings or choose a new output root.
 
 For a custom policy wrapper, pass `--policy module:factory`. The evaluator calls `factory(env=env, assets=assets, config=config)` once per asset pair. Return a callable or an object with `act(observations)` that reads `observations["policy"]` and produces a float32 tensor of shape `[num_envs, 14]` on the environment device. [Evaluation worker](simscale/evaluation/worker.py)
 

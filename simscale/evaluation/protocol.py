@@ -9,6 +9,7 @@ this module and receive the observations emitted by their adapter.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -71,7 +72,13 @@ class Evaluation:
             "n_action_steps": n_action_steps,
             "n_episodes": len(self.episodes),
         }
+        payload["result_sha256"] = result_checksum(payload)
         destination.write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def result_checksum(result: dict[str, Any]) -> str:
+    payload = {key: value for key, value in result.items() if key != "result_sha256"}
+    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:

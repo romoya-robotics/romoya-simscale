@@ -12,18 +12,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
 from simscale.evaluation.assets import discover_asset_selections, task_roles
 from simscale.evaluation.files import check_file, read_text, regular_opener, write_text
-from simscale.evaluation.protocol import episode_targets, summarize_results
+from simscale.evaluation.protocol import episode_targets, result_checksum, summarize_results
 from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
@@ -69,6 +71,29 @@ def _run_signature(args, assets: dict[str, str], policy_config: dict, task_overr
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
     encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
+
+
+def _read_result(output: Path, expected_steps: int | None) -> dict[str, Any]:
+    try:
+        result = json.loads(read_text(output))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid result in {output}: {exc}") from exc
+    if not isinstance(result, dict):
+        raise ValueError(f"Expected an evaluation result object in {output}")
+    if missing := {"assets_instance_paths", "model_path", "success_rate", "q_score"} - result.keys():
+        raise ValueError(f"Missing {sorted(missing)} in {output}")
+    for key in ("n_episodes", "n_action_steps", "timeout_steps"):
+        if type(value := result.get(key)) is not int or value <= 0:
+            raise ValueError(f"Invalid {key} in {output}: {value!r}")
+    if type(rate := result["success_rate"]) not in (int, float) or not 0 <= rate <= 1:
+        raise ValueError(f"Invalid success_rate in {output}: {rate!r}")
+    if (score := result["q_score"]) is not None and (type(score) not in (int, float) or not math.isfinite(score)):
+        raise ValueError(f"Invalid q_score in {output}: {score!r}")
+    if result.get("result_sha256") != result_checksum(result):
+        raise ValueError(f"Invalid result checksum in {output}")
+    if expected_steps is not None and result["n_action_steps"] != expected_steps:
+        raise ValueError(f"n_action_steps {result['n_action_steps']} does not match {expected_steps} in {output}")
+    return result
 
 
 def _prepare_video_directory(directory: Path, *, resume: bool) -> None:
@@ -214,15 +239,14 @@ def main() -> int:
                         f"Existing result has different or unverifiable run settings: {output}. "
                         "Choose a new output root."
                     )
-                saved = json.loads(read_text(output))
+                saved = _read_result(output, expected_n_action_steps)
                 if (saved.get("n_episodes") != args.episodes
                     or saved.get("assets_instance_paths") != {
                         role: str(Path(path).expanduser().resolve())
                         for role, path in pair.assets.items()
                     }
                     or saved.get("model_path") != expected_model_path
-                    or saved.get("timeout_steps") != args.timeout_steps
-                    or saved.get("n_action_steps") != expected_n_action_steps):
+                    or saved.get("timeout_steps") != args.timeout_steps):
                     raise ValueError(f"Existing result does not match this run: {output}")
                 if targets:
                     validate_episode_videos(output.parent / "videos", targets, saved.get("success_rate"))
@@ -272,7 +296,7 @@ def main() -> int:
             completed.extend(future.result())
     per_asset = []
     for output in sorted(completed):
-        saved = json.loads(read_text(output))
+        saved = _read_result(output, None)
         per_asset.append({
             **saved,
             "timestamp": datetime.fromtimestamp(output.stat().st_mtime, timezone.utc)
