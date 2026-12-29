@@ -4,7 +4,6 @@ import copy
 import json
 import shutil
 import os
-import subprocess
 import tempfile
 import h5py
 from collections.abc import Callable
@@ -26,7 +25,7 @@ from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManager
 
 from simscale.datasets.metadata import is_finalized_success
 from simscale.robot.spec import get_robot
-from simscale.utils.video_tools import find_working_video_tools, working_video_tools_on_path
+from simscale.utils.video_tools import working_video_tools_on_path
 from simscale.utils.frame_buffer import DiskFrameBuffer
 
 
@@ -685,6 +684,10 @@ class ManualControlRecorderManager(StreamingRecorderManager):
             super().export_episodes(env_ids, from_step)
 
 
+class _InvalidCameraVideo(RuntimeError):
+    """The camera stream is damaged or disagrees with the episode length."""
+
+
 class LeRobotRecorderManager:
     """Writes observations and actions directly to a LeRobot v2 dataset.
 
@@ -893,59 +896,39 @@ class LeRobotRecorderManager:
         if not self.dataset.meta.video_keys:
             return
 
-        ffprobe = find_working_video_tools() / "ffprobe"
         interrupted: list[Path] = []
-        episode_lengths = {
-            int(episode["episode_index"]): int(episode["length"])
-            for episode in self.dataset.meta.episodes
-        }
-        for episode_index, expected_frames in episode_lengths.items():
+        for episode in self.dataset.meta.episodes:
+            episode_index = int(episode["episode_index"])
+            expected_frames = int(episode["length"])
             for video_key in self.dataset.meta.video_keys:
                 video_path = self.dataset.root / self.dataset.meta.get_video_file_path(
                     episode_index,
                     video_key,
                 )
-                detail = "missing video"
+                detail = f"Missing video {video_path}"
                 if video_path.is_file():
-                    result = subprocess.run(
-                        [
-                            str(ffprobe),
-                            "-v", "error",
-                            "-select_streams", "v:0",
-                            "-show_entries", "stream=nb_frames",
-                            "-of", "default=noprint_wrappers=1:nokey=1",
-                            str(video_path),
-                        ],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        timeout=30,
-                        check=False,
-                    )
                     try:
-                        actual_frames = int(result.stdout.strip()) if result.returncode == 0 else -1
-                    except ValueError:
-                        actual_frames = -1
-                    if actual_frames == expected_frames:
+                        self._check_camera_video(video_path, expected_frames)
+                    except _InvalidCameraVideo as exc:
+                        detail = str(exc)
+                        interrupted.append(video_path)
+                    else:
                         continue
-                    detail = result.stderr.strip() or f"reported {actual_frames} frames"
-                    interrupted.append(video_path)
 
                 image_dir = self.dataset._get_image_file_path(episode_index, video_key, 0).parent
                 image_count = sum(1 for _ in image_dir.glob("frame_*.png"))
                 if image_count != expected_frames:
                     raise ValueError(
-                        f"Interrupted video cannot be rebuilt because its raw frames are "
-                        f"incomplete: {video_path} ({detail}; PNGs "
-                        f"{image_count}/{expected_frames})"
+                        f"Cannot rebuild camera video: {detail} (PNGs {image_count}/{expected_frames})"
                     )
                 try:
                     for frame_index in range(expected_frames):
                         path = self.dataset._get_image_file_path(episode_index, video_key, frame_index)
                         self._check_camera_image(path)
-                except OSError as exc:
-                    raise ValueError(f"Cannot rebuild {video_path} ({detail}): {exc}") from exc
+                        if cv2.imread(str(path), cv2.IMREAD_UNCHANGED) is None:
+                            raise OSError(f"Unreadable camera image: {path}")
+                except (OSError, cv2.error) as exc:
+                    raise ValueError(f"Cannot rebuild camera video: {detail}: {exc}") from exc
 
         for video_path in interrupted:
             quarantine_path = self._quarantine_artifact(video_path)
@@ -1370,20 +1353,44 @@ class LeRobotRecorderManager:
         )
         self._pending_replay_encodes.append(future)
 
-    def _check_encoded_videos(self, episode_index: int, expected_frames: int) -> None:
+    @staticmethod
+    def _check_camera_video(path: Path, expected_frames: int, *, decode: bool = True) -> None:
         import av
 
+        try:
+            with av.open(str(path)) as video:
+                if not video.streams.video:
+                    raise _InvalidCameraVideo(f"No video stream in {path}")
+                stream = video.streams.video[0]
+                if stream.frames != expected_frames:
+                    raise _InvalidCameraVideo(
+                        f"Encoded video {path} has {stream.frames} frames, expected {expected_frames}"
+                    )
+                if not decode:
+                    return
+                if stream.codec_context is None:
+                    raise RuntimeError(f"No decoder available for {path}")
+                stream.codec_context.options = {"err_detect": "explode"}
+                decoded = 0
+                for frame in video.decode(stream):
+                    if frame.is_corrupt:
+                        raise _InvalidCameraVideo(f"Corrupt frame {decoded} in {path}")
+                    decoded += 1
+                if decoded != expected_frames:
+                    raise _InvalidCameraVideo(
+                        f"Decoded {decoded} frames from {path}, expected {expected_frames}"
+                    )
+        except (av.error.InvalidDataError, av.error.EOFError) as exc:
+            raise _InvalidCameraVideo(f"Cannot decode camera video {path}: {exc}") from exc
+        except (OSError, av.FFmpegError) as exc:
+            raise RuntimeError(f"Cannot read camera video {path}: {exc}") from exc
+
+    def _check_encoded_videos(self, episode_index: int, expected_frames: int) -> None:
         meta = self.dataset.meta
         for key in meta.video_keys:
             path = self.dataset.root / meta.get_video_file_path(episode_index, key)
-            try:
-                with av.open(str(path)) as video:
-                    streams = video.streams.video
-                    actual = streams[0].frames if streams else 0
-            except (OSError, av.FFmpegError) as exc:
-                raise RuntimeError(f"Cannot read encoded video {path}: {exc}") from exc
-            if actual != expected_frames:
-                raise RuntimeError(f"Encoded video {path} has {actual} frames, expected {expected_frames}")
+            image_dir = self.dataset._get_image_file_path(episode_index, key, 0).parent
+            self._check_camera_video(path, expected_frames, decode=image_dir.is_dir())
 
     def _encode_replay_episode_and_cleanup(
         self, episode_index: int, expected_frames: int

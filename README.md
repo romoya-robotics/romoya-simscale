@@ -383,11 +383,13 @@ Matching episode counts alone cannot confirm that older recordings are paired co
 
 If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata.
+Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata. Before deleting the PNGs, the recorder decodes each camera video. It keeps the source images if decoding fails, a frame is marked corrupt, or either the reported or decoded frame count differs from the episode length.
 
-If a camera video is missing or has the wrong frame count, `--resume` checks the numbered PNGs before rebuilding it. If a PNG is missing or truncated, resume stops. Restore the original frame from a backup and retry. If you cannot restore it, start a new run in a different output folder.
+For generation, fix the encoding problem and restart with `--resume`. If the recorder reports a file access or decoder error, fix that error first. The recorder leaves the video in place in those cases.
 
-Generation and streamed replay keep the source PNGs if the encoder produces a video with the wrong frame count. Fix the cause of the encoding failure. For generation, restart with `--resume` so the recorder can move the incomplete video aside and rebuild it from the retained PNGs.
+Resume can rebuild missing videos, videos with incorrect frame counts, and videos with detected frame corruption. It checks that it can read every numbered PNG needed for recovery before moving damaged videos aside.
+
+If a PNG check fails, inspect the affected camera's episode folder under `images/`. The numbered PNGs must start at `frame_000000.png` and match the episode's `length` in `meta/episodes.jsonl` without gaps. For a two-frame episode, keep only `frame_000000.png` and `frame_000001.png`. Move extra PNGs outside the dataset and restore missing or damaged originals from a backup. Retry with `--resume`. If you cannot restore the originals, start a new run in a different output folder.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
