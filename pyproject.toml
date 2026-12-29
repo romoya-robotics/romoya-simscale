@@ -13,6 +13,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "simscale-teleop",
     "isaaclab[isaacsim,mimic,ovrtx]",
+    "inotify-simple>=2.0.1",
     "lerobot",
     "robomimic",
     "datasets==5.0.0",
@@ -46,6 +47,7 @@ ci = [
     "av",
     "h5py",
     "huggingface-hub",
+    "inotify-simple>=2.0.1",
     "isaaclab",
     "joylo",
     "lerobot",
