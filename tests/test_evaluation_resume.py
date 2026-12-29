@@ -152,6 +152,10 @@ class TestResume:
 
     def test_task_order(self) -> None:
         settings = {"sim": {"dt": 0.01, "decimation": 4}}
+        settings["rendering"] = {
+            "render_width": 320, "render_height": 240,
+            "image_downsample_factor": 1,
+        }
         with patch.object(cli, "get_task_config", return_value=settings):
             assert _run(self.out, [self.pair]) == 0
             settings["sim"] = dict(reversed(settings["sim"].items()))
@@ -399,6 +403,8 @@ class TestResume:
         "--episodes=0", "--num-envs=-1", "--timeout-steps=0",
         "--observations=rgb,", "--observations= ",
         "--observations=rgb, ,depth",
+        "--seed=-1", "--seed=4294967296", "--observations=rgb,proprioceptoin",
+        "--camera-width=0", "--camera-height=0", "--image-downsample-factor=0",
     ])
     @mark.parametrize("flags", [(), ("--dry-run",)])
     def test_invalid_rollout(
@@ -410,6 +416,14 @@ class TestResume:
         assert option.partition("=")[0] in capsys.readouterr().err
         self.job.assert_not_called()
         assert not self.result.parent.exists()
+
+    def test_rgb_resolution(self) -> None:
+        path = self.out / "task.json"
+        path.write_text('{"rendering":{"render_width":321}}')
+        args = (f"--task-overrides={path}", "--image-downsample-factor=2")
+        self.reject([self.pair], "321.*divisible", *args)
+        retry = (*args, "--camera-width=320", "--resume")
+        assert _run(self.out, [self.pair], *retry) == 0
 
     @mark.parametrize("safe", [True, False])
     def test_local_policy(self, safe: bool, monkeypatch: MonkeyPatch) -> None:
