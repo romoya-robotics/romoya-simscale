@@ -86,6 +86,22 @@ class TestResume:
         path.write_text(json.dumps({"sim": {"dt": 0.01, "decimation": 4}}))
         self.reject([self.pair], "settings", option)
 
+    @mark.parametrize(("field", "value", "error"), [
+        *((k, None, k) for k in ("success_rate", "q_score", "model_path")),
+        ("success_rate", 2, "success_rate"), ("q_score", "bad", "q_score"),
+        *((k, True, k) for k in ("n_episodes", "n_action_steps")),
+        ("n_episodes", 1.0, "n_episodes"), ("n_action_steps", 3, "checksum"),
+        ("timeout_steps", 540.0, "timeout_steps"),
+    ])
+    def test_bad_result(self, field: str, value: object, error: str) -> None:
+        assert _run(self.out, [self.pair]) == 0
+        metadata = json.loads(self.result.read_text())
+        metadata.pop(field)
+        if value is not None:
+            metadata[field] = value
+        self.result.write_text(json.dumps(metadata))
+        self.reject([self.pair], error)
+
     def test_regular_configs(self) -> None:
         policy = self.out / "policy.json"
         policy.write_text('{"n_action_steps": 1}')
@@ -131,7 +147,7 @@ class TestResume:
             patch("io.open", wraps=io.open, side_effect=guard),
             patch("builtins.open", wraps=open, side_effect=guard),
         ):
-            self.reject([self.pair], pipe.name, *args)
+            self.reject([self.pair], f"regular.*{pipe.name}", *args)
         assert pipe.is_fifo()
 
     @mark.parametrize("damage", [
