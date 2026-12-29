@@ -28,7 +28,7 @@ Real robots, camera renderers, throughput benchmarks, and checks of the user's c
 | --- | --- |
 | R1 | The README gives one path to the JSON file in the repo. A program can read it with a standard JSON parser without installing SimScale, running its code, or using a GPU. |
 | R2 | The file has an integer format version. The README describes each field. Readers stop on unknown versions and ignore unknown fields in known versions. Removing, renaming, or redefining a field increases the version. Additions keep the version unless ignoring them could give an older reader a wrong answer. In that case the version increases. |
-| R3 | The file lists all stages, task IDs, robots, controllers, compute modes, and each task's object names. For each command it lists required object roles, valid names per input, the compute mode for each device argument and default, and [allowed environment counts](#environment-counts). For example, evaluation uses hybrid mode for `--devices cpu` and GPU mode for `--devices 0,1`. |
+| R3 | The file lists all stages, task IDs, robots, controllers, compute modes, and each task's object names. For each command it lists required object roles, valid names per input, the compute mode for each device argument and default, [allowed environment counts](#environment-counts), and [option requirements](#option-requirements). For example, evaluation uses hybrid mode for `--devices cpu` and GPU mode for `--devices 0,1`. |
 | R4 | Every combination of listed names has exactly one answer, supported or unsupported. Each unsupported answer gives a reason. Unknown names are unsupported. A supported combination can still have restrictions on individual settings. |
 | R5 | A PR that adds or changes an answer provides [evidence for that combination](#evidence-for-combinations). |
 | R6 | The file describes every [randomizable property](#randomizable-properties). A PR that adds or changes a property entry supplies [evidence for the affected combinations](#evidence-for-properties). |
@@ -47,6 +47,14 @@ For example, evaluation defaults to GPU 0 even when the charger task's YAML spec
 Each command rejects unsupported combinations and unknown names in the inputs it uses.
 If the teleoperation follower starts before a controller connects, at least one listed controller must support the resolved run.
 Callers that know the controller use its specific answer. Checking a controller that connects after launch is outside R8.
+
+#### Option requirements
+
+List each command's prerequisites and conflicts that can be determined from the resolved inputs alone.
+Enforce them before launch, even when randomization is off. These examples assume otherwise valid inputs.
+
+- Manual annotation requires the Kit window. Reject `--headless` or an explicit visualizer list that omits `kit` in manual mode. Accept `--auto --headless`.
+- Evaluation with `--record-video` requires `rgb` in the resolved observations. Reject `--observations proprioception` and accept `--observations rgb,proprioception` when recording video.
 
 #### Object names
 
@@ -80,13 +88,17 @@ The count must satisfy every applicable row. Report `--resume` and `--diagnostic
 #### Randomization
 
 The file identifies the controls and values that enable each property. Apply the command's precedence rules first.
-A request is explicit when a command-line option, task profile, or run override supplies an effective enabling value.
-A range that also controls activation counts even if it overrides another enabling value.
+Command defaults, YAML settings (including task and variant settings), and values inherited from recordings are implicit.
+Options supplied on the command line, task profiles, and other overrides supplied for this run are explicit.
+Validate the resolved controls used to determine activation before deciding whether a property is enabled.
+For example, a joint noise magnitude must be finite and nonnegative, even when annotation restores recorded joints.
+
+An explicit value requests sampling if it enables the property, even when it replaces another enabling value.
 A range that only sets bounds, such as `orientation_range_deg`, never requests sampling by itself.
 A shared switch requests a property only when the other settings also meet its activation conditions.
 
-Reject explicit requests for properties that cannot affect the episode. YAML defaults and settings inherited from recordings are implicit.
-Ignore unused implicit settings. An inherited reset sample that recorded state replaces does not count as a request.
+Reject explicit requests for properties that cannot affect the episode.
+Ignore unused settings that do not request sampling. An inherited reset sample that recorded state replaces does not count as a request.
 
 Validate every randomization setting the run uses, including defaults and ranges used to compute scheduled poses.
 Reject invalid forms, nonfinite numbers, values outside the allowed set or limits, missing prerequisites, and conflicts.
@@ -95,8 +107,8 @@ Enforce the combination's restrictions even when a default activates the propert
 | Case | Expected decision with otherwise valid inputs |
 | --- | --- |
 | Replay or annotation restores recorded poses over inherited reset samples | Accept the run. The recording determines those poses, even if a profile sets the pot's `orientation_range_deg` to 30. |
-| Annotation restores recorded joint positions | Reject a profile that sets `config_overrides.kwargs.init_joint_pos_randomization` to `0.1` radians. Any positive profile value requests joint noise, even if the task already specifies `0.05` radians. Accept `0` because it disables the noise. |
-| Teleoperation uses `--enable_pose_schedule` | Accept scheduled poses in place of random draws. Validate the ranges used by the schedule. Reject a one-element `region_size` such as `[0.38]` or a nonfinite yaw range. |
+| Annotation restores recorded joint positions | Reject a profile that sets `config_overrides.kwargs.init_joint_pos_randomization` to `0.1` radians. Any positive profile value requests joint noise, even if the task already specifies `0.05` radians. Accept `0` because it fixes the joint offset at zero. |
+| Teleoperation uses `--enable_pose_schedule` | Accept scheduled poses with no random offset. Validate the ranges used by the schedule. Reject a one-element `region_size` such as `[0.38]` or a nonfinite yaw range. |
 | Teleoperation inherits lighting ranges | Ignore these unused defaults. The same rule applies to unused ranges of other disabled properties. |
 | Lighting is enabled | Require exactly two finite, nonnegative values in `dome_intensity_range`, lower bound first. Reject `[-1, 20]`, `[20, 1]`, and `[1, 2, 3]`. Accept `[300, 300]` as a fixed intensity. |
 
@@ -146,13 +158,21 @@ The first version covers object position and yaw, starting joint positions, arm 
 | Support | The combinations and options under which the sampled value affects the episode. The entry identifies when recorded state replaces it. |
 | Exceptions | Each restricted value, the combinations it excludes, and whether and how commands can detect it before launch. |
 | Dependencies | Required options and conflicting settings. An object cannot set both `region_size` and `position_range`. |
-| Timing | When sampling occurs, including resets and changes within an episode. The entry names each option or setting that changes this behavior and explains each choice. Lighting intervals count control steps since reset. With lighting and `randomize_on_reset` enabled, replay samples lighting once per scene at reset. Replay resets once per episode when running singly and once per batch when running in parallel. |
+| Timing | When sampling occurs, including resets and changes within an episode. The entry names each option or setting that changes this behavior and explains each choice. The entry specifies which resets restart each interval and which environments share the counter. |
 | Sharing | For allowed [environment counts](#environment-counts), whether the property is sampled separately for parallel environments. Environments in one simulator scene share the lighting, including every slot in a replay batch. Separate evaluation workers have independent scenes. |
+
+Lighting intervals count control steps since the last explicit environment reset.
+Each such reset restarts the scene's interval, including a partial reset during parallel generation.
+With lighting enabled, `randomize_on_reset` controls whether an explicit reset also samples lighting.
+Automatic episode resets during evaluation neither restart this interval nor trigger a lighting draw.
+Replay resets once per episode when running singly and once per batch when running in parallel.
 
 ### Evidence for properties
 
 Report runs for each affected combination that supports the property, including new uses of an existing property. Under R11, cover every supported use.
 For teleoperation, one controller that supports the property suffices. One run can cover several properties.
+A focused test may control reset timing in the actual stage with the same simulator versions.
+Record the test command and results. R5 still requires a completed episode for each supported combination under review.
 
 Record the values the stage uses after any state restoration. Separate logs suffice.
 Every sampled value must match the configured bounds or allowed choices in the declared units.
@@ -161,11 +181,14 @@ Two intensities of 100 and 200 fail for `[300, 1200]` even though they differ.
 
 - For each supported sampling time, show a variable case and a fixed case. Observe at least two resets, scheduled sampling steps, or independent startups per case, as applicable.
 - Log each draw and the value the stage applies, even when values repeat. Verify that each draw takes effect at the declared time. Check for missing or extra draws and updates.
-- Enable lighting and set `randomize_interval_steps` to 30 for each supported mode below.
-  - In modes that advance physics, including state and action replay without `--state_render_only`, test reset sampling both on and off. Expect one intensity draw and application per scene at reset when enabled and none at reset when disabled. Count the first control step after reset as step 1. Run 60 control steps without another reset. In both cases, sample and apply intensity exactly once at step 30 and once at step 60, and at no other step.
+- Enable lighting and set `randomize_interval_steps` to 30. Check each supported mode below.
+  - In modes that advance physics, including state and action replay without `--state_render_only`, test reset sampling both on and off. Expect one intensity draw and application per scene at reset when enabled and none at reset when disabled. Count the first control step after the initial reset as step 1. Run 60 control steps without another reset. In both cases, sample and apply intensity exactly once at step 30 and once at step 60, and at no other step.
+  - In parallel generation, repeat both cases with two active environments. Reset just one after step 20 and continue counting through step 60 without further resets. The only interval draw and update for the scene must occur at step 50. At the partial reset, expect one shared intensity draw and update if reset sampling is on and none if it is off.
+  - In evaluation, repeat with an automatic episode reset in one environment at step 20. With either reset sampling setting, expect no lighting change at that boundary. The scene must still sample and apply intensity once at step 30 and once at step 60, with no other interval updates.
   - For render-only replay, enable reset sampling. Render at least 60 frames after each reset in both single and batched replay. Verify one intensity draw and application per scene at reset and no interval draws or updates during those frames.
 - The variable case must show at least two distinct values. If draws repeat, collect more observations. The fixed case must show the configured value every time.
-- For each option that disables sampling, repeat the observation and verify that the disabled draws and updates stop. Check that other sampling times still follow the configuration. If R8 rules out the run, verify the rejection instead. Check scheduled and recorded poses against their own sources.
+- Zero joint noise and scheduled poses use fixed offsets. For the fixed joint case, verify zero offset from each affected joint's nominal reset position. For scheduled objects, verify the pose at reset matches the schedule with zero random offset. Both cases allow sampler calls with bounds `[0, 0]`. Log any such calls.
+- For options that stop sampling altogether, repeat the observation and verify that the disabled draws and updates stop. Check that other sampling times still follow the configuration. If R8 rules out the run, verify the rejection instead. Check restored poses against the recording.
 - When the selected options allow parallel environments, compare at least two active environments in the same scene to verify sharing.
 
 For each new or changed limit, exception, or exclusion, identify the affected inputs and cite the constraint or demonstrate it with otherwise valid inputs.
@@ -181,7 +204,8 @@ CI requires all of the following.
 - Every R4 combination has exactly one answer. Every unsupported answer has a reason.
 - R6 entries match the available properties, options, YAML paths, activation rules, defaults, value forms, limits, dependencies, and exceptions.
 - The R7 lists and all entry details match the fields and operators the commit can evaluate.
-- For every combination and property, the command's startup decision agrees with the file for inputs the command can resolve. Every shipped configuration passes for its supported uses.
+- For every combination, property, and option requirement, compare the command's startup decision with an independent reader's decision on the same available inputs. The reader uses the JSON file and its documented rules without running SimScale. Test each option conflict with valid and invalid inputs. Every shipped configuration passes for its supported uses.
+- When the controller is unknown at startup, compare the follower and reader using the rule that at least one controller must support the run. Check each named controller's answer separately against R4.
 - Tests cover every R8 example and each rejection category a command can receive. They verify the exit code, error message, and that Isaac Sim never starts on rejection.
 
 ### Conditions
