@@ -483,7 +483,11 @@ class TestResume:
         config = folder / "policy.json"
         config.write_text('{"version": 1}')
 
+        read_text = cli.read_text
+
         def read(path: Path) -> str:
+            if path != config:
+                return read_text(path)
             return self.read_replacement(folder, path)
 
         with (
