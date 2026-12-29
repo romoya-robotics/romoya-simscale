@@ -456,6 +456,31 @@ class TestResume:
         self.job.assert_not_called()
         assert not self.result.exists()
 
+    def test_unreadable_instance(self) -> None:
+        category = self.out / "pots"
+        for name in ("pot_1", "pot_2"):
+            instance = category / name
+            instance.mkdir(parents=True)
+            (instance / "asset_size.json").write_text("{}")
+            (instance / f"{name}.usd").touch()
+
+        def scan(path: str | Path | int) -> object:
+            if not isinstance(path, int) and Path(path) == category / "pot_2":
+                raise PermissionError(str(path))
+            return scandir(path)
+
+        with patch("os.scandir", scan), raises(PermissionError, match="pot_2"):
+            cli.discover_asset_selections(self.out, {"pot": "pots"})
+
+    @mark.parametrize("mode", [0o600, 0o640])
+    def test_summary_permissions(self, mode: int) -> None:
+        assert _run(self.out, [self.pair]) == 0
+        summary = self.out / "evaluation_summary.json"
+        summary.chmod(mode)
+        assert _run(self.out, [self.pair], "--resume") == 0
+        assert summary.stat().st_mode & 0o777 == mode
+        self.job.assert_called_once()
+
     def test_failed_summary(self) -> None:
         def fail(path: Path, _text: str) -> None:
             path.write_bytes(b"")
