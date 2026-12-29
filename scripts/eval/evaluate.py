@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 from importlib.machinery import PathFinder
@@ -17,12 +18,15 @@ import math
 from operator import attrgetter
 import os
 from pathlib import Path
+import select
 from stat import S_ISREG
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Any
+
+from inotify_simple import INotify, flags
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -157,6 +161,11 @@ def _prepare_video_directory(directory: Path, *, resume: bool) -> None:
 
 def main() -> int:
     """Distribute asset selections across devices and write the rollout summary."""
+    with ExitStack() as resources:
+        return _evaluate(resources)
+
+
+def _evaluate(resources: ExitStack) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--assets-root", type=Path,
@@ -291,9 +300,12 @@ def main() -> int:
     output_root = args.output_root.resolve()
     if output_root in parents or any(output_root.is_relative_to(root) for root in roots):
         raise ValueError(f"Choose an output directory separate from asset directories: {output_root}")
-    if output_root.is_relative_to(dataset):
-        output_root.mkdir(parents=True, exist_ok=True)
-    parent_versions = {path: _file_version(path.stat()) for path in parents}
+    parent_watch = resources.enter_context(INotify())
+    for parent in parents:
+        try:
+            parent_watch.add_watch(parent, flags.MOVE_SELF | flags.DELETE_SELF | flags.ONLYDIR)
+        except OSError as error:
+            raise OSError(error.errno, error.strerror, parent) from error
     versions_by_root = {root: _scan_tree(root) for root in roots}
     digests = {}
     for root, (members, _) in versions_by_root.items():
@@ -304,9 +316,10 @@ def main() -> int:
         digests[root] = sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
 
     def check_inputs(roots: set[Path]) -> None:
-        for path, version in parent_versions.items():
-            if _file_version(path.stat()) != version:
-                raise ValueError(f"Evaluation asset changed during this run: {path}")
+        poller = select.poll()
+        poller.register(parent_watch, select.POLLIN)
+        if poller.poll(0):
+            raise ValueError(f"Evaluation asset changed during this run: {dataset}")
         for root in roots:
             if _scan_tree(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
