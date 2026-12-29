@@ -283,11 +283,36 @@ class TestResume:
         self.job.assert_called_once()
         assert not self.result.exists()
 
+    @mark.parametrize("source", ["asset", "checkpoint", "model_path"])
+    @mark.parametrize("nested", [False, True])
+    def test_temporary_directory_swap(self, source: str, nested: bool) -> None:
+        root = self.asset if source == "asset" else self.out / "weights"
+        folder = root / "nested" if nested else root
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "input").write_bytes(b"original")
+        config = self.out / "policy.json"
+        settings = {} if source == "asset" else {source: str(root)}
+        config.write_text(json.dumps(settings))
+
+        def swap() -> None:
+            original = folder.rename(self.out / "original")
+            folder.mkdir()
+            (folder / "input").write_bytes(b"replacement")
+            folder.rename(self.out / "replacement")
+            original.rename(folder)
+
+        self.job.edit = swap
+        with raises(ValueError, match="changed during this run"):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_called_once()
+        assert not self.result.exists()
+
     def test_unchanged_pair_can_be_reused(self) -> None:
         mesh = self.asset / "object.usd"
         mesh.write_bytes(b"original")
         assert _run(self.out, [self.pair]) == 0
         utime(mesh, (1, 1))
+        utime(self.asset, (1, 1))
         (Path(self.other.assets["pot"]) / "new.usd").touch()
         self.job.reset_mock()
         assert _run(self.out, [self.pair, self.other], "--resume") == 0
