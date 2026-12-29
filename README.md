@@ -501,9 +501,11 @@ The launcher gives each worker a private snapshot of the policy settings and tas
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
-Each pair's signature covers its original asset paths and the contents of every file in those directories, including nested files. Use a new output root for runs from before signature version 19 or after adding, removing, or editing asset files.
+Each pair's signature covers its original asset paths and the contents of every file in those directories, including nested files. Use a new output root for runs from before signature version 22 or after adding, removing, or editing asset files.
 
 The launcher copies each distinct asset instance once per launch, including on resume. It hashes the copies and gives those same files to the simulator and policy. A temporary memory-mapped edit to a source file can leave its timestamps unchanged, but it cannot change a copy the worker already has. Keep the source files stable while the launcher copies them.
+
+The signature also covers directory names within each selected asset and local `checkpoint` or `model_path` tree. It records whether a tracked policy or model has an adjacent `data/` directory. If you add, remove, or rename a tracked directory, even an empty one, use a new output root. Changing only timestamps between runs is safe.
 
 Allow enough space in `TMPDIR` for all distinct selected instances. Keep dependencies inside each instance and use relative references. Absolute references can still read the original files. The launcher removes the copies when it exits normally.
 
@@ -519,7 +521,7 @@ The evaluator writes a temporary summary and atomically replaces `evaluation_sum
 
 Pass `--policy MODULE:FACTORY`. For the built-in YAM wrapper, also set `model` to `MODULE:CLASS` in the policy JSON. Both specifications require one colon, a name on each side and no whitespace. Custom factories can use their own model IDs, such as `local://pot/v1`. The evaluator records `model_path` when present and otherwise uses `checkpoint`. This value must be a string or null. The launcher checks these settings before writing a run signature.
 
-Before starting Isaac Sim, the launcher runs the worker script once per selected pair and requested device to locate the required modules. This check and the rollout use the same asset copies, JSON snapshots and GPU visibility. Both honor the worker's `PYTHONSAFEPATH` and `PYTHONPATH`, even when you launch the evaluator with `python -E`. Each process starts with an empty bytecode cache and disables automatic bytecode writes.
+Both `python scripts/eval/evaluate.py` and `python -m scripts.eval.evaluate` start the worker as a script. Before starting Isaac Sim, the launcher runs that script once per selected pair and requested device to locate the required modules. This check and the rollout use the same asset copies, JSON snapshots and GPU visibility. Both honor the worker's `PYTHONSAFEPATH` and `PYTHONPATH`, even when you launch the evaluator with `python -E`. Each process starts with an empty bytecode cache and disables automatic bytecode writes.
 
 Python's `find_spec` checks where each module would load, including in packages split with `pkgutil.extend_path`. **Parent package initializers run during this check, including on resume.** Keep them safe to run before Isaac Sim starts. Defer simulator imports and other startup work to the policy or model itself. The check does not call the factory or verify that the named factory or class exists.
 
@@ -535,11 +537,11 @@ The launcher must be able to list each directory under `simscale/configs/`, `che
 
 The evaluator hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it rechecks module paths and file metadata. If a check fails, that queue stops without publishing the affected result. Other workers may finish.
 
-Keep other directories and ZIP archives on the import path unchanged during a run. Python can cache which modules they contain. Use immutable versions for remote models. Use a new output root if you change other imported dependencies. Custom import hooks and `.pkg` files can introduce dependencies the evaluator cannot track. Modules outside the worker's reported search path can fail preflight.
+Keep other directories and ZIP archives on the import path unchanged during a run. Python can cache which modules they contain. Use immutable versions for remote models. Use a new output root if you change other imported dependencies or customize Python startup. Custom import hooks and `.pkg` files can introduce dependencies the evaluator cannot track. Modules outside the worker's reported search path can fail preflight.
 
 Use a positive integer for `n_action_steps`. A custom policy can set its `n_action_steps` attribute to a Python integer or a signed or unsigned NumPy integer. Booleans and durations are invalid. The count must stay constant and match any configured count. The worker checks it before rollout, after each action call and `on_episode_end` callback, and before saving. Without a configured count, the first published result sets the count for all pairs. On resume, saved results must agree on that count. If a worker reports a different count, the evaluator rejects its result before publication.
 
-The policy factory receives copies of the asset and configuration dictionaries. Use the temporary paths in `assets` and treat the files as read-only. Workers can share an instance. The category and instance names stay the same. Saved results record the original asset paths.
+The policy factory receives copies of the asset and configuration dictionaries. Use the temporary paths in `assets` and treat the files as read-only. Workers can share an instance. The category and instance names stay the same. Base policy decisions on relative paths and file contents. Temporary paths, directory listing order, and file metadata can vary across runs. Saved results record the original asset paths.
 
 The launcher does not copy checkpoints, model files, or policy code. Keep these files unchanged, including through writable memory maps. Metadata checks can miss edits through an existing mapping.
 

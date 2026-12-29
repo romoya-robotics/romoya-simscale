@@ -140,7 +140,7 @@ def _settings_digest(args: argparse.Namespace, files: InputFiles, policy_config:
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=19, files={})
+    settings.update(signature_version=22, files={})
     for path, bindings in sorted(files.items()):
         with open(path, "rb", opener=regular_opener) as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -337,12 +337,9 @@ def _evaluate(resources: ExitStack) -> int:
     def watch_parents(paths: Iterable[Path]) -> None:
         mask = flags.MOVE_SELF | flags.DELETE_SELF | flags.ONLYDIR
         for path in paths:
-            absolute = path.absolute()
-            if absolute.parent in watched:
-                continue
-            for parent in reversed(absolute.parents):
+            for parent in path.absolute().parents:
                 if parent in watched:
-                    continue
+                    break
                 try:
                     parent_watch.add_watch(parent, mask)
                 except OSError as error:
@@ -384,9 +381,9 @@ def _evaluate(resources: ExitStack) -> int:
     copies = {root: staging / str(i) / root.parent.name / root.name for i, root in enumerate(roots)}
     digests = {}
     for root, (members, directories) in versions_by_root.items():
-        for directory in directories:
-            (copies[root] / directory.relative_to(root)).mkdir(parents=True, exist_ok=True)
-        contents = {}
+        contents: dict[str, str | None] = {str(path.relative_to(root)): None for path in directories}
+        for directory in contents:
+            (copies[root] / directory).mkdir(parents=True, exist_ok=True)
         for member in members:
             relative = member.relative_to(root)
             with open(member, "rb", opener=regular_opener) as source, (copies[root] / relative).open("x+b") as copy:
@@ -440,6 +437,8 @@ def _evaluate(resources: ExitStack) -> int:
             if _file_version(path.stat()) != configs.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
 
+    input_directories = sorted(str(path) for path in versions.keys() - files.keys())
+    settings_digest = sha256(json.dumps([settings_digest, input_directories]).encode()).hexdigest()
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
     type Job = tuple[Path, list[str], Path, str]
     expected = dict(n_episodes=args.episodes, model_path=expected_model_path, timeout_steps=args.timeout_steps)
@@ -550,12 +549,8 @@ def _evaluate(resources: ExitStack) -> int:
         pending = Path(directory) / destination.name
         pending.write_text(json.dumps(summary, indent=2) + "\n")
         check_file(destination)
-        try:
-            mode = destination.stat().st_mode
-        except FileNotFoundError:
-            pass
-        else:
-            pending.chmod(mode & 0o777)
+        if destination.exists():
+            pending.chmod(destination.stat().st_mode & 0o777)
         pending.replace(destination)
     print(f"{len(completed)} asset selections; global success="
           f"{summary['global_success_rate']:.3f}; {destination}")

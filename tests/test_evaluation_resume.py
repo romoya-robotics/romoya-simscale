@@ -18,7 +18,6 @@ import numpy as np
 from pytest import CaptureFixture, MonkeyPatch, fixture, mark, raises
 
 from scripts.eval import evaluate as cli
-from simscale.configs import loader
 from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation, result_checksum
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
@@ -57,15 +56,14 @@ class TestResume:
         def finish(command: list[str], **kwargs: object) -> Mock:
             output = Path(command[command.index("--output") + 1])
             assets: dict[str, str] = {}
+            model_path = None
             for i, arg in enumerate(command):
                 if arg == "--asset":
                     role, path = command[i + 1].split("=", 1)
                     assets[role] = path
-            model_path = None
-            if "--policy-config" in command:
-                config = Path(command[command.index("--policy-config") + 1])
-                values = json.loads(config.read_bytes())
-                model_path = values.get("model_path", values.get("checkpoint"))
+                elif arg == "--policy-config":
+                    cfg = json.loads(Path(command[i + 1]).read_bytes())
+                    model_path = cfg.get("model_path", cfg.get("checkpoint"))
             self.job.edit()
             Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
                 output, assets_instance_paths=assets, model_path=model_path,
@@ -400,23 +398,21 @@ class TestResume:
     @mark.parametrize("safe", [True, False])
     def test_local_policy(self, safe: bool, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.setenv("PYTHONSAFEPATH", "1" if safe else "")
-        launcher = self.out / "scripts/eval/evaluate.py"
+        monkeypatch.setattr(cli, "__file__", self.out / "scripts/eval/run.py")
         policy = self.out / "simscale/evaluation/test_policy.py"
         policy.parent.mkdir(parents=True)
-        policy.write_text("gain = 1")
         copyfile(WORKER, policy.with_name("worker.py"))
-        with patch.object(cli, "__file__", str(launcher)):
-            assert _run(self.out, [self.pair]) == 0
-            policy.write_text("gain = 2")
-            if safe:
-                assert _run(self.out, [self.pair], "--resume") == 0
-                self.job.assert_called_once()
-            else:
-                self.reject([self.pair], "settings or inputs")
+        policy.write_text("gain = 1")
+        assert _run(self.out, [self.pair]) == 0
+        policy.write_text("gain = 2")
+        if safe:
+            assert _run(self.out, [self.pair], "--resume") == 0
+            self.job.assert_called_once()
+        else:
+            self.reject([self.pair], "settings or inputs")
 
-    @mark.parametrize("spec", [
-        "", "os", "os:", ":p", "os:p:x", "os: ", "missing.module:p",
-    ])
+    @mark.parametrize("spec", ["", "os", "os:", ":p", "os:p:x", "os: ",
+                               "missing.module:p"])
     def test_invalid_policy(self, spec: str) -> None:
         error = "missing.module" if "missing" in spec else "MODULE:FACTORY"
         self.reject([self.pair], error, f"--policy={spec}")
@@ -464,7 +460,7 @@ class TestResume:
         self.reject([self.pair], "settings", flag)
 
     def test_balance_pending_pairs(self, capsys: CaptureFixture[str]) -> None:
-        pairs = [Pair(f"pair{i}", self.pair.assets) for i in range(6)]
+        pairs = [Pair(f"pair{i}", self.pair.assets) for i in range(8)]
         assert _run(self.out, pairs[::2], "--devices=0") == 0
         self.job.reset_mock()
         flags = ("--devices=4,7", "--resume")
@@ -474,8 +470,8 @@ class TestResume:
         self.job.assert_not_called()
         assert _run(self.out, pairs, *flags) == 0
         envs = [call.kwargs["env"] for call in self.job.call_args_list]
-        assert len(envs) == 3
-        assert {e["CUDA_VISIBLE_DEVICES"] for e in envs} == {"4", "7"}
+        devices = [e["CUDA_VISIBLE_DEVICES"] for e in envs]
+        assert sorted(devices) == ["4", "4", "7", "7"]
 
     @mark.parametrize("field,wrong", [
         ("n_episodes", 2), ("timeout_steps", 1), ("success_rate", 0.5),
@@ -547,8 +543,14 @@ class TestResume:
         self.reject([self.pair], error, "--record-video")
 
     @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py",
+                               "simscale/evaluation/test_policy.py",
                                "data/pot.npz", "simscale/configs/task.yaml"])
     def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        monkeypatch.setattr(cli, "__file__", self.out / "scripts/eval/run.py")
+        worker = self.out / "simscale/evaluation/worker.py"
+        worker.parent.mkdir(parents=True)
+        copyfile(WORKER, worker)
         configs = self.out / "simscale/configs"
         configs.mkdir(parents=True)
         monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
@@ -590,6 +592,28 @@ class TestResume:
         self.job.edit = Mock()
         assert _run(self.out, [self.pair], "--resume") == 0
         assert self.job.call_count == 2
+
+    @mark.parametrize("source", ["asset", "checkpoint", "model_path", "data"])
+    @mark.parametrize("remove", [False, True])
+    def test_empty_directory(self, source: str, remove: bool) -> None:
+        (self.out / "test_policy.py").touch()
+        root = self.asset if source == "asset" else self.out / "weights"
+        root.mkdir(exist_ok=True)
+        config = self.out / "policy.json"
+        settings = {} if source in {"asset", "data"} else {source: str(root)}
+        config.write_text(json.dumps(settings))
+        flag = f"--policy-config={config}"
+        folder = self.out / "data" if source == "data" else root / "textures"
+        if remove:
+            folder.mkdir()
+        self.job.side_effect = InterruptedError if settings else None
+        with raises(InterruptedError) if settings else nullcontext():
+            assert _run(self.out, [self.pair], flag) == 0
+        if remove:
+            folder.rmdir()
+        else:
+            folder.mkdir()
+        self.reject([self.pair], "settings or inputs", flag)
 
     @mark.parametrize("name,before,after", [
         ("asset_size.json", b'{"size":{"z":1}}', b'{"size":{"z":2}}'),
@@ -780,10 +804,8 @@ class TestResume:
                 (self.asset / "new.usd").touch()
             return read(path)
 
-        with (
-            patch.object(cli, "read_text", edit),
-            raises(ValueError, match="asset changed"),
-        ):
+        changed = raises(ValueError, match="asset changed")
+        with patch.object(cli, "read_text", edit), changed:
             _run(self.out, [self.pair, self.other], "--resume")
         self.job.assert_not_called()
 
@@ -794,7 +816,7 @@ class TestResume:
     ) -> None:
         configs = self.out / "simscale/configs"
         configs.mkdir(parents=True)
-        monkeypatch.setattr(loader, "__file__", configs / "loader.py")
+        monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
         (self.out / "test_policy.py").touch()
         root = self.out / "weights"
         tracked = {
@@ -828,22 +850,6 @@ class TestResume:
         assert self.job.call_count == int(during_worker)
         assert not self.result.exists()
 
-    def test_unreadable_instance(self) -> None:
-        category = self.out / "pots"
-        for name in ("pot_1", "pot_2"):
-            instance = category / name
-            instance.mkdir(parents=True)
-            (instance / "asset_size.json").write_text("{}")
-            (instance / f"{name}.usd").touch()
-
-        def scan(path: str | Path | int) -> object:
-            if not isinstance(path, int) and Path(path) == category / "pot_2":
-                raise PermissionError(str(path))
-            return scandir(path)
-
-        with patch("os.scandir", scan), raises(PermissionError, match="pot_2"):
-            cli.discover_asset_selections(self.out, {"pot": "pots"})
-
     @mark.parametrize("mode", [0o600, 0o640])
     def test_summary_replacement(self, mode: int) -> None:
         def fail(path: Path, _text: str) -> None:
@@ -854,10 +860,8 @@ class TestResume:
         summary = self.out / "evaluation_summary.json"
         summary.chmod(mode)
         before = summary.read_bytes()
-        with (
-            patch.object(Path, "write_text", fail),
-            raises(OSError, match="disk full"),
-        ):
+        disk_full = raises(OSError, match="disk full")
+        with patch.object(Path, "write_text", fail), disk_full:
             _run(self.out, [self.pair], "--resume")
         assert summary.read_bytes() == before
         self.job.assert_called_once()
@@ -882,6 +886,14 @@ def test_mixed_usd_formats(tmp_path: Path, pairing: str) -> None:
     directory.mkdir(parents=True)
     (invalid / "asset_size.json").write_text("{}")
     (directory / "nested.usd").touch()
+
+    def scan(path: str | Path | int) -> object:
+        if not isinstance(path, int) and Path(path) == tmp_path / "pots/pot_2":
+            raise PermissionError(str(path))
+        return scandir(path)
+
+    with patch("os.scandir", scan), raises(PermissionError, match="pot_2"):
+        cli.discover_asset_selections(tmp_path, roles, pairing=pairing)
     pairs = cli.discover_asset_selections(tmp_path, roles, pairing=pairing)
     expected = (
         ["0", "1", "2"]
@@ -947,9 +959,8 @@ def test_cli_detects_worker_policy_edit(
     encoding = "utf-16-le" if ignore_env else "utf-8"
     env = dict(os.environ, PYTHONIOENCODING=encoding)
     env["PYTHONPATH"] = os.pathsep.join(map(str, paths))
-    clean = ("CUDA_VISIBLE_DEVICES", "PYTHONSAFEPATH", "PYTHONPYCACHEPREFIX")
-    for key in clean:
-        env.pop(key, None)
+    for k in ("CUDA_VISIBLE_DEVICES", "PYTHONSAFEPATH", "PYTHONPYCACHEPREFIX"):
+        env.pop(k, None)
     entry = ["-m", "scripts.eval.evaluate"] if module else [str(launcher)]
     device = "4" if startup == "device" else "cpu"
     command = [
