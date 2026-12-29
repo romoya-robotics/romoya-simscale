@@ -57,12 +57,20 @@ def _directory_files(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
             yield path, info
 
 
-def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path) -> InputFiles:
+def _worker_search_path(worker: Path) -> tuple[str, ...]:
+    """Read the worker interpreter's import roots without the launcher's Python flags."""
+    output = subprocess.check_output(
+        [sys.executable, "-B", "-P", "-c", "import json, sys; print(json.dumps(sys.path))"],
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    )
     roots = [str(worker.parents[2])]
     if not os.environ.get("PYTHONSAFEPATH"):
         roots.append(str(worker.parent))
-    inherited = sys.path[2:] if __name__ == "__main__" and not sys.flags.safe_path else sys.path
-    roots.extend(inherited)
+    roots.extend(json.loads(output.splitlines()[-1]))
+    return tuple(dict.fromkeys(roots))
+
+
+def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[str, ...]) -> InputFiles:
     paths: InputFiles = {}
     for key in ("model_path", "checkpoint"):
         if isinstance(value := config.get(key), str) and value:
@@ -73,14 +81,14 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
                 paths[root] = []
     modules = (args.policy, config.get("model"))
     for module in (m for m in modules if isinstance(m, str) and m):
-        search = list(dict.fromkeys(roots))
+        search = roots
         for part in module.partition(":")[0].split("."):
             specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
             for rank, spec in enumerate(specs):
                 if spec.origin:
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
-            search = [loc for spec in specs for loc in spec.submodule_search_locations or ()]
+            search = tuple(loc for spec in specs for loc in spec.submodule_search_locations or ())
     return paths
 
 
@@ -96,7 +104,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=4, files={})
+    settings.update(signature_version=5, files={})
     for path, bindings in files.items():
         with path.open("rb") as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -247,7 +255,8 @@ def main() -> int:
         parser.error("--task-overrides must contain a JSON object")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
     expected_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
-    files = _input_files(args, policy_config, worker)
+    search_path = _worker_search_path(worker)
+    files = _input_files(args, policy_config, search_path)
     versions = {path: _file_version(path.stat()) for path in files} | configs
     settings_digest = _run_signature(args, files, policy_config, task_overrides)
 
@@ -270,7 +279,7 @@ def main() -> int:
         for root in roots:
             if asset_files(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
-        current = _input_files(args, policy_config, worker)
+        current = _input_files(args, policy_config, search_path)
         for path in current.keys() | versions.keys():
             if current.get(path) != files.get(path) or _file_version(path.stat()) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")

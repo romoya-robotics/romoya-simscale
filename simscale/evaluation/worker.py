@@ -10,6 +10,7 @@ import random
 import sys
 import time
 import traceback
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -124,7 +125,11 @@ def main() -> int:
         recorder = None
         try:
             policy = _factory(args.policy)(env=env, assets=assets.copy(), config=policy_config.copy())
-            steps = action_steps(getattr(policy, "n_action_steps", configured_steps or 1), expected=configured_steps)
+
+            def policy_steps(expected: int | None) -> int:
+                return action_steps(getattr(policy, "n_action_steps", configured_steps or 1), expected=expected)
+
+            steps = policy_steps(configured_steps)
             act = policy.act if hasattr(policy, "act") else policy
             if not callable(act):
                 raise TypeError("Policy factory must return a callable or an object with act(observations)")
@@ -137,7 +142,7 @@ def main() -> int:
                     max_episodes_per_slot=episode_targets(args.episodes, args.num_envs),
                 )
 
-            def act_and_record(observations):
+            def act_and_record(observations: Any) -> Any:
                 observations = downsample_policy_rgb(
                     observations, int(env.cfg._image_downsample_factor))
                 if recorder is not None:
@@ -145,7 +150,9 @@ def main() -> int:
                 if args.task_description is not None:
                     observations = {**observations, "task_description": args.task_description}
                 with torch.no_grad():
-                    return act(observations)
+                    actions = act(observations)
+                policy_steps(steps)
+                return actions
 
             def finished(episode):
                 if recorder is not None:
@@ -156,9 +163,10 @@ def main() -> int:
                 print(f"[evaluation] slot={episode.environment} episode={episode.local_index} "
                       f"success={int(episode.success)} steps={episode.action_calls}", flush=True)
 
-            def reset_slot(slot):
+            def reset_slot(slot: int) -> None:
                 if hasattr(policy, "on_episode_end"):
                     policy.on_episode_end(slot)
+                    policy_steps(steps)
 
             started = time.monotonic()
             result = evaluate(env, act_and_record, episodes=args.episodes,
@@ -169,10 +177,9 @@ def main() -> int:
             model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
             if model_path is not None and not isinstance(model_path, str):
                 raise TypeError("model_path or checkpoint in policy config must be a string")
-            n_action_steps = action_steps(getattr(policy, "n_action_steps", configured_steps or 1), expected=steps)
             result.save(
                 args.output, assets_instance_paths=assets, model_path=model_path,
-                timeout_steps=args.timeout_steps, n_action_steps=n_action_steps,
+                timeout_steps=args.timeout_steps, n_action_steps=policy_steps(steps),
             )
             print(f"[evaluation] {len(result.episodes)} episodes; success={result.success_rate:.3f}; "
                   f"elapsed={elapsed:.1f}s; output={args.output}", flush=True)
