@@ -44,11 +44,7 @@ def _instances(directory: Path) -> list[Path]:
         if not path.is_dir() or not (path / "asset_size.json").is_file():
             continue
         with os.scandir(path) as entries:
-            if any(
-                Path(entry.name).suffix.lower() in USD_EXTENSIONS
-                and entry.is_file()
-                for entry in entries
-            ):
+            if any(Path(entry.name).suffix.lower() in USD_EXTENSIONS and entry.is_file() for entry in entries):
                 instances.append(path)
     if not instances:
         raise ValueError(f"No USD asset instances with asset_size.json in {directory}")
