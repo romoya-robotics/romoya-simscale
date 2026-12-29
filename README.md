@@ -488,9 +488,9 @@ On resume, the evaluator checks the recordings before it skips a pair. If a save
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
-Each pair's signature covers the paths and contents of all files in its asset directories, including nested files. The evaluator hashes each distinct asset directory once per launch. Use a new output root if you add, remove, or edit asset files. Keep all dependencies inside their asset instance directories. Use regular files and directories for local inputs and write outputs elsewhere.
+Each pair's signature covers the paths and contents of all files in its asset directories, including nested files. The evaluator hashes each distinct asset directory once per launch. Use a new output root if you add, remove, or edit asset files. Keep all dependencies inside their asset instance directories. Use regular files and directories for local inputs. Choose a separate output folder outside the asset instances and checkpoints. Do not use the asset root or a category directory itself as the output folder.
 
-Keep input directories in place until the run ends. Before and after each worker, the evaluator checks file and directory metadata for the selected assets and any `checkpoint` or `model_path` directories. These checks include the roots and all subdirectories. Even a temporary swap can change directory metadata and stop the queue. Directory timestamps alone do not affect a later resume.
+Keep input directories in place until the run ends. Before and after each worker, the evaluator checks file and directory metadata in the selected asset instances and any `checkpoint` or `model_path` directories. It also checks each directory from `--assets-root` through the selected categories, including `objects/` when present. Even a temporary swap can change directory metadata and stop the queue. Directory timestamps alone do not affect a later resume.
 
 If the evaluator cannot list an asset or checkpoint directory during discovery or preflight, it stops before launching workers or changing saved results.
 

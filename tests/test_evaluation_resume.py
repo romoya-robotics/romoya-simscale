@@ -324,8 +324,8 @@ class TestResume:
         data = root / "nested" if location == "nested" else root
         folder = {
             "dataset": dataset, "objects": dataset / "objects",
-            "category": self.asset.parent, "root": root, "nested": data,
-        }[location]
+            "category": self.asset.parent,
+        }.get(location, data)
         data.mkdir(parents=True, exist_ok=True)
         (data / "input").write_bytes(b"original")
         config = self.out / "policy.json"
@@ -362,12 +362,18 @@ class TestResume:
         assert _run(self.out, [self.other], "--resume") == 0
         self.job.assert_not_called()
 
+    def test_output_inside_asset(self) -> None:
+        with raises(ValueError, match="separate"):
+            _run(self.asset / "results", [self.pair])
+        assert not (self.asset / "results").exists()
+
     def test_shared_asset(self) -> None:
         mesh = self.asset / "object.usd"
         mesh.touch()
-        shared = Pair("shared", self.pair.assets)
+        pairs = [self.pair, Pair("shared", self.pair.assets)]
         with patch.object(cli, "file_digest", wraps=cli.file_digest) as digest:
-            assert _run(self.out, [self.pair, shared]) == 0
+            root = self.out / "assets"
+            assert _run(root / "out", pairs, f"--assets-root={root}") == 0
         files = [call.args[0].name for call in digest.call_args_list]
         assert files.count(str(mesh)) == 1
 
