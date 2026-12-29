@@ -383,6 +383,10 @@ Generation and streamed replay check for missing or truncated PNGs before publis
 
 A failed metadata write can leave different episode counts in LeRobot’s `meta/info.json` and `meta/episodes.jsonl`. Resume stops if those counts disagree or required metadata is missing. Preserve the original output for inspection and start a new run in a separate folder.
 
+If a camera video is missing or has the wrong frame count, `--resume` checks the numbered PNGs before rebuilding it. If a PNG is missing or truncated, resume stops. Restore the original frame from a backup and retry. If you cannot restore it, start a new run in a different output folder.
+
+Generation and streamed replay keep the source PNGs if the encoder produces a video with the wrong frame count. Fix the cause of the encoding failure. For generation, restart with `--resume` so the recorder can move the incomplete video aside and rebuild it from the retained PNGs.
+
 MimicGen buffers each trial until it succeeds or fails. Resetting an environment discards its buffered state and camera frames. Other environments keep their trials. If you stop during a trial, resume generates a new trial. For files written in streaming mode, resume excludes a final episode marked `_in_progress` and moves it to `_resume_quarantine` when the recorder reopens the file for writing.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
