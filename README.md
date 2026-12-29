@@ -411,7 +411,7 @@ Each instance directory must contain `asset_size.json` and a regular `.usd`, `.u
 
 By default, every category must have the same numeric instance suffixes. The scripted pot policy requires matching indices. For policies that support every combination, use `--pairing cartesian`. Add `--dry-run` to list the selected pairs without starting Isaac Sim.
 
-**Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. List each GPU once. The launcher rejects duplicate IDs, including `0,00`, even with `--dry-run`. Each GPU runs one pair at a time with `--num-envs` parallel environments.
+**Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. List each GPU once. Use one identifier format per run. Choose decimal indices, GPU UUIDs or MIG IDs. Use the same MIG ID format throughout the list. The launcher rejects mixed formats, repeated indices such as `0,00` and overlapping UUID prefixes, even with `--dry-run`. Each listed device runs one pair at a time with `--num-envs` parallel environments.
 
 #### Plug In Your Model
 
@@ -486,7 +486,7 @@ The evaluator checks every selected pair before starting workers or changing sav
 
 The number of recordings labeled `success` must agree with the saved success rate. The first-frame check does not verify later frames. Restore damaged recordings or choose a new output root.
 
-Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths.
+Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths. The launcher takes a private snapshot of the policy settings and task overrides it uses for the run signature. Workers read that snapshot even if the original JSON files move during startup. Keep the originals in place for the launcher's file checks.
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 

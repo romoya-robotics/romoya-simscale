@@ -14,11 +14,13 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 from importlib.machinery import PathFinder
+from itertools import pairwise
 import json
 import math
 from operator import attrgetter
 import os
 from pathlib import Path
+import re
 import select
 from stat import S_ISREG
 import subprocess
@@ -99,8 +101,7 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], worker: Path)
     return paths, versions
 
 
-def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: dict, task_overrides: dict) -> str:
-    """Identify the policy and rollout settings used for one asset selection."""
+def _settings_digest(args: argparse.Namespace, files: InputFiles, policy_config: dict, task_overrides: dict) -> str:
     excluded = {
         "asset_category", "assets_root", "devices", "dry_run", "output_root",
         "pairing", "policy_config", "resume", "task_overrides",
@@ -111,7 +112,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=13, files={})
+    settings.update(signature_version=15, files={})
     for path, bindings in files.items():
         with open(path, "rb", opener=regular_opener) as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -225,7 +226,16 @@ def _evaluate(resources: ExitStack) -> int:
     devices = [item.strip() for item in args.devices.split(",")]
     if not devices or any(not item for item in devices) or ("cpu" in devices and len(devices) != 1):
         parser.error("--devices must be comma-separated GPU IDs or cpu")
-    if len({d.lstrip("0") if d.isdecimal() else d for d in devices}) != len(devices):
+    duplicate = False
+    if all(re.fullmatch("[0-9]{1,10}", d) and int(d) < 2**31 for d in devices):
+        devices = [str(int(d)) for d in devices]
+        duplicate = len(set(devices)) != len(devices)
+    elif devices != ["cpu"]:
+        formats = ("GPU-[0-9a-fA-F-]+", "MIG-[0-9a-fA-F-]+", "MIG-GPU-[0-9a-fA-F-]+/[0-9]+/[0-9]+")
+        if not any(all(re.fullmatch(pattern, d) for d in devices) for pattern in formats):
+            parser.error(f"Use one format for --devices (GPU indices, GPU UUIDs or MIG IDs): {args.devices}")
+        duplicate = any(b.startswith(a) for a, b in pairwise(sorted(d.lower() for d in devices)))
+    if duplicate:
         parser.error(f"Duplicate GPU IDs in --devices: {args.devices}")
     if args.record_video and "rgb" not in [part.strip() for part in args.observations.split(",")]:
         parser.error("--record-video requires rgb observations")
@@ -321,9 +331,7 @@ def _evaluate(resources: ExitStack) -> int:
         raise ValueError(f"Choose an output directory separate from asset directories: {output_root}")
     watch_parents(roots)
     watch_parents(versions)
-    settings_digest = _run_signature(
-        args, files, policy_config, task_overrides,
-    )
+    settings_digest = _settings_digest(args, files, policy_config, task_overrides)
     versions_by_root = {root: _scan_tree(root) for root in roots}
     digests = {}
     for root, (members, _) in versions_by_root.items():
@@ -337,10 +345,7 @@ def _evaluate(resources: ExitStack) -> int:
         poller = select.poll()
         poller.register(parent_watch, select.POLLIN)
         if poller.poll(0):
-            raise ValueError(
-                "An evaluation input or asset changed during this run. "
-                "A parent directory moved or was deleted."
-            )
+            raise ValueError("An input or asset changed during this run. A parent directory moved or was deleted.")
         for root in roots:
             if _scan_tree(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
@@ -442,7 +447,14 @@ def _evaluate(resources: ExitStack) -> int:
                 print(f"[evaluation] Published {output}", file=log)
 
     check_inputs(roots)
-    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+    with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        for flag, source, settings in (("--policy-config", args.policy_config, policy_config),
+                                       ("--task-overrides", args.task_overrides, task_overrides)):
+            if source is not None:
+                snapshot = Path(directory) / f"{flag[2:]}.json"
+                snapshot.write_text(json.dumps(settings))
+                for _, _, command in records:
+                    command[command.index(flag) + 1] = str(snapshot)
         futures = [pool.submit(run_queue, device, jobs) for device, jobs in zip(devices, queues, strict=True) if jobs]
         for future in as_completed(futures):
             future.result()

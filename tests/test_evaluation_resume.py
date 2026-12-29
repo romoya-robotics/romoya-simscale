@@ -71,6 +71,34 @@ class TestResume:
         self.job.assert_not_called()
         assert snapshot() == before
 
+    @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
+    def test_config_swap(self, flag: str) -> None:
+        folder = self.out / "settings"
+        folder.mkdir()
+        path = folder / "settings.json"
+        path.write_text('{"sim": {"decimation": 2}}')
+
+        def read_settings(command: list[str], **_: object) -> int:
+            original = folder.rename(self.out / "original")
+            folder.mkdir()
+            path.write_text('{"changed": true}')
+            settings = Path(command[command.index(flag) + 1]).read_text()
+            folder.rename(self.out / "replacement")
+            original.rename(folder)
+            assert json.loads(settings) == {"sim": {"decimation": 2}}
+            return 1
+
+        self.job.side_effect = read_settings
+        with raises(ValueError, match="changed during this run"):
+            _run(self.out, [self.pair], f"{flag}={path}")
+        self.job.assert_called_once()
+        assert not self.result.exists()
+
+    @mark.parametrize("ids", ["0,+0", "0,-0", "0,GPU-abc", "GPU-ab,GPU-abc"])
+    def test_ambiguous_devices(self, ids: str) -> None:
+        with raises(SystemExit, match="2"):
+            _run(self.out, [self.pair], f"--devices={ids}", "--dry-run")
+
     def test_regular_configs(self) -> None:
         policy = self.out / "policy.json"
         policy.write_text('{"n_action_steps": 1}')
@@ -92,9 +120,12 @@ class TestResume:
     @mark.parametrize("name", [
         "pair/eval_metadata.json", "pair/.eval_run_signature",
         "pair/worker.log", "evaluation_summary.json",
-        "policy.json", "overrides.json",
+        "policy.json", "overrides.json", "data/invalid.npz",
     ])
     def test_named_pipe(self, name: str) -> None:
+        if name.endswith(".npz"):
+            (self.out / "test_policy.py").touch()
+            (self.out / "data").mkdir()
         assert _run(self.out, [self.pair]) == 0
         pipe = self.out / name
         options = {
@@ -106,15 +137,12 @@ class TestResume:
         pipe.unlink(missing_ok=True)
         os.mkfifo(pipe)
 
-        args = [options[name]] if name in options else []
-        self.reject_pipe(pipe, *args)
-
-    def reject_pipe(self, pipe: Path, *args: str) -> None:
         def guard(path: Path, *_args: object, **kwargs: object) -> object:
             if path == pipe and not kwargs.get("opener"):
                 raise AssertionError(f"Blocking open on {pipe}")
             return DEFAULT
 
+        args = [options[name]] if name in options else []
         with (
             patch("io.open", wraps=io.open, side_effect=guard),
             patch("builtins.open", wraps=open, side_effect=guard),
@@ -134,14 +162,6 @@ class TestResume:
         assert devices in capsys.readouterr().err
         self.job.assert_not_called()
         assert not self.result.parent.exists()
-
-    def test_trajectory_pipe(self) -> None:
-        (self.out / "test_policy.py").touch()
-        pipe = self.out / "data/invalid.npz"
-        pipe.parent.mkdir()
-        os.mkfifo(pipe)
-
-        self.reject_pipe(pipe)
 
     @mark.parametrize("arg", ["--devices=0", "--devices=0,1", "--devices=cpu"])
     @mark.parametrize("case", list(product((True, False), repeat=3)))
@@ -208,12 +228,8 @@ class TestResume:
         original = json.loads(summary_path.read_text())["results"][0]
         saved = json.loads(self.result.read_text()) | {"success_rate": 0}
         self.job.edit = lambda: self.result.write_text(json.dumps(saved))
-        assert (
-            _run(
-                self.out, [self.pair, self.other], "--devices=4,7", "--resume"
-            )
-            == 0
-        )
+        pairs = [self.pair, self.other]
+        assert _run(self.out, pairs, "--devices=4,7", "--resume") == 0
         assert self.job.call_count == 2
         assert self.job.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "7"
         summary = json.loads(summary_path.read_text())
@@ -361,8 +377,7 @@ class TestResume:
         (root / name).write_bytes(b"original")
 
         def swap() -> None:
-            original = self.out / "original"
-            root.rename(original)
+            original = root.rename(self.out / "original")
             root.mkdir()
             (root / name).write_bytes(b"replacement")
             root.rename(self.out / "replacement")
@@ -536,10 +551,8 @@ class TestResume:
 
         self.job.edit = Barrier(2, action=swap, timeout=10).wait
         with raises(ValueError, match="asset changed"):
-            _run(
-                self.out, [self.pair, self.other],
-                f"--assets-root={dataset}", "--devices=0,1",
-            )
+            args = [f"--assets-root={dataset}", "--devices=0,1"]
+            _run(self.out, [self.pair, self.other], *args)
         assert self.job.call_count == 2
         assert not list(self.out.rglob("eval_metadata.json"))
 
