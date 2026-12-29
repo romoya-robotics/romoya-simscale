@@ -84,23 +84,30 @@ def test_stationary_arms_with_moving_object(
 
 @pytest.mark.parametrize("saved", [slice(3), slice(1, 4)], ids=["pre", "post"])
 @pytest.mark.parametrize("shape", [(3, 6), (3, 1, 6), (3, 2, 3)])
+@pytest.mark.parametrize("first", [(0.0, 0.0), (0.4, -0.03)])
 def test_right_arm_motion_resolves_timing(
-    saved: slice, shape: tuple[int, ...], caplog: pytest.LogCaptureFixture
+    saved: slice, shape: tuple[int, ...], first: tuple[float, float],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     episode = Episode(14, saved)
     positions = torch.zeros(4, 7)
     positions[:, 0] = torch.tensor([0.0, 0.0, 0.1, 0.2])
+    positions[0, 0], positions[0, 6] = first
     right_arm = episode.states["articulation"]["right_arm"]
     right_arm["joint_position"] = positions[saved]
     obs = episode.raw["obs"]
     obs["right_arm_joint_pos"] = positions[:3, :6].reshape(shape)
+    obs["right_gripper_state"] = positions[:3, 6:7]
     episode.states["rigid_object"]["pot"]["root_pose"][0, 2] = 0.30
     timeline = ReplayTimeline(episode)
     for index, (state, _) in enumerate(timeline.steps()):
         assert state is not None
         joints = state["articulation"]["right_arm"]["joint_position"]
         assert torch.equal(joints[0], positions[index])
-    assert not caplog.messages
+    reset = episode.initial["articulation"]["right_arm"]["joint_position"]
+    assert not reset.any()
+    if first == (0.0, 0.0) or saved == slice(3):
+        assert not caplog.messages
 
 
 @pytest.mark.parametrize("width", [14, 16])
