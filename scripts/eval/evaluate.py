@@ -69,11 +69,11 @@ def _worker_environment(device: str, directory: str) -> dict[str, str]:
     return environment
 
 
-def _worker_search_path(worker: Path, device: str) -> tuple[str, ...]:
+def _worker_search_path(command: list[str], device: str) -> tuple[str, ...]:
     with TemporaryDirectory() as directory:
         output = Path(directory) / "paths.json"
         subprocess.check_call(
-            [sys.executable, str(worker), "--report-search-path", str(output)],
+            [command[0], "-X", f"simscale_report_path={output}", *command[1:]],
             env=_worker_environment(device, directory),
             stdout=subprocess.DEVNULL,
         )
@@ -107,6 +107,8 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
             search = tuple(loc for spec in specs for loc in spec.submodule_search_locations or ())
+        if (module == args.policy or ":" in module) and not any(spec.origin for spec in specs):
+            raise ValueError(f"Cannot resolve module {module!r} on all requested devices {args.devices}")
     versions.update((path, _file_version(path.stat())) for path in paths if path not in versions)
     return paths, versions
 
@@ -123,7 +125,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=9, files={})
+    settings.update(signature_version=10, files={})
     for path, bindings in files.items():
         with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as stream:
             if not os.path.isfile(stream.fileno()):
@@ -267,6 +269,7 @@ def main() -> int:
         if args.record_video:
             command += ["--record-video-dir", str(output.parent / "videos"),
                         "--video-camera", args.video_camera]
+        command += ["--device", "cpu" if devices == ["cpu"] else "cuda:0"]
         records.append((pair, output, command))
 
     if args.dry_run:
@@ -286,7 +289,10 @@ def main() -> int:
         parser.error("--task-overrides must contain a JSON object")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
     expected_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
-    search_paths = {_worker_search_path(worker, device): device for device in dict.fromkeys(devices)}
+    search_paths = {
+        _worker_search_path(command, device): f"{device} (pair {pair.name})"
+        for pair, _, command in records for device in devices
+    }
     first, *others = search_paths
 
     def worker_inputs() -> tuple[InputFiles, Versions]:
@@ -422,7 +428,6 @@ def main() -> int:
                     pending.write_text(signature + "\n")
                     pending.rename(signature_file)
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
-            command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
             with TemporaryDirectory(dir=output.parent) as directory, (output.parent / "worker.log").open("w") as log:
                 environment = _worker_environment(device, directory)
                 staged = Path(directory) / output.name

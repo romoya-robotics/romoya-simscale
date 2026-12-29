@@ -482,7 +482,7 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Resuming evaluation.** Once the run has stopped, pass `--resume` with the same output root, policy, seed, task settings, rollout settings, and physics mode. You can change GPU IDs or the number of GPUs. With `--resume --dry-run`, the preview lists all selected pairs. The evaluator assigns devices only after it checks saved results during the actual run.
 
-The evaluator checks every selected pair before starting workers or changing saved files. It skips completed pairs with matching results and distributes the remaining pairs evenly across devices. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory.
+The evaluator checks every selected pair before starting a rollout or changing saved files. It skips completed pairs with matching results and distributes the remaining pairs evenly across devices. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory.
 
 Before publishing or reusing a result, the evaluator checks the episode count, asset paths, model path, timeout, action count, and checksum. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. If validation fails on a new result, the evaluator leaves the pair incomplete. Fix the cause, then run with `--resume` to retry it.
 
@@ -498,7 +498,9 @@ If the evaluator cannot list an asset or checkpoint directory during discovery o
 
 The evaluator writes a temporary summary and atomically replaces `evaluation_summary.json`, preserving the existing file's read, write, and execute permission bits. If the write or replacement fails, the previous summary stays intact. Resume to rebuild it from completed pairs.
 
-Keep the import search path, policy and model code, configuration, task overrides, and checkpoints unchanged until the run stops. Before starting Isaac Sim, the evaluator runs the worker script once per distinct device to read its Python import paths. It uses the worker's GPU visibility and Python startup settings, including `PYTHONSAFEPATH` and `PYTHONPATH`, even if you launch the evaluator with `python -E`. The worker writes the paths to a temporary file so console messages cannot change the list. If devices resolve different policy or model files, the evaluator stops before starting any rollout.
+Keep the import search path, policy and model code, configuration, task overrides, and checkpoints unchanged until the run stops. Before starting Isaac Sim, the evaluator checks Python's import paths for each selected pair on every requested device. It passes the task, policy, assets, device and other rollout settings to the worker script and sets the same GPU visibility as the rollout. The check honors the worker's `PYTHONSAFEPATH` and `PYTHONPATH` even when you launch the evaluator with `python -E`. The worker writes its paths to a temporary file so console messages cannot change the list.
+
+Make sure the worker can find the policy module and any `MODULE:CLASS` model on its import path before Isaac Sim starts. If a module is missing or different pairs or devices resolve different files, the evaluator stops before any rollout. If you customize Python startup, keep import paths independent of temporary output names and the evaluator's private `-X` option.
 
 The evaluator tracks matching policy files, model files, and package initializers in search order, including packages split with `pkgutil.extend_path`. A change to a matching file can invalidate a run even when another file takes precedence. For ZIP imports, the evaluator records matching members and hashes the entire archive. It also tracks files under `checkpoint` or `model_path`. The path check and each worker start with separate empty bytecode caches and disable automatic bytecode writes.
 

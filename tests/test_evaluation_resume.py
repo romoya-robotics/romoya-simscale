@@ -66,7 +66,8 @@ class TestResume:
             return Mock(returncode=0)
 
         def worker_path(command: list[str], **_kwargs: object) -> int:
-            Path(command[-1]).write_bytes(json.dumps(sys.path).encode())
+            report = Path(command[2].partition("=")[2])
+            report.write_bytes(json.dumps(sys.path).encode())
             return 0
 
         monkeypatch.setattr(cli.subprocess, "check_call", worker_path)

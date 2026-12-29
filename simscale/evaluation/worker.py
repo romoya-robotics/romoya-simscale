@@ -14,8 +14,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--report-search-path":
-    with Path(sys.argv[2]).open("x", encoding="utf-8") as output:
+if __name__ == "__main__" and (report := sys._xoptions.get("simscale_report_path")):
+    with Path(report).open("x", encoding="utf-8") as output:
         json.dump(sys.path, output)
     raise SystemExit(0)
 
