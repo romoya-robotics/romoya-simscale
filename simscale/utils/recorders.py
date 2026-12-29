@@ -173,9 +173,7 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
 
         def _raise_if_failed(self) -> None:
             if self._terminal_error is not None:
-                raise RuntimeError(
-                    f"Cannot continue HDF5 recording after error: {self._terminal_error}"
-                ) from self._terminal_error
+                raise RuntimeError(f"HDF5 recording failed: {self._terminal_error}") from self._terminal_error
 
         def require_uninterrupted(self) -> None:
             if self._interrupted:
@@ -347,7 +345,6 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
         self._writer.write_episode(episode, write_mode)
 
     def _discard_pending(self) -> None:
-        """Wait for queued appends before discarding a reset episode."""
         self._writer.executor.submit(self._writer._raise_if_failed).result()
         del self._hdf5_data_group[f"demo_{self._demo_count}"]
 
@@ -545,7 +542,6 @@ class ManualControlRecorderManager(StreamingRecorderManager):
         """
         super().__init__(cfg, env)
         self._manual_control = True
-        self._unpaired_env_id: int | None = None
 
     def _should_record(self) -> bool:
         """Return True if the current mode requires recording."""
@@ -604,8 +600,6 @@ class ManualControlRecorderManager(StreamingRecorderManager):
             # stream an undecided partial episode into the succeeded-only HDF5.
             if from_step:
                 return
-            if self._unpaired_env_id is not None:
-                raise RuntimeError(f"Resume required after failed LeRobot save for env {self._unpaired_env_id}")
 
             if env_ids is None:
                 env_ids = list(range(self._env.num_envs))
@@ -629,6 +623,10 @@ class ManualControlRecorderManager(StreamingRecorderManager):
                     lerobot_count = (
                         lerobot_recorder.episode_count if lerobot_recorder is not None else None
                     )
+                    if hdf5_count is not None and lerobot_count is not None and hdf5_count != lerobot_count:
+                        raise RuntimeError(
+                            f"Resume required after unmatched saves: HDF5={hdf5_count}, LeRobot={lerobot_count}"
+                        )
                     save_hdf5 = self._dataset_file_handler is not None and (
                         target is None or hdf5_count < target
                     )
@@ -642,18 +640,12 @@ class ManualControlRecorderManager(StreamingRecorderManager):
                             # accounting, and clears only this environment's state cache.
                             super().export_episodes([env_id], from_step=False)
                         if save_lerobot:
-                            if save_hdf5:
-                                self._unpaired_env_id = env_id
                             accepted = lerobot_recorder.save_episode(env_id=env_id, encode_videos=False)
                             if save_hdf5 and not accepted:
                                 raise RuntimeError(f"LeRobot rejected the HDF5 episode for env {env_id}")
-                            self._unpaired_env_id = None
                         if save_hdf5:
                             print(f"[HDF5Recorder] Saved successful MimicGen episode (env {env_id})")
                         else:
-                            # The HDF5 may already be complete while LeRobot is catching
-                            # up after an interrupted async save. Clear simulator state
-                            # without appending an unwanted extra HDF5 episode.
                             self._clear_episode_cache([env_id])
                             self._exported_successful_episode_count[env_id] = (
                                 self._exported_successful_episode_count.get(env_id, 0) + 1
@@ -1326,6 +1318,7 @@ class LeRobotRecorderManager:
                 raise ValueError("Reserved replay episode has no retained frames")
             self._reset_env_buffer(0)
             return False
+        self._check_camera_images()
         episode_index = int(self.dataset.episode_buffer["episode_index"])
         self.dataset.save_episode(task=self.task_name, encode_videos=False)
         self._episode_count += 1
@@ -1472,8 +1465,22 @@ class LeRobotRecorderManager:
                 f"Cannot continue after LeRobot save failure: {self._save_error}"
             ) from self._save_error
 
+    def _check_camera_images(self) -> None:
+        """LeRobot logs failed writes, so check for the last PNG chunk before publishing metadata."""
+        buffer = self.dataset.episode_buffer
+        png_end_chunk = b"\0\0\0\0IEND\xae\x42\x60\x82"
+        for key in self.dataset.meta.camera_keys:
+            paths = buffer[key]
+            if len(paths) != buffer["size"]:
+                raise ValueError(f"Camera {key} has {len(paths)} frames, expected {buffer['size']}")
+            for path in paths:
+                with open(path, "rb") as image:
+                    size = image.seek(0, os.SEEK_END)
+                    image.seek(max(0, size - len(png_end_chunk)))
+                    if image.read() != png_end_chunk:
+                        raise OSError(f"Incomplete camera image: {path}")
+
     def _do_save_episode_sync(self, frames: list | DiskFrameBuffer, encode_videos: bool) -> None:
-        """Check image output before publishing metadata because LeRobot logs PNG failures without raising."""
         try:
             if self._save_error is not None:
                 return
@@ -1484,15 +1491,8 @@ class LeRobotRecorderManager:
                     if writer is not None and writer.queue.qsize() >= 240:
                         self.dataset._wait_image_writer()
             self.dataset._wait_image_writer()
-            buffer = self.dataset.episode_buffer
-            for key in self.dataset.meta.camera_keys:
-                paths = buffer[key]
-                if len(paths) != buffer["size"]:
-                    raise ValueError(f"Camera {key} has {len(paths)} frames, expected {buffer['size']}")
-                for path in paths:
-                    if os.path.getsize(path) == 0:
-                        raise OSError(f"Empty camera image: {path}")
-            episode_index = buffer["episode_index"]
+            self._check_camera_images()
+            episode_index = self.dataset.episode_buffer["episode_index"]
             self.dataset.save_episode(task=self.task_name, encode_videos=encode_videos)
             print(f"[LeRobotRecorder] Saved episode {episode_index} ({len(frames)} frames)")
         except BaseException as error:
@@ -1729,21 +1729,24 @@ class LeRobotRecorderManager:
             self.wait_for_pending_saves()
             self.wait_for_pending_replay_encodes()
         finally:
-            if self._save_executor is not None:
-                self._save_executor.shutdown(wait=True)
-                self._save_executor = None
-            if self._replay_encode_executor is not None:
-                self._replay_encode_executor.shutdown(wait=True)
-                self._replay_encode_executor = None
-            if getattr(self.dataset, "image_writer", None) is not None:
-                self.dataset.stop_image_writer()
-            for frames in self._episode_frames.values():
-                if isinstance(frames, DiskFrameBuffer):
-                    frames.close()
-            self._episode_frames.clear()
-            if self._frame_spool is not None:
-                self._frame_spool.cleanup()
-                self._frame_spool = None
+            self._release_resources()
+
+    def _release_resources(self) -> None:
+        if self._save_executor is not None:
+            self._save_executor.shutdown(wait=True)
+            self._save_executor = None
+        if self._replay_encode_executor is not None:
+            self._replay_encode_executor.shutdown(wait=True)
+            self._replay_encode_executor = None
+        if getattr(self.dataset, "image_writer", None) is not None:
+            self.dataset.stop_image_writer()
+        for frames in self._episode_frames.values():
+            if isinstance(frames, DiskFrameBuffer):
+                frames.close()
+        self._episode_frames.clear()
+        if self._frame_spool is not None:
+            self._frame_spool.cleanup()
+            self._frame_spool = None
 
 
 # ============================================================================

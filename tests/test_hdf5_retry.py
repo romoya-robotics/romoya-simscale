@@ -35,10 +35,11 @@ def _open(path: Path, resume: bool = False) -> StreamingHDF5DatasetFileHandler:
     return handler
 
 
-def _episode(*steps: int) -> EpisodeData:
+def _episode(*steps: int, **fields: object) -> EpisodeData:
     episode = EpisodeData()
     values = torch.tensor(steps)
-    episode.data = {"actions": values, "states": {"joints": values * 10}}
+    data = {"actions": values, "states": {"joints": values * 10}}
+    episode.data = data | fields
     episode.seed = 42
     episode.success = True
     return episode
@@ -119,9 +120,8 @@ def test_failed_append_blocks_finalization(path: Path, empty: bool) -> None:
 def test_retry_adds_steps_and_drops_failed_fields(path: Path) -> None:
     with closing(_open(path)) as handler:
         handler.write_episode(_episode(1), StreamWriteMode.APPEND)
-        invalid = _episode(2)
         states = {"extra": torch.tensor([4]), "joints": torch.tensor([[2, 3]])}
-        invalid.data = {"actions": torch.tensor([2]), "states": states}
+        invalid = _episode(2, states=states)
         with pytest.raises(TypeError, match="broadcast"):
             handler.write_episode(invalid, StreamWriteMode.LAST)
         handler.write_episode(_episode(2, 3), StreamWriteMode.LAST)
@@ -137,14 +137,15 @@ def test_retry_adds_steps_and_drops_failed_fields(path: Path) -> None:
 def test_failed_rollback_prevents_retry(path: Path) -> None:
     handler = _open(path)
     errors = [OSError("write failed"), OSError("rollback failed")]
-    try:
+    on_close = pytest.raises(OSError, match="rollback failed")
+    with on_close as closed, closing(handler):
         with (
             patch.object(handler, "flush", side_effect=errors),
             pytest.raises(OSError, match="rollback failed") as failure,
         ):
             handler.write_episode(_episode(1), StreamWriteMode.LAST)
+        assert failure.value is errors[1]
         assert failure.value.__cause__ is errors[0]
-
         retry = _episode(1, 2)
         reference = weakref.ref(retry)
         with pytest.raises(RuntimeError, match="rollback failed"):
@@ -152,24 +153,15 @@ def test_failed_rollback_prevents_retry(path: Path) -> None:
         del retry
         gc.collect()
         assert reference() is None
-
-    finally:
-        with pytest.raises(OSError, match="rollback failed") as closed:
-            handler.close()
-    assert closed.value is failure.value
+    assert closed.value is errors[1]
     handler.close()
 
 
 @pytest.mark.parametrize("finish", [False, True])
 @pytest.mark.parametrize("fail_on", [2, 3])
 def test_stream_resume(path: Path, finish: bool, fail_on: int) -> None:
-    chunk = _episode(1)
-    chunk.data = {
-        "actions": torch.tensor([1]),
-        "processed_actions": torch.tensor([1]),
-        "initial_state": {"joints": torch.tensor([0])},
-        "states": {"joints": torch.tensor([10])},
-    }
+    initial = {"joints": torch.tensor([0])}
+    chunk = _episode(1, initial_state=initial, processed_actions=torch.ones(1))
     final = _episode(2)
     final.success = False
     with closing(_open(path)) as handler:
@@ -265,6 +257,10 @@ def test_manager_exports_once(tmp_path: Path, count: int, mode: str) -> None:
             env.lerobot_recorder.save_episode.assert_not_called()
         manager.export_episodes()
         if paired:
+            manager.record_pre_step()
+            manager.get_episode(0).success = True
+            with pytest.raises(RuntimeError, match="LeRobot"):
+                manager.export_episodes()
             env.lerobot_recorder.save_episode.assert_called_once_with(
                 env_id=0, encode_videos=False
             )
@@ -279,10 +275,8 @@ def test_manager_exports_once(tmp_path: Path, count: int, mode: str) -> None:
 def test_failed_worker_start_does_not_queue_a_save(path: Path) -> None:
     with closing(_open(path)) as handler:
         error = RuntimeError("thread unavailable")
-        with (
-            patch.object(Thread, "start", side_effect=error),
-            pytest.raises(RuntimeError, match="thread unavailable"),
-        ):
+        start = patch.object(Thread, "start", side_effect=error)
+        with start, pytest.raises(RuntimeError, match="thread unavailable"):
             handler.write_episode(_episode(1), StreamWriteMode.LAST)
         handler.write_episode(_episode(1), StreamWriteMode.LAST)
         assert handler.demo_count == 1
@@ -319,7 +313,7 @@ def test_worker_timeout_allows_retry_after_rollback(path: Path) -> None:
         assert handler.demo_count == 1
 
 
-@pytest.mark.parametrize("failure", ["interrupted", "empty", "error"])
+@pytest.mark.parametrize("failure", ["wait", "committed", "empty", "error"])
 def test_failed_pair_stops_other_environments(
     tmp_path: Path, failure: str
 ) -> None:
@@ -332,7 +326,7 @@ def test_failed_pair_stops_other_environments(
     cfg.dataset_export_mode = DatasetExportMode.EXPORT_SUCCEEDED_ONLY
     env = Mock(num_envs=2)
     env.cfg = Mock(seed=42, env_name="test", _mode="mimicgen")
-    interrupted = failure == "interrupted"
+    interrupted = failure in {"wait", "committed"}
     env.cfg._mimic_total_episode_target = 1 if interrupted else 2
     env.lerobot_recorder.episode_count = 0
     env.lerobot_recorder.save_episode.side_effect = [False, True]
@@ -341,7 +335,14 @@ def test_failed_pair_stops_other_environments(
             episode = manager.get_episode(i)
             episode.data = {"actions": torch.tensor([100 * (i + 1)])}
             episode.success = True
-        if interrupted:
+        if failure == "committed":
+            error = TimeoutError("interrupted after HDF5 commit")
+            clear = patch.object(
+                manager, "_clear_episode_cache", side_effect=error
+            )
+            with clear, pytest.raises(TimeoutError, match="after HDF5"):
+                manager.export_episodes([0])
+        elif interrupted:
             with (
                 patch.object(Future, "exception", interrupt_wait),
                 pytest.raises(TimeoutError, match="interrupted"),
@@ -427,7 +428,17 @@ def test_lerobot_failure_blocks_later_frames(
     dataset.stop_image_writer.assert_called_once()
 
 
-def test_missing_image_blocks_metadata(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "mode", ["complete", "missing", "empty", "truncated", "replay"]
+)
+def test_only_complete_pngs_allow_metadata(tmp_path: Path, mode: str) -> None:
+    def fail_save(path: str) -> None:
+        if mode == "empty":
+            Path(path).touch()
+        elif mode != "missing":
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        raise OSError("no space")
+
     root = tmp_path / "robot"
     robot = Mock(camera_names=["front"])
     robot.camera_lerobot_key.return_value = "front"
@@ -443,10 +454,21 @@ def test_missing_image_blocks_metadata(tmp_path: Path) -> None:
     obs = {"front_camera_rgb": torch.zeros((1, 16, 16, 3), dtype=torch.uint8)}
     obs.update(left_arm_joint_pos=row[:, :7], right_arm_joint_pos=row[:, 7:])
     recorder.record_frame(obs, row)
-    with patch("PIL.Image.Image.save", side_effect=OSError("no space")):
-        assert recorder.save_episode()
-        with pytest.raises(OSError, match="png"):
-            recorder.close()
+    if mode == "complete":
+        with closing(recorder):
+            assert recorder.save_episode()
+        assert (root / "meta/episodes.jsonl").is_file()
+        assert len(list(root.rglob("*.parquet"))) == 1
+        return
+    with (
+        patch("PIL.Image.Image.save", side_effect=fail_save),
+        pytest.raises(OSError, match="png"),
+        closing(recorder),
+    ):
+        if mode == "replay":
+            recorder.save_streamed_replay_episode()
+        else:
+            assert recorder.save_episode()
     assert not (root / "meta/episodes.jsonl").exists()
     assert not list(root.rglob("*.parquet"))
 
