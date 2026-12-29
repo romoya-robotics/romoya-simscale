@@ -373,13 +373,17 @@ uv run scripts/mimic/generate_dataset.py --task PutPotOnCooktop-Mimic-v0 --seed 
 
 For state-only generation, omit `--save_lerobot`, `--observation_modalities rgb,proprioception`, and `--enable_cameras`. To randomize training images, add `--enable_domain_randomization` with the training paths from [Domain Randomization](#71211-domain-randomization).
 
-To continue a stopped run, add `--resume` to the same command. Keep the output folder, settings, and total number of successful trajectories unchanged. MimicGen writes the HDF5 metadata before the first trial, so you can resume even if no trial has succeeded yet.
+To continue a stopped run, add `--resume` to the same command. Keep the output folder, settings, and total number of successful trajectories unchanged. MimicGen writes the HDF5 metadata before the first trial, so a run can resume with zero successful episodes.
 
-With `--save_lerobot`, the recorder saves each HDF5 episode before it queues the matching LeRobot episode. If a save stops partway through, the recorder blocks further exports when the episode counts differ. Stop the run and restart with `--resume`. It keeps the paired episodes and moves extra HDF5 episodes to `_resume_quarantine`. If LeRobot has more episodes than HDF5, resume stops with an error.
+MimicGen buffers each trial until it succeeds or fails. Resetting an environment discards only that environment’s buffered state and camera frames. If you stop during a trial, resume starts a new trial. When a streamed recording reopens for writing, the recorder moves a final episode marked `_in_progress` to `_resume_quarantine`.
 
-Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata. If generation reports an interrupted HDF5 wait or a failed LeRobot save, stop the run. Correct the cause before restarting with `--resume`. If frame trimming left no frames, check `--discard_first_n_frames` and `--discard_last_n_frames`. Use a new output folder if you change these settings.
+With `--save_lerobot`, the recorder saves HDF5 state before queuing the matching LeRobot episode. If either save fails or is interrupted, stop the run and correct the cause before restarting with `--resume`. If trimming removed every frame, check `--discard_first_n_frames` and `--discard_last_n_frames`. Use a new output folder if you change those settings.
 
-MimicGen buffers each trial until it succeeds or fails. If you stop during a trial, resume generates a new trial. For files written in streaming mode, resume excludes a final episode marked `_in_progress` and moves it to `_resume_quarantine` when the recorder reopens the file for writing.
+Matching episode counts alone cannot confirm that older recordings are paired correctly. Before moving extra HDF5 episodes to `_resume_quarantine`, resume compares each LeRobot episode’s actions with the HDF5 actions after frame trimming. It stops if the actions differ or LeRobot has more episodes. Preserve both outputs and check the settings. If you cannot verify the pairing, start a new run in a separate folder. Identical action sequences cannot distinguish two trials.
+
+If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
+
+Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
