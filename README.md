@@ -486,7 +486,9 @@ The evaluator checks every selected pair before starting a rollout or changing s
 
 Before publishing or reusing a result, the evaluator checks the episode count, asset paths, model path, timeout, action count, and checksum. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. If validation fails on a new result, the evaluator leaves the pair incomplete. Fix the cause, then run with `--resume` to retry it.
 
-On resume, the evaluator checks the recordings before it skips a pair. If a saved recording fails validation, restore it or choose a new output root.
+The number of recordings labeled `success` must agree with the saved success rate. The first-frame check does not verify later frames. Restore damaged recordings or choose a new output root.
+
+Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths.
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
@@ -508,7 +510,7 @@ The evaluator stops if it cannot locate a required module or if pairs or devices
 
 The evaluator also tracks `data/*.npz` next to matching policy and model modules and their package initializers. These entries must be regular files. The launcher rejects named pipes before reading them. This check covers the bundled pot trajectories. Changing any of these files requires a new output root, even if the selected pair uses a different trajectory. For other policy data, use `checkpoint` or `model_path` to identify the file or directory, or choose a new output root when the data changes.
 
-Keep every `.yaml` file under `simscale/configs/` unchanged during evaluation. The launcher checks for file changes before and after each worker, including edits to other tasks. On resume, it compares the resolved task and robot settings.
+Keep `simscale/configs/`, its subdirectories and their YAML files in place during evaluation. Keep each tracked `data/` directory in place too. The launcher compares directory metadata to detect temporary replacements. Adding or removing unrelated entries in those directories can also stop a run. Directory timestamps do not affect later retries. The launcher checks for file changes before and after each worker, including edits to other tasks. On resume, it compares the resolved task and robot settings.
 
 The launcher must be able to list every directory under `simscale/configs/` and each adjacent `data/` directory it checks. If access fails, the launcher reports the path and stops the affected queue. A policy or model can omit the `data/` directory.
 

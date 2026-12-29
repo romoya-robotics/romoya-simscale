@@ -85,6 +85,57 @@ class TestResume:
         self.job.assert_not_called()
         assert snapshot() == before
 
+    def test_regular_configs(self) -> None:
+        policy = self.out / "policy.json"
+        policy.write_text('{"n_action_steps": 1}')
+        overrides = self.out / "overrides.json"
+        overrides.write_text("{}")
+        args = [f"--policy-config={policy}", f"--task-overrides={overrides}"]
+        assert _run(self.out, [self.pair], *args) == 0
+        assert _run(self.out, [self.pair], "--resume", *args) == 0
+        self.job.assert_called_once()
+
+    def test_summary_replaced_by_pipe(self) -> None:
+        summary = self.out / "evaluation_summary.json"
+        self.job.edit = lambda: os.mkfifo(summary)
+        with raises(ValueError, match=r"regular.*evaluation_summary\.json"):
+            _run(self.out, [self.pair])
+        assert summary.is_fifo()
+        assert self.result.is_file()
+
+    @mark.parametrize("name", [
+        "pair/eval_metadata.json", "pair/.eval_run_signature",
+        "pair/worker.log", "evaluation_summary.json",
+        "policy.json", "overrides.json",
+    ])
+    def test_named_pipe(self, name: str) -> None:
+        assert _run(self.out, [self.pair]) == 0
+        pipe = self.out / name
+        options = {
+            "policy.json": f"--policy-config={pipe}",
+            "overrides.json": f"--task-overrides={pipe}",
+        }
+        if name.endswith("worker.log"):
+            self.result.unlink()
+        pipe.unlink(missing_ok=True)
+        os.mkfifo(pipe)
+
+        args = [options[name]] if name in options else []
+        self.reject_pipe(pipe, *args)
+
+    def reject_pipe(self, pipe: Path, *args: str) -> None:
+        def guard(path: Path, *_args: object, **kwargs: object) -> object:
+            if path == pipe and not kwargs.get("opener"):
+                raise AssertionError(f"Blocking open on {pipe}")
+            return DEFAULT
+
+        with (
+            patch("io.open", wraps=io.open, side_effect=guard),
+            patch("builtins.open", wraps=open, side_effect=guard),
+        ):
+            self.reject([self.pair], f"regular.*{pipe.name}", *args)
+        assert pipe.is_fifo()
+
     @mark.parametrize("devices", ["0,0", "1, 1", "01,1", "GPU-abc,GPU-abc"])
     @mark.parametrize("dry_run", [True, False])
     def test_duplicate_devices(
@@ -104,16 +155,7 @@ class TestResume:
         pipe.parent.mkdir()
         os.mkfifo(pipe)
 
-        def guard(path: Path, *_args: object, **kwargs: object) -> object:
-            if path == pipe and not kwargs.get("opener"):
-                raise AssertionError("Blocking open on a named pipe")
-            return DEFAULT
-
-        with (
-            patch("io.open", wraps=io.open, side_effect=guard),
-            patch("builtins.open", wraps=open, side_effect=guard),
-        ):
-            self.reject([self.pair], "regular.*invalid.npz")
+        self.reject_pipe(pipe)
 
     @mark.parametrize("arg", ["--devices=0", "--devices=0,1", "--devices=cpu"])
     @mark.parametrize("case", list(product((True, False), repeat=3)))
@@ -197,9 +239,10 @@ class TestResume:
     @mark.parametrize("case", ["cpu", "0,1", "swap", "resume", "duplicate"])
     def test_mixed_results(self, case: str) -> None:
         def stat(path: Path, *, follow_symlinks: bool = True) -> stat_result:
+            info = original(path, follow_symlinks=follow_symlinks)
             if path.parent.parent == self.out and path.suffix == ".json":
                 raise OSError("Published file unavailable")
-            return original(path, follow_symlinks=follow_symlinks)
+            return info
 
         self.job.side_effect = [1, 2]
         if case == "duplicate":
@@ -376,7 +419,9 @@ class TestResume:
             assert not self.result.exists()
             assert not (self.out / "evaluation_summary.json").exists()
 
-    @mark.parametrize("damage", ["partial", "slot", "empty", "corrupt"])
+    @mark.parametrize("damage", [
+        "partial", "slot", "empty", "corrupt", "missing", "outcome",
+    ])
     def test_recordings(self, damage: str) -> None:
         videos = self.result.parent / "videos"
 
@@ -392,16 +437,58 @@ class TestResume:
         self.job.assert_called_once()
         if damage == "partial":
             clip.rename(videos / ".env_00000_episode_00001.partial.mp4")
+        elif damage == "outcome":
+            clip.rename(videos / clip.name.replace("success", "failure"))
+        elif damage == "missing":
+            clip.unlink()
         elif damage == "slot":
             clip.rename(videos / clip.name.replace("env_00000", "env_00001"))
         else:
             clip.write_bytes(b"" if damage == "empty" else b"invalid")
-        self.reject([self.pair], "video", "--record-video")
+        error = {
+            "missing": "Missing video",
+            "outcome": "video outcomes",
+            "partial": "Unexpected episode video",
+            "slot": "Unexpected episode video",
+        }.get(damage, "video")
+        self.reject([self.pair], error, "--record-video")
+
+    @mark.parametrize("folder", ["data", "configs", "configs/robot"])
+    def test_input_directory_swap(
+        self, folder: str, monkeypatch: MonkeyPatch,
+    ) -> None:
+        (self.out / "test_policy.py").touch()
+        configs = self.out / "configs"
+        configs.mkdir()
+        monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
+        root = self.out / folder
+        root.mkdir(exist_ok=True)
+        name = "pot.npz" if folder == "data" else "task.yaml"
+        (root / name).write_bytes(b"original")
+
+        def swap() -> None:
+            original = self.out / "original"
+            root.rename(original)
+            root.mkdir()
+            (root / name).write_bytes(b"replacement")
+            root.rename(self.out / "replacement")
+            original.rename(root)
+
+        self.job.edit = swap
+        with raises(ValueError, match="changed"):
+            _run(self.out, [self.pair])
+        self.job.assert_called_once()
+        assert not self.result.exists()
+        self.job.edit = Mock()
+        assert _run(self.out, [self.pair], "--resume") == 0
+        assert self.job.call_count == 2
 
     @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py",
                                "data/pot.npz", "simscale/configs/task.yaml"])
     def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
-        monkeypatch.setattr(cli.loader, "__file__", self.out / "loader.py")
+        configs = self.out / "simscale/configs"
+        configs.mkdir(parents=True)
+        monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
         (self.out / "test_policy.py").touch()
         source = self.out / file
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -503,7 +590,7 @@ class TestResume:
     def test_edit_before_preflight_finishes(self) -> None:
         assert _run(self.out, [self.pair]) == 0
         self.job.reset_mock()
-        read = Path.read_text
+        read = cli.read_text
 
         def edit(path: Path) -> str:
             if path == self.result:
@@ -511,7 +598,7 @@ class TestResume:
             return read(path)
 
         with (
-            patch.object(Path, "read_text", edit),
+            patch.object(cli, "read_text", edit),
             raises(ValueError, match="asset changed"),
         ):
             _run(self.out, [self.pair, self.other], "--resume")

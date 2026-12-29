@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from simscale.configs import get_task_config
 from simscale.configs import loader
 from simscale.evaluation.assets import discover_asset_selections, task_roles
+from simscale.evaluation.files import check_file, read_text, regular_opener, write_text
 from simscale.evaluation.protocol import action_steps, episode_targets, result_checksum, summarize_results
 from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
@@ -105,6 +106,7 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
             for rank, spec in enumerate(specs):
                 if spec.origin:
                     if (data := Path(spec.origin).absolute().parent / "data").is_dir():
+                        versions[data] = _file_version(data.stat())
                         paths.update((p, []) for p in data.iterdir() if p.name.endswith(".npz") and p not in paths)
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
@@ -138,11 +140,9 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=10, files={})
+    settings.update(signature_version=13, files={})
     for path, bindings in files.items():
-        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as stream:
-            if not os.path.isfile(stream.fileno()):
-                raise ValueError(f"Expected a regular evaluation input file: {path}")
+        with open(path, "rb", opener=regular_opener) as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
     encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(encoded.encode()).hexdigest()
@@ -150,7 +150,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
 
 def _read_result(output: Path) -> dict[str, Any]:
     try:
-        result = json.loads(output.read_text())
+        result = json.loads(read_text(output))
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid result in {output}: {exc}") from exc
     if not isinstance(result, dict):
@@ -230,13 +230,17 @@ def main() -> int:
     args.assets_root = args.assets_root or Path("objects")
     args.output_root = args.output_root or Path("results") / task_name
 
-    def yaml_files(root: Path = Path(loader.__file__).parent) -> set[Path]:
+    def config_paths(root: Path = Path(loader.__file__).parent) -> set[Path]:
         def fail(error: OSError) -> None:
             raise error
 
-        return {d / name for d, _, names in root.walk(on_error=fail) for name in names if name.endswith(".yaml")}
+        paths: set[Path] = set()
+        for directory, _, names in root.walk(on_error=fail):
+            paths.add(directory)
+            paths.update(directory / name for name in names if name.endswith(".yaml"))
+        return paths
 
-    configs = {p: _file_version(p.stat()) for p in yaml_files()}
+    configs = {p: _file_version(p.stat()) for p in config_paths()}
     roles = dict(args.asset_category) if args.asset_category else task_roles(args.task)
     if args.asset_category and len(roles) != len(args.asset_category):
         parser.error("Pass each task object once")
@@ -293,9 +297,15 @@ def main() -> int:
             print(" ".join(command))
         return 0
 
+    destination = args.output_root / "evaluation_summary.json"
+    check_file(destination)
+    for _, output, _ in records:
+        check_file(output)
+        check_file(output.parent / ".eval_run_signature")
+        check_file(output.parent / "worker.log")
     configs.update((p, _file_version(p.stat())) for p in (args.policy_config, args.task_overrides) if p)
-    policy_config = json.loads(args.policy_config.read_text()) if args.policy_config else {}
-    task_overrides = json.loads(args.task_overrides.read_text()) if args.task_overrides else {}
+    policy_config = json.loads(read_text(args.policy_config)) if args.policy_config else {}
+    task_overrides = json.loads(read_text(args.task_overrides)) if args.task_overrides else {}
     if not isinstance(policy_config, dict):
         parser.error("--policy-config must contain a JSON object")
     if not isinstance(task_overrides, dict):
@@ -334,7 +344,7 @@ def main() -> int:
     for root, (members, _) in versions_by_root.items():
         contents = {}
         for member in members:
-            with member.open("rb") as stream:
+            with open(member, "rb", opener=regular_opener) as stream:
                 contents[str(member.relative_to(root))] = file_digest(stream, "sha256").hexdigest()
         digests[root] = sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
 
@@ -349,7 +359,7 @@ def main() -> int:
         for path in current_versions.keys() | versions.keys():
             if current.get(path) != files.get(path) or current_versions.get(path) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
-        for path in configs.keys() | yaml_files():
+        for path in configs.keys() | config_paths():
             if _file_version(path.stat()) != configs.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
 
@@ -372,7 +382,7 @@ def main() -> int:
             if saved.get(field) != value:
                 raise ValueError(f"Evaluation result {field}={saved.get(field)!r} does not match {value!r} in {path}")
         if targets:
-            validate_episode_videos(output.parent / "videos", targets)
+            validate_episode_videos(output.parent / "videos", targets, saved["success_rate"])
         return saved
 
     def result_steps(saved: dict[str, Any], output: Path) -> int:
@@ -401,7 +411,7 @@ def main() -> int:
         if output.parent.exists() and any(output.parent.iterdir()):
             if not args.resume:
                 raise FileExistsError(f"Evaluation exists in {output.parent}. Pass --resume or choose a new output root.")
-            stored = signature_file.read_text().strip() if signature_file.is_file() else ""
+            stored = read_text(signature_file).strip() if signature_file.is_file() else ""
             if (previous := stored.rpartition(":")[0] or "unknown") != physics_mode:
                 raise ValueError(f"{output.parent}: saved physics mode is {previous}, requested {physics_mode}. Use a new output root.")
             if stored != signature:
@@ -430,7 +440,7 @@ def main() -> int:
                     raise FileExistsError(
                         f"An interrupted evaluation exists in {output.parent}; pass --resume or choose a new output root"
                     )
-                if signature_file.read_text().strip() != signature:
+                if read_text(signature_file).strip() != signature:
                     raise ValueError(
                         f"Interrupted evaluation has different run settings or inputs: {output.parent}. "
                         "Choose a new output root."
@@ -441,7 +451,7 @@ def main() -> int:
                     pending.write_text(signature + "\n")
                     pending.rename(signature_file)
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
-            with TemporaryDirectory(dir=output.parent) as directory, (output.parent / "worker.log").open("w") as log:
+            with TemporaryDirectory(dir=output.parent) as directory, open(output.parent / "worker.log", "w", opener=regular_opener) as log:
                 environment = _worker_environment(device, directory)
                 staged = Path(directory) / output.name
                 command[command.index("--output") + 1] = str(staged)
@@ -457,7 +467,7 @@ def main() -> int:
                     steps = result_steps(saved, output)
                     saved["run_signature"] = signature
                     saved["result_sha256"] = result_checksum(saved)
-                    staged.write_text(json.dumps(saved, indent=2) + "\n")
+                    write_text(staged, json.dumps(saved, indent=2) + "\n")
                     modified = staged.stat().st_mtime
                     staged.replace(output)
                     expected_steps = steps
@@ -478,10 +488,10 @@ def main() -> int:
             .isoformat(timespec="seconds").replace("+00:00", "Z"),
         })
     summary = summarize_results(per_asset)
-    destination = args.output_root / "evaluation_summary.json"
     with TemporaryDirectory(dir=args.output_root) as directory:
         pending = Path(directory) / destination.name
         pending.write_text(json.dumps(summary, indent=2) + "\n")
+        check_file(destination)
         try:
             mode = destination.stat().st_mode
         except FileNotFoundError:

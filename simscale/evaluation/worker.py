@@ -20,6 +20,7 @@ if __name__ == "__main__" and (report := sys._xoptions.get("simscale_report_path
     raise SystemExit(0)
 
 from simscale.envs.launcher import add_simulation_args, launch_app
+from simscale.evaluation.files import read_text
 from simscale.rendering.settings import add_camera_resolution_args
 
 
@@ -90,8 +91,8 @@ def main() -> int:
     from simscale.configs import resolve_device
 
     args.device = resolve_device(args.task, "evaluation", args.device)
-    policy_config = json.loads(args.policy_config.read_text()) if args.policy_config else {}
-    task_overrides = json.loads(args.task_overrides.read_text()) if args.task_overrides else {}
+    policy_config = json.loads(read_text(args.policy_config)) if args.policy_config else {}
+    task_overrides = json.loads(read_text(args.task_overrides)) if args.task_overrides else {}
     if not isinstance(policy_config, dict) or not isinstance(task_overrides, dict):
         raise TypeError("Policy config and task overrides must be JSON objects")
     session = launch_app(args)
