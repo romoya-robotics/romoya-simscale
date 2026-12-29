@@ -383,18 +383,22 @@ Matching episode counts alone cannot confirm that older recordings are paired co
 
 If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. The camera tests also use FFmpeg’s `lavfi` input and JPEG 2000 encoder. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
+LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. The camera tests also use the `lavfi` input and the `jpeg2000` and `libx264rgb` encoders. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be an **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check.
 
-The recorder checks the numbered PNGs again before deferred encoding. It decodes every video before removing its source images and again at finalization if replay has already removed them. Both the reported and decoded frame counts must match the episode length. Each frame must decode with three color components and the expected dimensions. The recorder also checks for corrupt frames and verifies the frame rate and timestamps.
+The recorder checks the numbered PNGs again before deferred encoding. It decodes every video before removing its source images. Each video must have the expected dimensions, frame rate, and timestamps. Both the reported and decoded frame counts must match the episode length. Frames must decode without corruption and have three color components in a pixel format LeRobot recognizes. For example, LeRobot accepts `yuv420p` but cannot write metadata for `gbrp`.
+
+Resume checks saved videos when it opens the dataset. Replay skips the cleanup step for episodes whose source folders are already gone. Finalization checks every video again, including videos that replay finished earlier.
 
 Fix any file access, disk space or decoder problems before retrying. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. Use a new output folder for other replay modes.
 
 For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. This file can be absent when `meta/info.json` reports zero episodes.
 
 - **No episode entry.** Fix the recording problem and restart with `--resume` to generate a replacement trial. PNGs alone cannot restore the trial.
-- **Saved episode.** Retry with `--resume`. The recorder reuses valid videos and checks all sources needed to rebuild missing or invalid videos before moving any damaged video to `.resume_quarantine/`.
+- **Saved episode.** Retry with `--resume`. The recorder reuses valid videos. It checks every PNG needed to rebuild missing, damaged, or incompatible videos before moving any affected MP4 to `.resume_quarantine/`.
+
+If the recorder reports `No decoder available`, check that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset and retry with `--resume`. Keep that copy until you verify the rebuilt video.
 
 If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
 
