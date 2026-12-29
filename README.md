@@ -383,16 +383,20 @@ Matching episode counts alone cannot confirm that older recordings are paired co
 
 If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-LeRobot video encoding and the camera tests require `ffmpeg` with `libx264` and `ffprobe`. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
+LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. The camera tests also use FFmpeg’s `lavfi` input and JPEG 2000 encoder. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
 
-Generation and streamed replay check for missing, truncated or wrong-sized PNGs before publishing episode metadata. The recorder decodes each numbered PNG before encoding and checks each video for corrupt frames before deleting its source images. Each video's reported and decoded frame counts must match the episode length. Its resolution, frame rate and frame timestamps must match the dataset.
+Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be an **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check.
 
-If a camera check fails, fix any file access, disk space or decoder problems first. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. For other replay modes, use a new output folder. For generation, check whether LeRobot saved the episode.
+The recorder checks the numbered PNGs again before deferred encoding. It decodes every video before removing its source images and again at finalization if replay has already removed them. Both the reported and decoded frame counts must match the episode length. Each frame must decode with three color components and the expected dimensions. The recorder also checks for corrupt frames and verifies the frame rate and timestamps.
 
-- **Before the episode appears in `meta/episodes.jsonl`**, PNGs alone cannot restore it. LeRobot creates this file on the first successful save. It can be absent when `meta/info.json` reports zero episodes. Fix the recording problem and restart with `--resume` to generate a replacement trial.
-- **After the episode appears**, retry with `--resume`. The recorder reuses valid videos even if cleanup removed some PNGs. Before moving damaged videos to `.resume_quarantine/`, it checks that it can decode every PNG needed to rebuild missing or invalid videos.
+Fix any file access, disk space or decoder problems before retrying. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. Use a new output folder for other replay modes.
 
-If a rebuild fails a PNG check, inspect the camera's episode folder under `images/`. Each PNG must match the camera dimensions in `meta/info.json`. The filenames must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset and restore missing or damaged originals from a backup. Retry with `--resume`. If you cannot restore the originals, start a new run in a different output folder.
+For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. This file can be absent when `meta/info.json` reports zero episodes.
+
+- **No episode entry.** Fix the recording problem and restart with `--resume` to generate a replacement trial. PNGs alone cannot restore the trial.
+- **Saved episode.** Retry with `--resume`. The recorder reuses valid videos and checks all sources needed to rebuild missing or invalid videos before moving any damaged video to `.resume_quarantine/`.
+
+If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
