@@ -498,7 +498,7 @@ Choose a separate output folder outside the asset instances and checkpoints. Do 
 
 Use regular files and directories on a local filesystem. The evaluator follows links to regular files and rejects links to subdirectories inside asset and checkpoint folders. Keep input directories in place until the run ends. Before and after each worker, the evaluator checks file and directory metadata in the selected asset instances and any `checkpoint` or `model_path` directories. Directory timestamps alone do not affect a later resume.
 
-The launcher uses Linux inotify to detect moves and deletions from `--assets-root` through the selected categories, including `objects/` when present. Moving a watched directory and putting it back stops the run. Changes made on another host through a network filesystem can go undetected.
+The launcher uses Linux inotify to watch the directories leading to each tracked local input, up to the filesystem root. With `--assets-root dataset/objects`, this includes `dataset/`. If a watched directory moves or disappears during a worker run, the evaluator rejects the result even if the directory returns. The launcher needs read access to these directories. Changes made on another host through a network filesystem can go undetected.
 
 If the evaluator cannot list an asset or checkpoint directory during discovery or preflight, it stops before launching workers or changing saved results.
 

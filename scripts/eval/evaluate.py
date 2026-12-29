@@ -8,6 +8,7 @@ or per-episode model call is launched.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -147,7 +148,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=13, files={})
+    settings.update(signature_version=16, files={})
     for path, bindings in files.items():
         with open(path, "rb", opener=regular_opener) as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -315,7 +316,26 @@ def _evaluate(resources: ExitStack) -> int:
         check_file(output)
         check_file(output.parent / ".eval_run_signature")
         check_file(output.parent / "worker.log")
+    parent_watch = resources.enter_context(INotify())
+    watched: set[Path] = set()
+
+    def watch_parents(paths: Iterable[Path]) -> None:
+        mask = flags.MOVE_SELF | flags.DELETE_SELF | flags.ONLYDIR
+        for path in paths:
+            absolute = path.absolute()
+            if absolute.parent in watched:
+                continue
+            for parent in reversed(absolute.parents):
+                if parent in watched:
+                    continue
+                try:
+                    parent_watch.add_watch(parent, mask)
+                except OSError as error:
+                    raise OSError(error.errno, error.strerror, parent) from error
+                watched.add(parent)
+
     configs.update((p, _file_version(p.stat())) for p in (args.policy_config, args.task_overrides) if p)
+    watch_parents(configs)
     policy_config = json.loads(read_text(args.policy_config)) if args.policy_config else {}
     task_overrides = json.loads(read_text(args.task_overrides)) if args.task_overrides else {}
     if not isinstance(policy_config, dict):
@@ -342,7 +362,6 @@ def _evaluate(resources: ExitStack) -> int:
         return inputs
 
     files, versions = worker_inputs()
-    settings_digest = _run_signature(args, files, policy_config, task_overrides)
 
     paths = {path for pair in pairs for path in pair.assets.values()}
     resolved = {path: Path(path).expanduser().resolve(strict=True) for path in paths}
@@ -352,12 +371,11 @@ def _evaluate(resources: ExitStack) -> int:
     output_root = args.output_root.resolve()
     if output_root in parents or any(output_root.is_relative_to(root) for root in roots):
         raise ValueError(f"Choose an output directory separate from asset directories: {output_root}")
-    parent_watch = resources.enter_context(INotify())
-    for parent in parents:
-        try:
-            parent_watch.add_watch(parent, flags.MOVE_SELF | flags.DELETE_SELF | flags.ONLYDIR)
-        except OSError as error:
-            raise OSError(error.errno, error.strerror, parent) from error
+    watch_parents(roots)
+    watch_parents(versions)
+    settings_digest = _run_signature(
+        args, files, policy_config, task_overrides,
+    )
     versions_by_root = {root: _scan_tree(root) for root in roots}
     digests = {}
     for root, (members, _) in versions_by_root.items():
@@ -371,7 +389,10 @@ def _evaluate(resources: ExitStack) -> int:
         poller = select.poll()
         poller.register(parent_watch, select.POLLIN)
         if poller.poll(0):
-            raise ValueError(f"Evaluation asset changed during this run: {dataset}")
+            raise ValueError(
+                "An evaluation input or asset changed during this run. "
+                "A parent directory moved or was deleted."
+            )
         for root in roots:
             if _scan_tree(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
