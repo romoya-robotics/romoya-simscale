@@ -412,6 +412,8 @@ Matching episode counts alone cannot confirm that older recordings are paired co
 
 If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
+Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata.
+
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
 Give the evaluator a Python function that loads your policy. The evaluator supplies observations from parallel environments, receives actions, and records the results.

@@ -1337,6 +1337,7 @@ class LeRobotRecorderManager:
                 raise ValueError("Reserved replay episode has no retained frames")
             self._reset_env_buffer(0)
             return False
+        self._check_camera_images()
         episode_index = int(self.dataset.episode_buffer["episode_index"])
         self.dataset.save_episode(task=self.task_name, encode_videos=False)
         self._episode_count += 1

@@ -483,7 +483,7 @@ def test_lerobot_failure_blocks_later_frames(
 
 
 @pytest.mark.parametrize(
-    "mode", ["complete", "missing", "empty", "truncated"]
+    "mode", ["complete", "missing", "empty", "truncated", "replay"]
 )
 def test_only_complete_pngs_allow_metadata(tmp_path: Path, mode: str) -> None:
     def fail_save(path: str) -> None:
@@ -519,7 +519,10 @@ def test_only_complete_pngs_allow_metadata(tmp_path: Path, mode: str) -> None:
         pytest.raises(OSError, match="png"),
         closing(recorder),
     ):
-        assert recorder.save_episode()
+        if mode == "replay":
+            recorder.save_streamed_replay_episode()
+        else:
+            assert recorder.save_episode()
     assert not (root / "meta/episodes.jsonl").exists()
     assert not list(root.rglob("*.parquet"))
 
