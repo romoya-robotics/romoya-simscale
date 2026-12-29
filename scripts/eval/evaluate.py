@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import select
+from shutil import copyfileobj
 from stat import S_ISREG
 import subprocess
 import sys
@@ -112,7 +113,7 @@ def _settings_digest(args: argparse.Namespace, files: InputFiles, policy_config:
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=15, files={})
+    settings.update(signature_version=16, files={})
     for path, bindings in files.items():
         with open(path, "rb", opener=regular_opener) as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -253,8 +254,9 @@ def _evaluate(resources: ExitStack) -> int:
                    "--observations", args.observations]
         if args.headless:
             command.append("--headless")
-        for role, path in pair.assets.items():
-            command += ["--asset", f"{role}={path}"]
+        if args.dry_run:
+            for role, path in pair.assets.items():
+                command += ["--asset", f"{role}={path}"]
         for flag, value in [
             ("--policy-config", args.policy_config),
             ("--task-description", args.task_description),
@@ -333,15 +335,23 @@ def _evaluate(resources: ExitStack) -> int:
     watch_parents(versions)
     settings_digest = _settings_digest(args, files, policy_config, task_overrides)
     versions_by_root = {root: _scan_tree(root) for root in roots}
+    staging = Path(resources.enter_context(TemporaryDirectory())).resolve()
+    copies = {root: staging / str(i) / root.parent.name / root.name for i, root in enumerate(roots)}
     digests = {}
-    for root, (members, _) in versions_by_root.items():
+    for root, (members, directories) in versions_by_root.items():
+        for directory in directories:
+            (copies[root] / directory.relative_to(root)).mkdir(parents=True, exist_ok=True)
         contents = {}
         for member in members:
-            with open(member, "rb", opener=regular_opener) as stream:
-                contents[str(member.relative_to(root))] = file_digest(stream, "sha256").hexdigest()
+            relative = member.relative_to(root)
+            with open(member, "rb", opener=regular_opener) as source, (copies[root] / relative).open("x+b") as copy:
+                copyfileobj(source, copy)
+                os.fchmod(copy.fileno(), 0o400)
+                copy.seek(0)
+                contents[str(relative)] = file_digest(copy, "sha256").hexdigest()
         digests[root] = sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
 
-    def check_inputs(roots: set[Path]) -> None:
+    def check_inputs(roots: Iterable[Path]) -> None:
         poller = select.poll()
         poller.register(parent_watch, select.POLLIN)
         if poller.poll(0):
@@ -360,15 +370,15 @@ def _evaluate(resources: ExitStack) -> int:
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
     type Job = tuple[Path, list[str], Path, str]
     queues: list[list[Job]] = [[] for _ in devices]
-    asset_roots: dict[Path, set[Path]] = {}
+    asset_sources: dict[Path, dict[str, Path]] = {}
     completed: dict[Path, tuple[dict[str, Any], float]] = {}
     publication_lock = Lock()
     physics_mode = "cpu" if devices == ["cpu"] else "gpu"
     for index, (pair, output, command) in enumerate(records):
-        if output in asset_roots:
+        if output in asset_sources:
             raise ValueError(f"Duplicate evaluation output: {output}")
         instances = {role: resolved[path] for role, path in pair.assets.items()}
-        asset_roots[output] = set(instances.values())
+        asset_sources[output] = instances
         assets = {role: str(root) for role, root in instances.items()}
         content = {role: digests[root] for role, root in instances.items()}
         encoded = json.dumps([settings_digest, assets, content], sort_keys=True)
@@ -400,7 +410,11 @@ def _evaluate(resources: ExitStack) -> int:
     def run_queue(device: str, jobs: list[Job]) -> None:
         nonlocal expected_steps
         for output, command, signature_file, signature in jobs:
-            check_inputs(asset_roots[output])
+            sources = asset_sources[output]
+            check_inputs(sources.values())
+            staged_assets = {role: str(copies[root]) for role, root in sources.items()}
+            for role, path in staged_assets.items():
+                command += ["--asset", f"{role}={path}"]
             output.parent.mkdir(parents=True, exist_ok=True)
             if any(output.parent.iterdir()) and (not signature_file.is_file() or output.exists()):
                 raise FileExistsError(f"Evaluation directory changed after preflight: {output.parent}")
@@ -434,9 +448,12 @@ def _evaluate(resources: ExitStack) -> int:
                     raise RuntimeError(f"{output.parent.name} failed on {device}. See {log.name}")
                 if not staged.is_file():
                     raise RuntimeError(f"{output.parent.name} exited without writing {output}")
-                check_inputs(asset_roots[output])
+                check_inputs(sources.values())
                 with publication_lock:
                     saved = _read_result(staged, expected_steps)
+                    if saved["assets_instance_paths"] != staged_assets:
+                        raise ValueError(f"Worker reported different assets in {staged}")
+                    saved["assets_instance_paths"] = {role: str(root) for role, root in sources.items()}
                     saved["run_signature"] = signature
                     saved["result_sha256"] = result_checksum(saved)
                     write_text(staged, json.dumps(saved, indent=2) + "\n")

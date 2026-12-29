@@ -490,7 +490,11 @@ Use regular files for policy configuration, task overrides, run signatures, meta
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
-Each pair's signature covers the paths and contents of all files in its asset directories, including nested files. The evaluator hashes each distinct asset directory once per launch. Use a new output root if you add, remove, or edit asset files. Keep all dependencies inside their asset instance directories.
+Each pair's signature covers its original asset paths and the contents of every file in those directories, including nested files. Use a new output root for runs from older signature versions or after adding, removing, or editing asset files.
+
+The launcher copies each distinct asset instance once per launch, including on resume. It hashes the copies and gives those same files to the simulator and policy. A temporary memory-mapped edit to a source file can leave its timestamps unchanged, but it cannot change a copy the worker already has. Keep the source files stable while the launcher copies them.
+
+Allow enough space in `TMPDIR` for all distinct selected instances. Keep dependencies inside each instance and use relative references. Absolute references can still read the original files. The launcher removes the copies when it exits normally.
 
 Choose a separate output folder outside the asset instances and checkpoints. Do not use the asset root or a category directory itself as the output folder. With `--assets-root dataset` and assets in `dataset/objects/`, separate launchers can create `dataset/run-A` and `dataset/run-B` while both runs are active.
 
@@ -516,7 +520,9 @@ Keep other directories and ZIP archives on the import path unchanged during a ru
 
 Use a positive integer for `n_action_steps`. A custom policy can set its `n_action_steps` attribute to a Python integer or a signed or unsigned NumPy integer. Booleans and durations are invalid. If the configuration specifies a count, the policy must match it. Otherwise, the first published result sets the count. On resume, saved results must agree on that count. If a worker reports a different count, the evaluator rejects its result before publication.
 
-The worker passes copies of the asset and configuration dictionaries to the policy factory. Removing a key inside the factory leaves the original checkpoint and asset paths in the saved result.
+The policy factory receives copies of the asset and configuration dictionaries. Use the temporary paths in `assets` and treat the files as read-only. Workers can share an instance. The category and instance names stay the same. Saved results record the original asset paths.
+
+The launcher does not copy checkpoints, model files, or policy code. Keep these files unchanged, including through writable memory maps. Metadata checks can miss edits through an existing mapping.
 
 Each completed `eval_metadata.json` includes the pair's `run_signature` and a `result_sha256` checksum that covers the signature and the result. Resume verifies the checksum and compares the signature with both the requested run and `.eval_run_signature`. The summary uses the results validated during this run. If a saved result changes after validation, the next resume checks the changed file. Use a new `--output-root` for runs from earlier versions, or if you change the weights, module paths, or physics mode.
 
