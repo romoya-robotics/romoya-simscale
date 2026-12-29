@@ -66,7 +66,7 @@ from isaaclab.utils.datasets import HDF5DatasetFileHandler
 import simscale.envs.tasks
 import simscale.envs.mimic
 
-from simscale.utils.replay import ReplayTimeline, manual_signal_names
+from simscale.utils.replay import ReplayTimeline, manual_signal_names, manual_signals
 from simscale.utils.recorders import configure_annotation_recorder
 from simscale.utils.task_creation import create_task_environment
 from simscale.utils.assets import load_assets_instance_paths_from_dataset
@@ -357,9 +357,9 @@ def annotate_episode_manual(
         # The recorder already holds the whole episode. Store one flag per action,
         # using the same time axis as the automatically recorded signals.
         steps = torch.arange(num_actions, device=env.device)
-        annotated_episode.data["obs"]["datagen_info"]["subtask_term_signals"] = {
-            name: steps >= boundary for name, boundary in subtask_term_signal_action_indices.items()
-        }
+        annotated_episode.data["obs"]["datagen_info"]["subtask_term_signals"] = manual_signals(
+            env.cfg.subtask_configs, subtask_term_signal_action_indices, steps
+        )
     
     except Exception as e:
         print(f"\t[ERROR] Failed to add annotations: {e}")

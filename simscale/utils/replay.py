@@ -72,6 +72,13 @@ def manual_signal_names(
     return prompts
 
 
+def manual_signals(
+    _subtask_configs: Mapping[str, Sequence[Any]], marks: Mapping[str, int], steps: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    """Build one flag per action for each manually marked signal."""
+    return {name: steps >= frame for name, frame in marks.items()}
+
+
 def _same_state(initial: object, first: object) -> bool:
     if isinstance(initial, dict):
         return (
