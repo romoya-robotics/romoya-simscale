@@ -1,4 +1,5 @@
 import io
+import json
 import os
 from pathlib import Path
 from unittest.mock import DEFAULT, Mock, patch
@@ -51,6 +52,39 @@ class TestResume:
             _run(self.out, pairs, "--resume", *args)
         self.job.assert_not_called()
         assert snapshot() == before
+
+    @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
+    def test_config_swap(self, flag: str) -> None:
+        folder = self.out / "settings"
+        folder.mkdir()
+        path = folder / "settings.json"
+        path.write_text('{"sim": {"decimation": 2}}')
+
+        def read_settings(command: list[str], **_: object) -> int:
+            original = folder.rename(self.out / "original")
+            folder.mkdir()
+            path.write_text('{"changed": true}')
+            settings = Path(command[command.index(flag) + 1]).read_text()
+            folder.rename(self.out / "replacement")
+            original.rename(folder)
+            assert json.loads(settings) == {"sim": {"decimation": 2}}
+            return 1
+
+        self.job.side_effect = read_settings
+        assert _run(self.out, [self.pair], f"{flag}={path}") == 0
+
+    @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
+    def test_settings_order(self, flag: str) -> None:
+        path = self.out / "settings.json"
+        option = f"{flag}={path}"
+        settings = {"sim": {"decimation": 4, "dt": 0.01}}
+        path.write_text(json.dumps(settings))
+        assert _run(self.out, [self.pair], option) == 0
+        path.write_text(json.dumps(settings, indent=2))
+        assert _run(self.out, [self.pair], option, "--resume") == 0
+        self.job.assert_called_once()
+        path.write_text(json.dumps({"sim": {"dt": 0.01, "decimation": 4}}))
+        self.reject([self.pair], "settings", option)
 
     def test_regular_configs(self) -> None:
         policy = self.out / "policy.json"
