@@ -439,43 +439,60 @@ class TestResume:
         self.job.assert_called_once()
         assert not self.result.exists()
 
+    def read_replacement(self, folder: Path, path: Path) -> str:
+        original = folder.rename(self.out / "original")
+        path.parent.mkdir(parents=True)
+        path.write_text('{"version": 2}')
+        contents = path.read_text()
+        folder.rename(self.out / "replacement")
+        original.rename(folder)
+        return contents
+
     @mark.parametrize("source", [
         "asset", "checkpoint", "model_path", "file", "policy_config",
     ])
     def test_enclosing_directory_swap(self, source: str) -> None:
         dataset = self.out / "assets"
-        folder = self.out / "release"
-        weights = folder / "current/weights"
-        weights.mkdir(parents=True)
-        config = self.out / "policy.json"
-        tracked = weights / "model.bin"
+        args = [f"--assets-root={dataset / 'objects'}"]
         if source == "asset":
             folder = dataset
             tracked = self.asset / "pot.usd"
-        elif source == "policy_config":
-            config = tracked = folder / "current/policy.json"
-        elif source == "file":
-            config.write_text(json.dumps({"checkpoint": str(tracked)}))
         else:
-            config.write_text(json.dumps({source: str(weights)}))
-        tracked.write_text('{"version": 1}')
-
-        def swap() -> None:
-            original = folder.rename(self.out / "original")
+            folder = self.out / "release"
+            tracked = folder / "current/weights/input.json"
             tracked.parent.mkdir(parents=True)
-            tracked.write_text('{"version": 2}')
-            folder.rename(self.out / "replacement")
-            original.rename(folder)
-
-        self.job.edit = swap
-        args = [f"--assets-root={dataset / 'objects'}"]
-        if config.exists():
+            config = self.out / "policy.json"
+            if source == "policy_config":
+                config = tracked
+            elif source == "file":
+                config.write_text(json.dumps({"checkpoint": str(tracked)}))
+            else:
+                config.write_text(json.dumps({source: str(tracked.parent)}))
             args.append(f"--policy-config={config}")
+        tracked.write_text('{"version": 1}')
+        self.job.edit = lambda: self.read_replacement(folder, tracked)
         with raises(ValueError, match="changed during this run"):
             _run(self.out, [self.pair], *args)
         self.job.assert_called_once()
         assert not self.result.exists()
         assert not (self.out / "evaluation_summary.json").exists()
+
+    def test_swap_during_config_read(self) -> None:
+        folder = self.out / "release"
+        folder.mkdir()
+        config = folder / "policy.json"
+        config.write_text('{"version": 1}')
+
+        def read(path: Path) -> str:
+            return self.read_replacement(folder, path)
+
+        with (
+            patch.object(cli, "read_text", read),
+            raises(ValueError, match="changed during this run"),
+        ):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_not_called()
+        assert not self.result.parent.exists()
 
     def test_unchanged_pair_can_be_reused(self) -> None:
         mesh = self.asset / "object.usd"
