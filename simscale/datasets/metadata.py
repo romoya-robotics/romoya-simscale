@@ -3,6 +3,10 @@
 import json
 import os
 import re
+import shutil
+import tempfile
+from enum import StrEnum
+from pathlib import Path
 
 import h5py
 
@@ -12,27 +16,64 @@ def is_finalized_success(episode: h5py.Group) -> bool:
     return "_in_progress" not in episode.attrs and bool(episode.attrs.get("success", False))
 
 
-def quarantine_state_suffix(dataset: h5py.File, keep_count: int) -> None:
-    """Quarantine surplus episodes newest first so an interruption leaves a contiguous prefix."""
-    data = dataset["data"]
-    count = len(data)
-    if not 0 <= keep_count <= count or set(data) != {f"demo_{i}" for i in range(count)}:
-        raise ValueError(
-            f"Cannot align state HDF5 {dataset.filename} to LeRobot count {keep_count}: "
-            f"expected {count} contiguous episodes and a valid prefix"
-        )
+class QuarantineReason(StrEnum):
+    STATE_ONLY = "state_only"
+    INTERRUPTED = "interrupted"
 
+
+def _archive_episode(dataset: h5py.File, index: int, reason: QuarantineReason) -> str:
     quarantine = dataset.require_group("_resume_quarantine")
-    for index in reversed(range(keep_count, count)):
-        name = f"demo_{index}"
-        target = f"{name}.state_only"
-        suffix = 1
-        while target in quarantine:
-            target = f"{name}.state_only.{suffix}"
-            suffix += 1
-        dataset.move(f"data/{name}", f"_resume_quarantine/{target}")
+    name = f"demo_{index}"
+    target = f"{name}.{reason}"
+    suffix = 1
+    while target in quarantine:
+        target = f"{name}.{reason}.{suffix}"
+        suffix += 1
+    destination = f"_resume_quarantine/{target}"
+    dataset.move(f"data/{name}", destination)
+    return destination
 
-    data.attrs["total"] = sum(int(data[f"demo_{i}"].attrs["num_samples"]) for i in range(keep_count))
+
+def quarantine_state_suffix(
+    path: str | os.PathLike[str],
+    keep_count: int,
+    reason: QuarantineReason = QuarantineReason.STATE_ONLY,
+) -> None:
+    """Publish the retained prefix and its archived suffix in one atomic replacement."""
+    source = Path(path).resolve(strict=True)
+    with h5py.File(source, "r") as dataset:
+        data = dataset["data"]
+        count = len(data)
+        if not 0 <= keep_count <= count or set(data) != {f"demo_{i}" for i in range(count)}:
+            raise ValueError(
+                f"Cannot retain {keep_count} episodes in {source}: "
+                f"expected {count} contiguous episodes and a valid prefix"
+            )
+        total = sum(int(data[f"demo_{i}"].attrs["num_samples"]) for i in range(keep_count))
+        if keep_count == count and int(data.attrs.get("total", -1)) == total:
+            return
+
+    temporary = tempfile.NamedTemporaryFile(
+        dir=source.parent, prefix=".simscale-resume-", suffix=".tmp", delete=False
+    )
+    try:
+        with temporary:
+            shutil.copy2(source, temporary.name)
+            with h5py.File(temporary.name, "r+") as staged:
+                destination = None
+                for index in reversed(range(keep_count, count)):
+                    destination = _archive_episode(staged, index, reason)
+                staged["data"].attrs["total"] = total
+                staged.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary.name, source)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
+
+    if reason is QuarantineReason.INTERRUPTED:
+        if destination is not None:
+            print(f"[HDF5Recorder] Quarantined incomplete demo_{keep_count} as /{destination}")
+        print(f"[HDF5Recorder] Repaired total sample count to {total}")
 
 
 def validate_paired_actions(

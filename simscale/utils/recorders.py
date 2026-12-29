@@ -24,7 +24,11 @@ from isaaclab.managers import RecorderManager, RecorderTerm, RecorderTermCfg, Da
 from isaaclab.envs import ManagerBasedEnv
 from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManagerCfg
 
-from simscale.datasets.metadata import is_finalized_success
+from simscale.datasets.metadata import (
+    QuarantineReason,
+    is_finalized_success,
+    quarantine_state_suffix,
+)
 from simscale.robot.spec import get_robot
 from simscale.utils.video_tools import find_working_video_tools, working_video_tools_on_path
 from simscale.utils.frame_buffer import DiskFrameBuffer
@@ -77,8 +81,11 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
         """Create a new state dataset, or append to a valid one in resume mode."""
         normalized_path = file_path if file_path.endswith(".hdf5") else f"{file_path}.hdf5"
         if self._resume and os.path.isfile(normalized_path):
+            with h5py.File(normalized_path, "r") as dataset:
+                keep_count = self._keep_count_if_repair_needed(dataset)
+            if keep_count is not None:
+                quarantine_state_suffix(normalized_path, keep_count, QuarantineReason.INTERRUPTED)
             self.open(normalized_path, mode="r+")
-            self._validate_resumable_dataset(normalized_path)
             print(
                 f"[HDF5Recorder] Resuming {normalized_path} at "
                 f"demo_{self._demo_count}"
@@ -86,8 +93,8 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
             return
         super().create(file_path, env_name=env_name)
 
-    def _validate_resumable_dataset(self, file_path: str) -> None:
-        """Validate complete episodes and quarantine an incomplete final group."""
+    @staticmethod
+    def _keep_count_if_repair_needed(dataset: h5py.File) -> int | None:
         def state_series_is_complete(group: h5py.Group, expected_length: int) -> bool:
             lengths = []
             group.visititems(
@@ -96,16 +103,16 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
             )
             return bool(lengths) and all(length == expected_length for length in lengths)
 
-        episode_names = list(self._hdf5_data_group.keys())
-        expected_names = [f"demo_{index}" for index in range(len(episode_names))]
-        if sorted(episode_names, key=lambda name: int(name.removeprefix("demo_")) if name.removeprefix("demo_").isdigit() else -1) != expected_names:
+        data = dataset["data"]
+        expected_names = [f"demo_{index}" for index in range(len(data))]
+        if set(data) != set(expected_names):
             raise ValueError(
-                f"Cannot resume state HDF5 with non-contiguous episode names: {file_path}"
+                f"Cannot resume state HDF5 with non-contiguous episode names: {dataset.filename}"
             )
 
         total_samples = 0
         for episode_index, name in enumerate(expected_names):
-            episode = self._hdf5_data_group[name]
+            episode = data[name]
             num_samples = int(episode.attrs.get("num_samples", -1))
             actions = episode.get("actions")
             processed_actions = episode.get("processed_actions")
@@ -127,35 +134,14 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 if episode_index != len(expected_names) - 1:
                     raise ValueError(
                         f"Cannot resume state HDF5 because non-final {name} is "
-                        f"incomplete: {file_path}"
+                        f"incomplete: {dataset.filename}"
                     )
-                quarantine_group = self._hdf5_file_stream.require_group(
-                    "_resume_quarantine"
-                )
-                quarantine_name = f"{name}.interrupted"
-                suffix = 1
-                while quarantine_name in quarantine_group:
-                    quarantine_name = f"{name}.interrupted.{suffix}"
-                    suffix += 1
-                self._hdf5_file_stream.move(
-                    f"data/{name}",
-                    f"_resume_quarantine/{quarantine_name}",
-                )
-                self._demo_count -= 1
-                print(
-                    f"[HDF5Recorder] Quarantined incomplete {name} as "
-                    f"/_resume_quarantine/{quarantine_name}"
-                )
-                continue
+                return episode_index
             total_samples += num_samples
 
-        # A process can be interrupted after an episode is completely written but
-        # immediately before the aggregate counter is updated. The episode groups
-        # are authoritative, so repairing this scalar is safe and deterministic.
-        if int(self._hdf5_data_group.attrs.get("total", -1)) != total_samples:
-            self._hdf5_data_group.attrs["total"] = total_samples
-            self._hdf5_file_stream.flush()
-            print(f"[HDF5Recorder] Repaired total sample count to {total_samples}")
+        if int(data.attrs.get("total", -1)) != total_samples:
+            return len(expected_names)
+        return None
 
     class SingleThreadHDF5DatasetWriter:
         """Serializes episode writes onto a single background thread to keep HDF5 access ordered."""

@@ -380,15 +380,7 @@ def _quarantine_unreadable_empty_state_hdf5(file_path: str) -> Path:
 
 
 def _align_state_hdf5_to_lerobot_count(file_path: str, keep_count: int) -> None:
-    """Quarantine complete state-only episodes beyond durable LeRobot metadata.
-
-    The state recorder can flush before the asynchronous LeRobot recorder. If a
-    job is interrupted in that window, the two formats have different episode
-    counts. Only their common prefix is resumable as paired training data.
-    """
-    with h5py.File(file_path, "r+") as dataset:
-        quarantine_state_suffix(dataset, keep_count)
-        dataset.flush()
+    quarantine_state_suffix(file_path, keep_count)
     print(
         f"[RESUME] Aligned state HDF5 to {keep_count} durable paired episodes; "
         "state-only suffix was preserved under /_resume_quarantine"

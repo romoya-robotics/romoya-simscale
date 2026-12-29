@@ -1545,8 +1545,6 @@ def enable_nearest_higher_start_subtasks():
             except ValueError as exc:
                 if "Source joint target for " not in str(exc) or "violates current USD limits" not in str(exc):
                     raise
-                # Reject an incompatible exact-replay target without clamping it
-                # or abandoning the other source demonstrations.
                 generation_module.num_failures += 1
                 generation_module.num_attempts += 1
                 print(
