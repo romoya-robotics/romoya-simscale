@@ -1,4 +1,5 @@
 import json
+import os
 import py_compile as pyc
 import sys
 from contextlib import nullcontext
@@ -6,13 +7,14 @@ from itertools import product
 from os import scandir, stat_result, utime
 from pathlib import Path
 from subprocess import check_call
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 from zipfile import ZipFile
 
 import numpy as np
 from pytest import MonkeyPatch, fixture, mark, raises
 
 from scripts.eval import evaluate as cli
+from simscale.configs import loader
 from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
@@ -336,27 +338,45 @@ class TestResume:
         self.job.assert_called_once()
         assert not self.result.parent.exists()
 
-    @mark.parametrize("source", ["asset", "checkpoint"])
-    def test_unreadable_directory(self, source: str) -> None:
-        root = self.asset if source == "asset" else self.out / "weights"
-        folder = root / "nested"
-        folder.mkdir(parents=True)
-        (folder / "input").write_bytes(b"original")
+    @mark.parametrize("source", ["asset", "checkpoint", "data", "robot"])
+    @mark.parametrize("during_worker", [False, True])
+    def test_unreadable_directory(
+        self, source: str, during_worker: bool, monkeypatch: MonkeyPatch,
+    ) -> None:
+        configs = self.out / "simscale/configs"
+        configs.mkdir(parents=True)
+        monkeypatch.setattr(loader, "__file__", configs / "loader.py")
+        (self.out / "test_policy.py").touch()
+        root = self.out / "weights"
+        tracked = {
+            "asset": self.asset / "nested/input",
+            "checkpoint": root / "nested/input",
+            "data": self.out / "data/pot.npz",
+            "robot": configs / "robot/yam.yaml",
+        }[source]
+        tracked.parent.mkdir(parents=True)
+        tracked.write_bytes(b"original")
         config = self.out / "policy.json"
         settings = {"checkpoint": str(root)} if source == "checkpoint" else {}
         config.write_text(json.dumps(settings))
 
-        def scan(path: str | Path | int) -> object:
-            if not isinstance(path, int) and Path(path) == folder:
-                raise PermissionError(str(folder))
-            return scandir(path)
+        def deny(path: str | Path | int) -> object:
+            if (
+                not isinstance(path, int)
+                and Path(path) == tracked.parent
+                and (not during_worker or self.job.called)
+            ):
+                assert tracked.read_bytes() == b"original"
+                raise PermissionError(str(path))
+            return DEFAULT
 
         with (
-            patch("os.scandir", scan),
-            raises(PermissionError, match="nested"),
+            patch("os.scandir", wraps=scandir, side_effect=deny),
+            patch("os.listdir", wraps=os.listdir, side_effect=deny),
+            raises(PermissionError, match=tracked.parent.name),
         ):
             _run(self.out, [self.pair], f"--policy-config={config}")
-        self.job.assert_not_called()
+        assert self.job.call_count == int(during_worker)
         assert not self.result.exists()
 
     def test_unreadable_instance(self) -> None:
