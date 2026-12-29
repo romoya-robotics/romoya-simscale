@@ -379,7 +379,7 @@ Give the evaluator a Python function that loads your policy. The evaluator suppl
 
 #### Run the Three Included Pot Pairs
 
-The scripted pot policy runs on three included asset pairs: `000000`, `000003`, and `000004`. This command opens the simulator viewport and records 50 episodes per pair across 50 parallel environments.
+The scripted pot policy runs on three included asset pairs: `000000`, `000003`, and `000004`. It requires RGB observations and the exact instruction `put the pot on the cooktop`. This command opens the simulator viewport and records 50 episodes per pair across 50 parallel environments.
 
 ```bash
 # The scripted policy has no checkpoint; learned policies put it in --policy-config JSON.
