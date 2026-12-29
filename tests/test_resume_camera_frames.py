@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -11,7 +12,19 @@ import torch
 from simscale.utils.recorders import LeRobotRecorderManager
 from simscale.utils.video_tools import find_working_video_tools
 
+INVALID_PNG_FORMATS = ("gray", "rgba", "rgb48be", "pal8")
+BAD_IMAGES = ("payload", "size", *INVALID_PNG_FORMATS)
+SOURCES = ("truncated", "gap", "extra", "none", "missing", *BAD_IMAGES)
+BAD_VIDEOS = {
+    "truncated": "Decoded|Cannot decode|Corrupt",
+    "corrupt": "Decoded|Cannot decode|Corrupt",
+    "size": "32x24",
+    "fps": "fps",
+    "offset": "timestamp",
+    "mono": "gray",
+}
 REAR_VIDEO = "videos/chunk-000/observation.images.rear/episode_000000.mp4"
+REAR_IMAGES = "images/observation.images.rear/episode_000000"
 FRONT_VIDEO = "videos/chunk-000/observation.images.front/episode_000000.mp4"
 
 
@@ -19,12 +32,8 @@ def _recorder(root: Path, *, resume: bool) -> LeRobotRecorderManager:
     robot = Mock(camera_names=["front", "rear"])
     robot.camera_lerobot_key.side_effect = str
     return LeRobotRecorderManager(
-        repo_id="local/test",
-        root=str(root),
-        base_width=16,
-        base_height=16,
-        robot_spec=robot,
-        resume=resume,
+        "local/test", str(root), base_width=16, base_height=16,
+        robot_spec=robot, resume=resume,
     )
 
 
@@ -46,25 +55,6 @@ def _record_pair(
     recorder.record_frame(obs, row)
 
 
-@pytest.mark.parametrize("replay", [False, True])
-def test_reject_wrong_size_before_metadata(
-    tmp_path: Path, replay: bool
-) -> None:
-    root = tmp_path / "recording"
-    with (
-        pytest.raises(OSError, match=r"rear/episode_000000/frame_000001\.png"),
-        closing(_recorder(root, resume=False)) as recorder,
-    ):
-        _record_pair(recorder, resize_rear=True)
-        if replay:
-            recorder.save_streamed_replay_episode()
-        else:
-            recorder.save_episode()
-    assert not (root / "meta/episodes.jsonl").exists()
-    assert not list(root.rglob("*.parquet"))
-    assert len(list(root.rglob("*.png"))) == 4
-
-
 def _write_media(path: Path, frames: int, damage: str = "none") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     size = "32x24" if damage == "size" else "16x16"
@@ -73,12 +63,23 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
     args = [str(ffmpeg), "-nostdin", "-loglevel", "error", "-y"]
     args += ["-f", "lavfi", "-i", f"color=size={size}:rate={fps}"]
     args += ["-frames:v", str(frames), "-threads", "1"]
-    if path.suffix == ".mp4":
+    if damage in INVALID_PNG_FORMATS:
+        args += ["-pix_fmt", damage]
+    elif damage == "mono":
+        args += ["-c:v", "jpeg2000", "-pix_fmt", "gray"]
+    elif path.suffix == ".mp4":
         args += ["-c:v", "libx264", "-movflags", "+faststart"]
         if damage == "offset":
             args += ["-output_ts_offset", "0.5"]
     subprocess.run([*args, str(path)], check=True)
-    if damage == "header":
+    if damage in ("payload", "crc"):
+        data = bytearray(path.read_bytes())
+        start = data.index(b"IDAT")
+        length = int.from_bytes(data[start - 4 : start], "big")
+        offset = length if damage == "crc" else 0
+        data[start + 4 + offset] ^= 255
+        path.write_bytes(data)
+    elif damage == "header":
         path.write_bytes(path.read_bytes()[:12])
     if damage not in ("truncated", "corrupt"):
         return
@@ -95,29 +96,56 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
         assert video.streams.video[0].frames == frames
 
 
-@pytest.mark.parametrize("video_frames", [0, 1, 2])
-@pytest.mark.parametrize(
-    "damage", ["truncated", "payload", "gap", "extra", "size", "none"]
-)
-def test_resume_requires_complete_source_for_rebuild(
-    tmp_path: Path, video_frames: int, damage: str
-) -> None:
+@pytest.fixture(name="root")
+def saved_root(tmp_path: Path) -> Path:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
         _record_pair(recorder)
         assert recorder.save_episode()
-    frame = (
-        root / "images/observation.images.rear/episode_000000/frame_000001.png"
-    )
+    return root
+
+
+@pytest.mark.parametrize("mode", ["deferred", "replay", "inline"])
+@pytest.mark.parametrize("damage", ["size", "payload"])
+def test_reject_bad_png_before_save(
+    tmp_path: Path, mode: str, damage: str
+) -> None:
+    root = tmp_path / "recording"
+
+    def save(path: str) -> None:
+        bad = Path(path) == root / REAR_IMAGES / "frame_000001.png"
+        _write_media(Path(path), 1, "payload" if bad else "none")
+
+    with (
+        patch("PIL.Image.Image.save", side_effect=save)
+        if damage == "payload"
+        else nullcontext(),
+        pytest.raises(OSError, match=r"rear/episode_000000/frame_000001\.png"),
+        closing(_recorder(root, resume=False)) as recorder,
+    ):
+        _record_pair(recorder, resize_rear=damage == "size")
+        if mode == "replay":
+            recorder.save_streamed_replay_episode()
+        else:
+            recorder.save_episode(encode_videos=mode == "inline")
+    assert not (root / "meta/episodes.jsonl").exists()
+    assert not list(root.rglob("*.parquet"))
+    assert len(list(root.rglob("*.png"))) == 4
+
+
+@pytest.mark.parametrize("video_frames", [0, 1, 2])
+@pytest.mark.parametrize("damage", SOURCES)
+def test_resume_requires_complete_source_for_rebuild(
+    root: Path, video_frames: int, damage: str
+) -> None:
+    frame = root / REAR_IMAGES / "frame_000001.png"
     extra = frame.with_name("frame_000002.png")
     if damage == "truncated":
         frame.write_bytes(frame.read_bytes()[:40])
-    elif damage == "payload":
-        data = bytearray(frame.read_bytes())
-        data[data.index(b"IDAT") + 4] ^= 255
-        frame.write_bytes(data)
-    elif damage == "size":
-        _write_media(frame, 1, "size")
+    elif damage == "missing":
+        frame.parent.rename(root.parent / "removed")
+    elif damage in BAD_IMAGES:
+        _write_media(frame, 1, damage)
     elif damage == "gap":
         frame.rename(extra)
     elif damage == "extra":
@@ -129,7 +157,10 @@ def test_resume_requires_complete_source_for_rebuild(
     originals = {p: p.read_bytes() for p in root.rglob("*.png")}
     encoded = {p: p.read_bytes() for p in videos if p.exists()}
     if video_frames < 2 and damage != "none":
-        reason = r"PNGs 3/2" if damage == "extra" else r"frame_000001\.png"
+        reasons = {"extra": "PNGs 3/2", "missing": "PNGs 0/2"}
+        reason = reasons.get(damage, r"frame_000001\.png")
+        if damage == "size":
+            reason += ".*32x24"
         with (
             pytest.raises(ValueError, match=rf"episode_000000\.mp4.*{reason}"),
             closing(_recorder(root, resume=True)),
@@ -144,40 +175,37 @@ def test_resume_requires_complete_source_for_rebuild(
         archived = list(root.rglob("*.mp4.interrupted"))
         assert len(archived) == 2
         for path in archived:
-            original = path.relative_to(
-                root / ".resume_quarantine"
-            ).with_suffix("")
-            assert path.read_bytes() == encoded[root / original]
+            source = path.relative_to(root / ".resume_quarantine")
+            assert path.read_bytes() == encoded[root / source.with_suffix("")]
     else:
         assert {p: p.read_bytes() for p in videos if p.exists()} == encoded
 
 
-@pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize(
-    "damage",
-    ["short", "none", "truncated", "corrupt", "size", "fps", "offset"],
-)
-def test_cleanup_requires_full_video(
-    tmp_path: Path, replay: bool, damage: str
-) -> None:
+@pytest.mark.parametrize("mode", ["generation", "replay", "after_cleanup"])
+@pytest.mark.parametrize("damage", ["short", "none", *BAD_VIDEOS])
+def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
     root = tmp_path / "recording"
-    valid = damage == "none"
-    outcome = (
-        nullcontext()
-        if valid
-        else pytest.raises(RuntimeError, match=r"rear/episode_000000\.mp4")
-    )
-    with outcome, closing(_recorder(root, resume=False)) as recorder:
+    invalid = pytest.raises(RuntimeError, match=r"rear/episode_000000\.mp4")
+    outcome = nullcontext() if damage == "none" else invalid
+    with outcome as error, closing(_recorder(root, resume=False)) as recorder:
         _record_pair(recorder)
+        if mode == "after_cleanup":
+            assert recorder.save_streamed_replay_episode()
+            recorder.wait_for_pending_replay_encodes()
+            assert not list(root.rglob("*.png"))
         _write_media(root / REAR_VIDEO, 1 if damage == "short" else 2, damage)
-        if replay:
+        if mode == "replay":
             assert recorder.save_streamed_replay_episode()
             recorder.wait_for_pending_replay_encodes()
         else:
-            assert recorder.save_episode()
+            if mode == "generation":
+                assert recorder.save_episode()
             recorder.consolidate(run_compute_stats=True)
-    assert len(list(root.rglob("*.png"))) == (0 if valid else 4)
-    if not replay and damage in ("size", "fps"):
+    if error is not None:
+        assert re.search(BAD_VIDEOS.get(damage, "reports"), str(error.value))
+    removed = damage == "none" or mode == "after_cleanup"
+    assert len(list(root.rglob("*.png"))) == (0 if removed else 4)
+    if mode == "generation" and damage in ("size", "fps"):
         info_path = root / "meta/info.json"
         previous = json.loads(info_path.read_text())
         feature = previous["features"]["observation.images.rear"]
@@ -192,18 +220,12 @@ def test_cleanup_requires_full_video(
         assert info["video.fps"] == 30
 
 
-@pytest.mark.parametrize(
-    "damage", ["header", "truncated", "corrupt", "size", "fps", "offset"]
-)
+@pytest.mark.parametrize("damage", ["header", *BAD_VIDEOS])
 @pytest.mark.parametrize("cleaned_front", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
 def test_resume_rebuilds_invalid_video(
-    tmp_path: Path, damage: str, cleaned_front: bool, replay: bool
+    root: Path, damage: str, cleaned_front: bool, replay: bool
 ) -> None:
-    root = tmp_path / "recording"
-    with closing(_recorder(root, resume=False)) as recorder:
-        _record_pair(recorder)
-        assert recorder.save_episode()
     rear = root / REAR_VIDEO
     _write_media(rear, 2, damage)
     original = rear.read_bytes()
@@ -218,9 +240,8 @@ def test_resume_rebuilds_invalid_video(
     front = root / FRONT_VIDEO
     if cleaned_front:
         _write_media(front, 2)
-        (root / "images/observation.images.front/episode_000000").rename(
-            tmp_path / "removed"
-        )
+        folder = root / "images/observation.images.front/episode_000000"
+        folder.rename(root.parent / "removed")
     original_front = front.read_bytes() if cleaned_front else None
 
     with closing(_recorder(root, resume=True)) as resumed:
@@ -249,18 +270,11 @@ def test_recheck_sources_before_encoding(tmp_path: Path, damage: str) -> None:
         _record_pair(recorder)
         assert recorder.save_episode()
         recorder.wait_for_pending_saves()
-        folder = root / "images/observation.images.rear/episode_000000"
+        folder = root / REAR_IMAGES
         if damage == "shift":
             (folder / "frame_000000.png").rename(folder / "frame_000002.png")
-        elif damage == "crc":
-            path = folder / "frame_000001.png"
-            data = bytearray(path.read_bytes())
-            start = data.index(b"IDAT")
-            length = int.from_bytes(data[start - 4 : start], "big")
-            data[start + 4 + length] ^= 255
-            path.write_bytes(data)
         else:
-            _write_media(folder / "frame_000001.png", 1, "size")
+            _write_media(folder / "frame_000001.png", 1, damage)
         with pytest.raises(ValueError, match=r"rear/episode_000000"):
             recorder.consolidate(run_compute_stats=True)
     assert len(list(root.rglob("*.png"))) == 4

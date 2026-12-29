@@ -52,10 +52,13 @@ jobs:
         run: uv sync --locked --only-group ci --only-group newton-base
       - name: Install FFmpeg for camera tests
         run: |
-          if ! command -v ffmpeg >/dev/null; then
+          if ! /usr/bin/ffprobe -version >/dev/null ||
+             ! /usr/bin/ffmpeg -v error -f lavfi -i color=s=16x16:d=0.04 \
+               -map 0:v -map 0:v -c:v:0 libx264 -c:v:1 jpeg2000 -f null -; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
+          echo "SIMSCALE_FFMPEG_DIR=/usr/bin" >> "$GITHUB_ENV"
       - name: Type check
         run: uv run --no-sync pyright
       - name: Test
