@@ -19,6 +19,7 @@ from isaaclab.utils.datasets import EpisodeData
 from simscale.datasets.metadata import (
     copy_source_metadata,
     quarantine_state_suffix,
+    validate_paired_actions,
 )
 from simscale.utils.frame_buffer import DiskFrameBuffer
 from simscale.utils.recorders import (
@@ -857,3 +858,58 @@ def test_interrupted_lerobot_submission_blocks_next_episode(
         with pytest.raises(RuntimeError, match="interrupted"):
             recorder.save_episode(2)
     assert dataset.save_episode.call_count == 2
+
+
+@pytest.mark.parametrize("last", [0, 1])
+def test_paired_actions_match_before_quarantine(path: Path, last: int) -> None:
+    root = path.parent
+    (root / "meta").mkdir()
+    info = {"chunks_size": 1, "data_path": "{episode_chunk}.parquet"}
+    (root / "meta/info.json").write_text(json.dumps(info))
+    arrow = import_module("pyarrow")
+    parquet = import_module("pyarrow.parquet")
+    with h5py.File(path, "w") as file:
+        for index in range(3):
+            file[f"data/demo_{index}/actions"] = [[0], [index], [9]]
+    for index in range(2):
+        rows = [[index], [9]][: 2 - last]
+        table = arrow.table({"action": rows})
+        parquet.write_table(table, root / f"{index}.parquet")
+    validate_paired_actions(str(path), str(root), 2, 1, last)
+    wrong = arrow.table({"action": [[8], [9]][: 2 - last]})
+    parquet.write_table(wrong, root / "1.parquet")
+    with pytest.raises(ValueError, match="episode 1"):
+        validate_paired_actions(str(path), str(root), 2, 1, last)
+    with h5py.File(path, "r") as file:
+        assert list(file["data"]) == ["demo_0", "demo_1", "demo_2"]
+
+
+def test_retry_interrupted_stream_reset(tmp_path: Path) -> None:
+    cfg = ActionStateRecorderManagerCfg()
+    cfg.dataset_export_dir_path = str(tmp_path)
+    env = Mock(num_envs=1)
+    env.cfg = Mock(seed=42, env_name="test", _resume_hdf5_recording=False)
+    env.action_manager.action = torch.tensor([7])
+    env.obs_buf = {"policy": torch.tensor([7])}
+    with closing(StreamingRecorderManager(cfg, env)) as manager:
+        manager.flush_steps = 1
+        manager.record_pre_step()
+        delete = h5py.Group.__delitem__
+
+        def interrupt(group: object, name: str) -> None:
+            delete(group, name)
+            raise InterruptedError("reset interrupted")
+
+        with (
+            patch.object(h5py.Group, "__delitem__", interrupt),
+            pytest.raises(InterruptedError, match="reset interrupted"),
+        ):
+            manager.reset()
+        manager.reset()
+        env.action_manager.action = torch.tensor([8])
+        manager.record_pre_step()
+        manager.get_episode(0).success = True
+        manager.export_episodes()
+    with h5py.File(tmp_path / "dataset.hdf5", "r") as file:
+        assert file["data/demo_0/actions"][:].tolist() == [8]
+        assert file["data"].attrs["total"] == 1

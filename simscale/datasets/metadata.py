@@ -35,6 +35,27 @@ def quarantine_state_suffix(dataset: h5py.File, keep_count: int) -> None:
     data.attrs["total"] = sum(int(data[f"demo_{i}"].attrs["num_samples"]) for i in range(keep_count))
 
 
+def validate_paired_actions(
+    state_file: str, root: str, count: int, first: int, last: int
+) -> None:
+    """Check the retained action rows before moving any unpaired state episodes."""
+    import numpy as np
+    import pyarrow.parquet as pq
+
+    with open(os.path.join(root, "meta", "info.json")) as stream:
+        info = json.load(stream)
+    with h5py.File(state_file, "r") as state:
+        for index in range(count):
+            relative = info["data_path"].format(
+                episode_chunk=index // info.get("chunks_size", 1000), episode_index=index
+            )
+            path = os.path.join(root, relative)
+            table = pq.read_table(path, columns=["action"])
+            expected = state[f"data/demo_{index}/actions"][first:-last if last else None]
+            if not np.array_equal(expected, table["action"].to_pylist()):
+                raise ValueError(f"Cannot resume: actions differ for episode {index} in {state_file} and {path}")
+
+
 def _portable_asset_path(recorded_path: str) -> str:
     """Extract the final ``category/instance`` pair from a recorded asset path.
 

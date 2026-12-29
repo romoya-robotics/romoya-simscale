@@ -1502,6 +1502,7 @@ class LeRobotRecorderManager:
 
     def _raise_if_save_failed(self) -> None:
         if self._save_error is not None:
+            self.wait_for_pending_saves()
             raise RuntimeError(
                 f"Cannot continue after LeRobot save failure: {self._save_error}"
             ) from self._save_error
