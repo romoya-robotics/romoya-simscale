@@ -1,10 +1,36 @@
-"""Portable HDF5 asset references shared by recording, generation and replay."""
+"""HDF5 episode metadata and portable asset references."""
 
 import json
 import os
 import re
 
 import h5py
+
+
+def is_finalized_success(episode: h5py.Group) -> bool:
+    """A streamed chunk can already carry a success flag before the final write."""
+    return "_in_progress" not in episode.attrs and bool(episode.attrs.get("success", False))
+
+
+def validate_paired_actions(
+    state_file: str, root: str, count: int, first: int, last: int
+) -> None:
+    """Check the retained action rows before moving any unpaired state episodes."""
+    import numpy as np
+    import pyarrow.parquet as pq
+
+    with open(os.path.join(root, "meta", "info.json")) as stream:
+        info = json.load(stream)
+    with h5py.File(state_file, "r") as state:
+        for index in range(count):
+            relative = info["data_path"].format(
+                episode_chunk=index // info.get("chunks_size", 1000), episode_index=index
+            )
+            path = os.path.join(root, relative)
+            table = pq.read_table(path, columns=["action"])
+            expected = state[f"data/demo_{index}/actions"][first:-last if last else None]
+            if not np.array_equal(expected, table["action"].to_pylist()):
+                raise ValueError(f"Cannot resume: actions differ for episode {index} in {state_file} and {path}")
 
 
 def _portable_asset_path(recorded_path: str) -> str:
@@ -71,7 +97,12 @@ def write_asset_paths(data_group: h5py.Group, asset_paths: dict[str, str]) -> No
     data_group.attrs[key] = json.dumps(portable, sort_keys=True)
 
 
-def copy_source_metadata(source_file, destination, *, asset_paths=None) -> None:
+def copy_source_metadata(
+    source_file: str | os.PathLike[str],
+    destination: h5py.Group,
+    *,
+    asset_paths: dict[str, str] | None = None,
+) -> None:
     """Carry source metadata into an open output data group using the actual scene assets.
 
     Recorder-owned attributes such as total frames and environment ID keep their
@@ -83,6 +114,7 @@ def copy_source_metadata(source_file, destination, *, asset_paths=None) -> None:
         for name, value in source["data"].attrs.items():
             if name not in destination.attrs:
                 destination.attrs[name] = value
+    destination.file.flush()
 
 
 def copy_dataset_metadata(input_file: str, output_file: str, *, asset_paths=None):

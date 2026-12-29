@@ -402,6 +402,16 @@ uv run scripts/mimic/generate_dataset.py --task PutPotOnCooktop-Mimic-v0 --seed 
 
 For state-only generation, omit `--save_lerobot`, `--observation_modalities rgb,proprioception`, and `--enable_cameras`. To randomize training images, add `--enable_domain_randomization` with the training paths from [Domain Randomization](#71211-domain-randomization).
 
+To continue a stopped run, add `--resume` to the same command. Keep the output folder, settings, and total number of successful trajectories unchanged. MimicGen writes the HDF5 metadata before the first trial, so a run can resume with zero successful episodes.
+
+MimicGen buffers each trial until it succeeds or fails. Resetting an environment discards only that environment’s buffered state and camera frames. If you stop during a trial, resume starts a new trial. When a streamed recording reopens for writing, the recorder moves a final episode marked `_in_progress` to `_resume_quarantine`.
+
+With `--save_lerobot`, the recorder saves HDF5 state before queuing the matching LeRobot episode. If either save fails or is interrupted, stop the run and correct the cause before restarting with `--resume`. If trimming removed every frame, check `--discard_first_n_frames` and `--discard_last_n_frames`. Use a new output folder if you change those settings.
+
+Matching episode counts alone cannot confirm that older recordings are paired correctly. Before moving extra HDF5 episodes to `_resume_quarantine`, resume compares each LeRobot episode’s actions with the HDF5 actions after frame trimming. It stops if the actions differ or LeRobot has more episodes. Preserve both outputs and check the settings. If you cannot verify the pairing, start a new run in a separate folder. Identical action sequences cannot distinguish two trials.
+
+If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
+
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
 Give the evaluator a Python function that loads your policy. The evaluator supplies observations from parallel environments, receives actions, and records the results.
@@ -885,7 +895,7 @@ To render at 640 × 480 and downsample to 320 × 240, pass `--camera_width 640 -
 
 <a id="7129-recorded-frame-trimming"></a>
 
-Replay and generation trim the first four frames and the last frame of each LeRobot episode by default. To keep the entire episode, pass `--discard_first_n_frames 0 --discard_last_n_frames 0`. Trimming affects the LeRobot export only. The generated state HDF5 keeps the full trajectory.
+Replay and generation trim the first four frames and the last frame of each LeRobot episode by default. Both counts must be nonnegative integers. To keep the entire episode, pass `--discard_first_n_frames 0 --discard_last_n_frames 0`. Trimming affects the LeRobot export only. The generated state HDF5 keeps the full trajectory.
 
 </details>
 

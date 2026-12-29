@@ -5,9 +5,10 @@ such as ``success`` and ``mimic_signals`` allow task-defined keys. Validation
 returns the resolved dictionary unchanged.
 """
 
+from argparse import ArgumentParser, ArgumentTypeError
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError
 
 
 class _Strict(BaseModel):
@@ -50,8 +51,25 @@ class RenderingCfg(_Strict):
 
 class RecordingCfg(_Strict):
     """Number of samples trimmed from each end of recorded episodes."""
-    discard_first_n_frames: int
-    discard_last_n_frames: int
+    discard_first_n_frames: NonNegativeInt
+    discard_last_n_frames: NonNegativeInt
+
+
+def add_recording_args(parser: ArgumentParser) -> None:
+    def frame_count(value: str) -> int:
+        count = int(value)
+        if count < 0:
+            raise ArgumentTypeError(f"expected a nonnegative frame count, got {value!r}")
+        return count
+
+    parser.add_argument(
+        "--discard_first_n_frames", type=frame_count, default=4,
+        help="Number of frames to discard from the beginning of each episode when saving",
+    )
+    parser.add_argument(
+        "--discard_last_n_frames", type=frame_count, default=1,
+        help="Number of frames to discard from the end of each episode when saving",
+    )
 
 
 class WorkstationCfg(_Strict):

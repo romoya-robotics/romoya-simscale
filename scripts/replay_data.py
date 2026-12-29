@@ -22,6 +22,7 @@ Usage:
 """
 
 from simscale.configs.profile import load_task_profile
+from simscale.configs.schema import add_recording_args, validate_observation_modalities
 from simscale.envs.launcher import add_simulation_args, launch_app
 from simscale.rendering.settings import add_camera_resolution_args
 import argparse
@@ -109,10 +110,7 @@ parser.add_argument("--assets_root_path", type=str, default=None,
 parser.add_argument("--asset", action="append", default=[], metavar="NAME=PATH",
                     help="Override an object instance, e.g. --asset pot=/path/to/pot (repeatable).")
 
-parser.add_argument("--discard_first_n_frames", type=int, default=4,
-                    help="Number of frames to discard from the beginning of each episode when saving")
-parser.add_argument("--discard_last_n_frames", type=int, default=1,
-                    help="Number of frames to discard from the end of each episode when saving")
+add_recording_args(parser)
 
 # Domain randomization arguments
 from simscale.configs.appearance import add_material_randomization_args
@@ -158,7 +156,6 @@ from simscale.configs import resolve_device, resolve_assets, parse_asset_args
 args.device = resolve_device(args.task, "replay", args.device)
 
 # Validate observation modalities before launching the simulator.
-from simscale.configs.schema import validate_observation_modalities
 validate_observation_modalities([m.strip() for m in args.observation_modalities.split(",")])
 
 # Launch IsaacLab

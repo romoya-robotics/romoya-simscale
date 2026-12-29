@@ -41,7 +41,12 @@ from pathlib import Path
 import h5py
 
 from simscale.configs.profile import load_task_profile
-from simscale.datasets.metadata import copy_source_metadata
+from simscale.configs.schema import add_recording_args, validate_observation_modalities
+from simscale.datasets.metadata import (
+    copy_source_metadata,
+    is_finalized_success,
+    validate_paired_actions,
+)
 from simscale.envs.launcher import add_simulation_args, launch_app
 from simscale.rendering.settings import add_camera_resolution_args
 
@@ -85,10 +90,7 @@ parser.add_argument("--observation_modalities", type=str, default="rgb,proprioce
                     help="Comma-separated list of observation modalities to record (default: rgb,proprioception)")
 
 add_camera_resolution_args(parser)
-parser.add_argument("--discard_first_n_frames", type=int, default=4,
-                    help="Number of frames to discard from the beginning of each episode when saving")
-parser.add_argument("--discard_last_n_frames", type=int, default=1,
-                    help="Number of frames to discard from the end of each episode when saving")
+add_recording_args(parser)
 
 # Domain randomization arguments
 from simscale.configs.appearance import add_material_randomization_args
@@ -252,7 +254,7 @@ def _existing_hdf5_episode_count(file_path: str) -> int:
                 num_samples = int(episode.attrs.get("num_samples", -1))
                 complete = (
                     num_samples > 0
-                    and bool(episode.attrs.get("success", False))
+                    and is_finalized_success(episode)
                     and "initial_state" in episode
                     and "states" in episode
                     and "actions" in episode
@@ -395,7 +397,7 @@ def _align_state_hdf5_to_lerobot_count(file_path: str, keep_count: int) -> None:
             )
 
         quarantine = dataset.require_group("_resume_quarantine")
-        for episode_index in range(keep_count, len(names)):
+        for episode_index in reversed(range(keep_count, len(names))):
             name = f"demo_{episode_index}"
             target = f"{name}.state_only"
             suffix = 1
@@ -437,7 +439,6 @@ from simscale.configs import resolve_device
 args.device = resolve_device(args.task, "mimicgen", args.device)
 
 # Validate observation modalities before launching the simulator.
-from simscale.configs.schema import validate_observation_modalities
 validate_observation_modalities([m.strip() for m in args.observation_modalities.split(",")])
 
 # Launch IsaacLab
@@ -620,6 +621,11 @@ def main():
             else:
                 raise
 
+        if args.save_lerobot and 0 < existing_lerobot_episodes <= existing_hdf5_episodes:
+            validate_paired_actions(
+                hdf5_output_file, lerobot_output_dir, existing_lerobot_episodes,
+                args.discard_first_n_frames, args.discard_last_n_frames,
+            )
         if args.save_lerobot and existing_hdf5_episodes > existing_lerobot_episodes:
             _align_state_hdf5_to_lerobot_count(
                 hdf5_output_file,
