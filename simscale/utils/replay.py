@@ -48,17 +48,28 @@ def restore_action_initial_state(scene, state, env_ids):
 
 
 def manual_signal_names(
-    subtask_configs: Mapping[str, Sequence[Any]],
+    subtask_configs: Mapping[str, Sequence[object]],
 ) -> dict[str, list[str]]:
-    """List the termination signals for each arm in subtask order."""
-    return {
-        arm: [
-            subtask.subtask_term_signal
-            for subtask in subtasks
-            if subtask.subtask_term_signal is not None
-        ]
-        for arm, subtasks in subtask_configs.items()
-    }
+    """Prompt once per signal, placing source references before each boundary."""
+    fields = (
+        "source_start_signal",
+        "dynamic_forward_start_search_start_signal",
+        "dynamic_forward_start_search_end_signal",
+        "nearest_higher_start_search_end_signal",
+        "source_target_signal",
+        "subtask_term_signal",
+    )
+    seen: set[str] = set()
+    prompts: dict[str, list[str]] = {}
+    for arm, subtasks in subtask_configs.items():
+        prompts[arm] = []
+        for subtask in subtasks:
+            for field in fields:
+                name = getattr(subtask, field, None)
+                if name is not None and name not in seen:
+                    prompts[arm].append(name)
+                    seen.add(name)
+    return prompts
 
 
 def _same_state(initial: object, first: object) -> bool:

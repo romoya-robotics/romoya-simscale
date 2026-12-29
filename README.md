@@ -360,9 +360,18 @@ uv run scripts/mimic/annotate_demos.py --task PutPotOnCooktop-Mimic-v0 --auto --
     --assets_root_path "$TASK_DIR/objects" --headless
 ```
 
-For manual annotation, omit `--auto` and `--headless`. In the viewer, **N** plays, **B** pauses, **S** marks the next boundary for the current arm, and **Q** skips the episode.
+For manual annotation, omit `--auto` and `--headless`. In the viewer, **N** plays, **B** pauses, **S** marks the next signal in the printed list, and **Q** skips the episode. A signal shared by both arms appears only on the first pass that needs it.
 
-Use the newly generated `"$OUT/annotated.hdf5"` for the next step. In `annotated_pot_000000.hdf5` from dataset revision `cf30d459`, the first joint observation is the reset pose. Each subsequent joint observation matches the preceding frame in the source demonstration.
+For the pot task, mark these signals in order on each pass.
+
+| Pass | Signals |
+| --- | --- |
+| Left arm | `left_grasping`, `pot_ready`, `above_obj1`, `post_release_replay_done` |
+| Right arm | `right_motion_started`, `both_grasping` |
+
+Mark `above_obj1` when the pot is over the cooktop. Mark `right_motion_started` when the right arm approaches the pot after the left arm grasps it. If an older manual file lacks either signal, repeat annotation with a fresh output filename and use that file for generation.
+
+Use the newly generated annotations for the next step. In `annotated_pot_000000.hdf5` from dataset revision `cf30d459`, the first joint observation is the reset pose. Each subsequent joint observation matches the preceding frame in the source demonstration.
 
 Use the same physics device when comparing subtask boundaries across runs. CPU and GPU physics can detect release at different frames.
 
