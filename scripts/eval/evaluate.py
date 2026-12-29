@@ -96,8 +96,7 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
                 versions.update(directories)
             elif root.is_file():
                 paths[root] = []
-    modules = (args.policy, config.get("model"))
-    for module in (m for m in modules if isinstance(m, str) and m):
+    for module in (m for m in (args.policy, config.get("model")) if isinstance(m, str) and m):
         search = roots
         for part in module.partition(":")[0].split("."):
             specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
@@ -303,6 +302,14 @@ def main() -> int:
     paths = {path for pair in pairs for path in pair.assets.values()}
     resolved = {path: Path(path).expanduser().resolve(strict=True) for path in paths}
     roots = set(resolved.values())
+    dataset = args.assets_root.expanduser().resolve()
+    parents = {p for root in roots for p in root.parents if p.is_relative_to(dataset)}
+    output_root = args.output_root.resolve()
+    if output_root in parents or any(output_root.is_relative_to(root) for root in roots):
+        raise ValueError(f"Choose an output directory separate from asset directories: {output_root}")
+    if output_root.is_relative_to(dataset):
+        output_root.mkdir(parents=True, exist_ok=True)
+    parent_versions = {path: _file_version(path.stat()) for path in parents}
     versions_by_root = {root: _scan_tree(root) for root in roots}
     digests = {}
     for root, (members, _) in versions_by_root.items():
@@ -313,6 +320,9 @@ def main() -> int:
         digests[root] = sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
 
     def check_inputs(roots: set[Path]) -> None:
+        for path, version in parent_versions.items():
+            if _file_version(path.stat()) != version:
+                raise ValueError(f"Evaluation asset changed during this run: {path}")
         for root in roots:
             if _scan_tree(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
