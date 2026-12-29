@@ -5,7 +5,7 @@ import py_compile as pyc
 import sys
 from contextlib import nullcontext
 from itertools import product
-from os import environ, pathsep, scandir, stat_result, utime
+from os import scandir, stat_result, utime
 from pathlib import Path
 from shutil import copyfile
 from subprocess import check_call, run
@@ -283,10 +283,8 @@ class TestResume:
             else:
                 assert _run(self.out, [self.other]) == 0
                 fresh = Pair("fresh", self.pair.assets)
-                self.reject(
-                    [fresh, self.pair, self.other],
-                    "does not match.*other/eval_metadata.json",
-                )
+                pairs = [fresh, self.pair, self.other]
+                self.reject(pairs, "does not match.*other/eval_metadata.json")
 
     @mark.parametrize("key", ["checkpoint", "model_path", "dir", "split"])
     def test_policy_config(self, key: str) -> None:
@@ -337,11 +335,9 @@ class TestResume:
                     sys.path.insert(0, str(archive / "alt"))
                 self.reject([self.pair], "settings")
 
-    @mark.parametrize("safe_path", [True, False])
-    def test_worker_local_policy(
-        self, safe_path: bool, monkeypatch: MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("PYTHONSAFEPATH", "1" if safe_path else "")
+    @mark.parametrize("safe", [True, False])
+    def test_local_policy(self, safe: bool, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setenv("PYTHONSAFEPATH", "1" if safe else "")
         launcher = self.out / "scripts/eval/evaluate.py"
         policy = self.out / "simscale/evaluation/test_policy.py"
         policy.parent.mkdir(parents=True)
@@ -351,11 +347,15 @@ class TestResume:
         with patch.object(cli, "__file__", str(launcher)):
             assert _run(self.out, [self.pair]) == 0
             policy.write_text("gain = 2")
-            if safe_path:
+            if safe:
                 assert _run(self.out, [self.pair], "--resume") == 0
                 self.job.assert_called_once()
             else:
                 self.reject([self.pair], "settings or inputs")
+
+    @mark.parametrize("spec", ["", "test_policy", "os:", ":p", "os:p:x"])
+    def test_invalid_policy(self, spec: str) -> None:
+        self.reject([self.pair], "MODULE:FACTORY", f"--policy={spec}")
 
     def test_missing_policy(self) -> None:
         self.reject([self.pair], "missing.module", "--policy=missing.module:p")
@@ -367,9 +367,15 @@ class TestResume:
         yam = "--policy=simscale.evaluation.yam_policy_wrapper:create_policy"
         self.reject([self.pair], "MODULE:CLASS", yam, f"--policy-config={cfg}")
 
-    @mark.parametrize("init", ["", '"""__path__ documentation."""', EXTEND])
+    @mark.parametrize("init,visible", [
+        ("", False), ('"""__path__ documentation."""', False), (EXTEND, True),
+        ("from pkgutil import extend_path\nif False: __path__ = "
+         "extend_path(__path__, __name__)", False),
+        ("def paths():\n    from pkgutil import extend_path\n    return "
+         "extend_path(__path__, __name__)\n__path__ = paths()", True),
+    ])
     @mark.parametrize("bytecode", [False, True])
-    def test_package_search(self, init: str, bytecode: bool) -> None:
+    def test_package(self, init: str, visible: bool, bytecode: bool) -> None:
         for root in (self.out, self.out / "back"):
             (root / "team").mkdir(parents=True)
             (root / "team/__init__.py").write_text(init)
@@ -380,7 +386,7 @@ class TestResume:
             pyc.compile(str(src), str(src.with_suffix(".pyc")), doraise=True)
             src.unlink()
         policy = "--policy=team.policy:p"
-        if init == EXTEND:
+        if visible:
             assert _run(self.out, [self.pair], policy) == 0
         else:
             self.reject([self.pair], "team.policy", policy)
@@ -417,7 +423,7 @@ class TestResume:
         assert {e["CUDA_VISIBLE_DEVICES"] for e in envs} == {"4", "7"}
 
     @mark.parametrize("field,wrong", [
-        ("n_episodes", 2), ("timeout_steps", 1),
+        ("n_episodes", 2), ("timeout_steps", 1), ("success_rate", 0.5),
         ("assets_instance_paths", {}), ("model_path", "other"),
     ])
     def test_wrong_worker_result(self, field: str, wrong: object) -> None:
@@ -434,6 +440,8 @@ class TestResume:
         assert not (self.out / "evaluation_summary.json").exists()
         self.job.written.side_effect = None
         assert _run(self.out, [self.pair], "--resume") == 0
+        change(self.result)
+        self.reject([self.pair], field)
 
     def test_unusable_worker_videos(self) -> None:
         videos = self.result.parent / "videos"
@@ -844,21 +852,11 @@ def test_only_root_usd_files_qualify(tmp_path: Path) -> None:
     assert [pair.name for pair in pairs] == ["1"]
 
 
-def test_invalid_worker_path(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    site = tmp_path / "sitecustomize.py"
-    site.write_text("import sys\nsys.path.append(42)")
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
-    out = tmp_path / "out"
-    with raises(ValueError, match=r"Invalid worker search path.*42"):
-        _run(out, [Pair("pair", {"pot": str(tmp_path)})])
-    assert not out.exists()
-
-
 @mark.parametrize("module", [True, False])
 @mark.parametrize("ignore_env,startup", [
     (False, None), (False, "done"), (True, None),
     (True, "stale-pyc"), (True, "safe-path"), (True, "worker-script"),
-    (True, "device"), (True, "args"),
+    (True, "device"), (True, "args"), (True, "invalid-path"),
     (True, '{"event":"shutdown"}'), (True, '["log"]'),
 ])
 def test_cli_detects_worker_policy_edit(
@@ -888,15 +886,16 @@ def test_cli_detects_worker_policy_edit(
         "worker-script": "sys.argv[0].endswith('worker.py')",
         "device": "os.environ.get('CUDA_VISIBLE_DEVICES') == '4'",
     }.get(startup or "")
-    paths = (directory,) if ignore_env else (tmp_path, ROOT)
-    if condition:
-        paths = (tmp_path,)
+    startup_dir = tmp_path if condition else directory
+    paths = (startup_dir,) if ignore_env else (tmp_path, ROOT)
     site = paths[0] / "sitecustomize.py"
     if condition:
         site.write_text(
             f"import os, sys\nif {condition}:\n"
             f"    sys.path.append({str(directory)!r})\n"
         )
+    elif startup == "invalid-path":
+        site.write_text("import sys\nsys.path.append(42)")
     elif startup == "stale-pyc":
         site.write_text(f"import sys\nsys.path.remove({str(directory)!r})")
         with patch.object(sys, "pycache_prefix", None):
@@ -904,13 +903,10 @@ def test_cli_detects_worker_policy_edit(
             pyc.compile(str(site), doraise=True, invalidation_mode=mode)
         site.write_text("")
     elif startup is not None:
-        site.write_text(
-            f"import atexit\natexit.register(print, {startup!r})\n"
-        )
+        site.write_text(f"import atexit\natexit.register(print, {startup!r})")
     encoding = "utf-16-le" if ignore_env else "utf-8"
-    env = environ.copy()
-    env["PYTHONPATH"] = pathsep.join(map(str, paths))
-    env["PYTHONIOENCODING"] = encoding
+    env = dict(os.environ, PYTHONIOENCODING=encoding)
+    env["PYTHONPATH"] = os.pathsep.join(map(str, paths))
     env.pop("CUDA_VISIBLE_DEVICES", None)
     env.pop("PYTHONSAFEPATH", None)
     env.pop("PYTHONPYCACHEPREFIX", None)
@@ -931,6 +927,11 @@ def test_cli_detects_worker_policy_edit(
             assert check.returncode != 0 and b"devices" in check.stderr
             assert not (tmp_path / "out").exists()
         result = run(command, cwd=tmp_path, env=env, capture_output=True)
-        assert result.returncode != 0 and message in result.stderr.decode()
+        assert result.returncode != 0
+        if startup == "invalid-path":
+            assert b"ValueError: Invalid worker search path" in result.stderr
+            assert b"42" in result.stderr and not (tmp_path / "out").exists()
+            return
+        assert message in result.stderr.decode()
         log = tmp_path / "out/001/worker.log"
         assert "loaded gain 1" in log.read_text(encoding=encoding)
