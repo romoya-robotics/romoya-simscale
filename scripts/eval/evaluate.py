@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import dis
 from hashlib import file_digest, sha256
 from importlib.machinery import PathFinder
 from itertools import pairwise
@@ -27,6 +28,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
+from types import CodeType
 from typing import Any
 
 from inotify_simple import INotify, flags
@@ -91,6 +93,14 @@ def _worker_search_path(command: list[str], device: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(paths))
 
 
+def _package_ops(code: CodeType) -> Iterable[tuple[str, str]]:
+    for op in dis.get_instructions(code):
+        if isinstance(op.argval, CodeType):
+            yield from _package_ops(op.argval)
+        elif op.opcode in dis.hasname:
+            yield op.opname, op.argval
+
+
 def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[str, ...],
                  requires_model: bool) -> tuple[InputFiles, Versions]:
     paths: InputFiles = {}
@@ -124,11 +134,13 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
                 candidates = [selected]
                 if selected.submodule_search_locations and selected.origin.endswith((".py", ".pyc")):
                     if selected.origin.endswith(".pyc"):
-                        names = selected.loader.get_code(part).co_names
+                        code = selected.loader.get_code(part)
                     else:
                         source = selected.loader.get_source(part)
-                        names = compile(source, selected.origin, "exec", dont_inherit=True).co_names
-                    if "extend_path" in names and "__path__" in names:
+                        code = compile(source, selected.origin, "exec", dont_inherit=True)
+                    ops = set(_package_ops(code))
+                    if (ops & {("STORE_NAME", "__path__"), ("STORE_GLOBAL", "__path__")}
+                            and ops & {("IMPORT_FROM", "extend_path"), ("LOAD_ATTR", "extend_path")}):
                         candidates.extend(spec for spec in portions if spec is not selected)
             reachable = tuple(loc for spec in candidates for loc in spec.submodule_search_locations or ())
             search = [loc for spec in specs for loc in spec.submodule_search_locations or ()]
@@ -157,7 +169,7 @@ def _settings_digest(args: argparse.Namespace, files: InputFiles, policy_config:
     return sha256(encoded.encode()).hexdigest()
 
 
-def _read_result(output: Path) -> dict[str, Any]:
+def _read_result(output: Path, expected_steps: int | None) -> dict[str, Any]:
     try:
         result = json.loads(read_text(output))
     except json.JSONDecodeError as exc:
@@ -175,6 +187,8 @@ def _read_result(output: Path) -> dict[str, Any]:
         raise ValueError(f"Invalid q_score in {output}: {score!r}")
     if result.get("result_sha256") != result_checksum(result):
         raise ValueError(f"Invalid result checksum in {output}")
+    if expected_steps is not None and result["n_action_steps"] != expected_steps:
+        raise ValueError(f"n_action_steps {result['n_action_steps']} does not match {expected_steps} in {output}")
     return result
 
 
@@ -352,9 +366,12 @@ def _evaluate(resources: ExitStack) -> int:
         parser.error("--policy-config must contain a JSON object")
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
+    import_spec = re.compile(r"[^:\s]+:[^:\s]+")
+    if not import_spec.fullmatch(args.policy):
+        raise ValueError(f"--policy must be MODULE:FACTORY, got {args.policy!r}")
     requires_model = args.policy == "simscale.evaluation.yam_policy_wrapper:create_policy"
     model = policy_config.get("model")
-    if requires_model and (not isinstance(model, str) or model.count(":") != 1 or not all(model.split(":"))):
+    if requires_model and (not isinstance(model, str) or not import_spec.fullmatch(model)):
         raise ValueError(f"Policy config needs model=MODULE:CLASS, got {model!r}")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
     expected_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
@@ -415,27 +432,22 @@ def _evaluate(resources: ExitStack) -> int:
     def checked_result(job: Job, *, staged: Path | None = None) -> dict[str, Any]:
         output, _, assets, signature = job
         path = staged or output
-        saved = _read_result(path)
+        saved = _read_result(path, expected_steps if staged is None else None)
         expected: dict[str, object] = {
-            "n_episodes": args.episodes,
-            "assets_instance_paths": assets,
-            "model_path": expected_model_path,
-            "timeout_steps": args.timeout_steps,
+            "n_episodes": args.episodes, "assets_instance_paths": assets,
+            "model_path": expected_model_path, "timeout_steps": args.timeout_steps,
         }
         if staged is None or "run_signature" in saved:
             expected["run_signature"] = signature
         for field, value in expected.items():
             if saved.get(field) != value:
                 raise ValueError(f"Evaluation result {field}={saved.get(field)!r} does not match {value!r} in {path}")
+        rate = saved["success_rate"]
+        if round(rate * args.episodes) / args.episodes != rate:
+            raise ValueError(f"Invalid success_rate={rate} for n_episodes={args.episodes} in {path}")
         if targets:
-            validate_episode_videos(output.parent / "videos", targets, saved["success_rate"])
+            validate_episode_videos(output.parent / "videos", targets, rate)
         return saved
-
-    def result_steps(saved: dict[str, Any], output: Path) -> int:
-        steps = saved["n_action_steps"]
-        if expected_steps is not None and steps != expected_steps:
-            raise ValueError(f"n_action_steps {steps} does not match {expected_steps} in {output}")
-        return steps
 
     queues: list[list[Job]] = [[] for _ in devices]
     asset_roots: dict[Path, set[Path]] = {}
@@ -464,8 +476,8 @@ def _evaluate(resources: ExitStack) -> int:
                 raise ValueError(f"Evaluation has different run settings or inputs: {output.parent}. Choose a new output root.")
             if output.exists():
                 saved = checked_result(job)
-                expected_steps = result_steps(saved, output)
                 completed[output] = saved, output.stat().st_mtime
+                expected_steps = saved["n_action_steps"]
                 continue
         if next_queue is None:
             next_queue = index % len(devices)
@@ -510,13 +522,13 @@ def _evaluate(resources: ExitStack) -> int:
                 saved = checked_result(job, staged=staged)
                 check_inputs(asset_roots[output])
                 with publication_lock:
-                    steps = result_steps(saved, output)
+                    action_steps(saved["n_action_steps"], expected=expected_steps)
                     saved["run_signature"] = signature
                     saved["result_sha256"] = result_checksum(saved)
                     write_text(staged, json.dumps(saved, indent=2) + "\n")
                     modified = staged.stat().st_mtime
                     staged.replace(output)
-                    expected_steps = steps
+                    expected_steps = saved["n_action_steps"]
                     completed[output] = saved, modified
                 print(f"[evaluation] Published {output}", file=log)
 
