@@ -41,7 +41,7 @@ from pathlib import Path
 import h5py
 
 from simscale.configs.profile import load_task_profile
-from simscale.datasets.metadata import copy_source_metadata, is_finalized_success
+from simscale.datasets.metadata import copy_source_metadata, is_finalized_success, quarantine_state_suffix
 from simscale.envs.launcher import add_simulation_args, launch_app
 from simscale.rendering.settings import add_camera_resolution_args
 
@@ -382,33 +382,7 @@ def _align_state_hdf5_to_lerobot_count(file_path: str, keep_count: int) -> None:
     counts. Only their common prefix is resumable as paired training data.
     """
     with h5py.File(file_path, "r+") as dataset:
-        data = dataset["data"]
-        names = sorted(
-            data.keys(),
-            key=lambda name: int(name.removeprefix("demo_")),
-        )
-        expected = [f"demo_{index}" for index in range(len(names))]
-        if names != expected or keep_count < 0 or keep_count > len(names):
-            raise ValueError(
-                f"Cannot align non-contiguous state HDF5 {file_path} to "
-                f"LeRobot count {keep_count}"
-            )
-
-        quarantine = dataset.require_group("_resume_quarantine")
-        for episode_index in range(keep_count, len(names)):
-            name = f"demo_{episode_index}"
-            target = f"{name}.state_only"
-            suffix = 1
-            while target in quarantine:
-                target = f"{name}.state_only.{suffix}"
-                suffix += 1
-            dataset.move(f"data/{name}", f"_resume_quarantine/{target}")
-
-        total_samples = sum(
-            int(data[f"demo_{index}"].attrs["num_samples"])
-            for index in range(keep_count)
-        )
-        data.attrs["total"] = total_samples
+        quarantine_state_suffix(dataset, keep_count)
         dataset.flush()
     print(
         f"[RESUME] Aligned state HDF5 to {keep_count} durable paired episodes; "

@@ -13,6 +13,7 @@ from isaaclab.envs.mdp.recorders import ActionStateRecorderManagerCfg
 from isaaclab.managers import DatasetExportMode
 from isaaclab.utils.datasets import EpisodeData
 
+from simscale.datasets.metadata import quarantine_state_suffix
 from simscale.utils.frame_buffer import DiskFrameBuffer
 from simscale.utils.recorders import (
     LeRobotRecorderManager,
@@ -156,6 +157,50 @@ def test_failed_rollback_prevents_retry(path: Path) -> None:
         assert reference() is None
     assert closed.value is errors[1]
     handler.close()
+
+
+@pytest.mark.parametrize("stop_after", [1, 2, 3])
+def test_interrupted_quarantine_resumes(path: Path, stop_after: int) -> None:
+    with h5py.File(path, "w") as file:
+        data = file.create_group("data")
+        for i in range(4):
+            demo = data.create_group(f"demo_{i}")
+            demo["actions"] = [i, i]
+            demo.attrs["num_samples"] = 2
+        data.attrs["total"] = 8
+        old = "_resume_quarantine/demo_3.state_only"
+        file[old] = [99]
+        move = file.move
+
+        def interrupt(source: str, target: str) -> None:
+            move(source, target)
+            if len(data) == 4 - stop_after:
+                raise InterruptedError("stopped during quarantine")
+
+        with (
+            patch.object(file, "move", interrupt),
+            pytest.raises(InterruptedError, match="during quarantine"),
+        ):
+            quarantine_state_suffix(file, 1)
+
+    with h5py.File(path, "r+") as file:
+        quarantine_state_suffix(file, 1)
+        assert list(file["data"]) == ["demo_0"]
+        assert file["data/demo_0/actions"][:].tolist() == [0, 0]
+        assert file["data"].attrs["total"] == 2
+        assert file[old][:].tolist() == [99]
+        archived = file["_resume_quarantine"]
+        assert archived["demo_1.state_only/actions"][:].tolist() == [1, 1]
+        assert archived["demo_2.state_only/actions"][:].tolist() == [2, 2]
+        assert archived["demo_3.state_only.1/actions"][:].tolist() == [3, 3]
+
+
+def test_quarantine_rejects_gaps(path: Path) -> None:
+    with h5py.File(path, "w") as file:
+        file.create_group("data/demo_1")
+        with pytest.raises(ValueError, match="contiguous"):
+            quarantine_state_suffix(file, 0)
+        assert "_resume_quarantine" not in file
 
 
 @pytest.mark.parametrize("finish", [False, True])

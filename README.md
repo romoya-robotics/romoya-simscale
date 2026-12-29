@@ -375,7 +375,9 @@ For state-only generation, omit `--save_lerobot`, `--observation_modalities rgb,
 
 To continue a stopped run, add `--resume` to the same command. Keep the output folder, settings, and total number of successful trajectories unchanged.
 
-With `--save_lerobot`, the recorder saves each HDF5 episode before it queues the matching LeRobot episode. If a save stops partway through, the recorder blocks further exports when the episode counts differ. Stop the run and restart with `--resume`. It keeps the paired episodes and moves extra HDF5 episodes to `_resume_quarantine`. If LeRobot has more episodes than HDF5, resume stops with an error.
+With `--save_lerobot`, the recorder saves each HDF5 episode before it queues the matching LeRobot episode. If a save stops partway through, the recorder blocks further exports when the episode counts differ. Stop the run and restart with `--resume`.
+
+Resume keeps the paired episodes and moves extra HDF5 episodes to `_resume_quarantine`, starting with the highest episode number. If the run stops between moves, repeat the same `--resume` command. If LeRobot has more episodes than HDF5, resume stops with an error.
 
 Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata. If generation reports an interrupted HDF5 save or a failed LeRobot save, stop the run. Correct the cause before restarting with `--resume`. If frame trimming left no frames, check `--discard_first_n_frames` and `--discard_last_n_frames`. Use a new output folder if you change these settings.
 

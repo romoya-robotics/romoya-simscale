@@ -12,6 +12,29 @@ def is_finalized_success(episode: h5py.Group) -> bool:
     return "_in_progress" not in episode.attrs and bool(episode.attrs.get("success", False))
 
 
+def quarantine_state_suffix(dataset: h5py.File, keep_count: int) -> None:
+    """Quarantine surplus episodes newest first so an interruption leaves a contiguous prefix."""
+    data = dataset["data"]
+    count = len(data)
+    if not 0 <= keep_count <= count or set(data) != {f"demo_{i}" for i in range(count)}:
+        raise ValueError(
+            f"Cannot align state HDF5 {dataset.filename} to LeRobot count {keep_count}: "
+            f"expected {count} contiguous episodes and a valid prefix"
+        )
+
+    quarantine = dataset.require_group("_resume_quarantine")
+    for index in reversed(range(keep_count, count)):
+        name = f"demo_{index}"
+        target = f"{name}.state_only"
+        suffix = 1
+        while target in quarantine:
+            target = f"{name}.state_only.{suffix}"
+            suffix += 1
+        dataset.move(f"data/{name}", f"_resume_quarantine/{target}")
+
+    data.attrs["total"] = sum(int(data[f"demo_{i}"].attrs["num_samples"]) for i in range(keep_count))
+
+
 def _portable_asset_path(recorded_path: str) -> str:
     """Extract the final ``category/instance`` pair from a recorded asset path.
 
