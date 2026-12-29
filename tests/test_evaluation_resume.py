@@ -19,6 +19,7 @@ from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
 
+UUID = "12345678-abcd-1234-abcd-123456789abc"
 DURATIONS = (np.timedelta64(2, "ns"), np.timedelta64(2, "s"))
 EXTEND = "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)"
 
@@ -85,10 +86,35 @@ class TestResume:
         self.job.side_effect = read_settings
         assert _run(self.out, [self.pair], f"{flag}={path}") == 0
 
-    @mark.parametrize("ids", ["0,+0", "0,-0", "0,GPU-abc", "GPU-ab,GPU-abc"])
+    @mark.parametrize("ids", ["GPU-ab,GPU-c", "MIG-a", f"MIG-GPU-{UUID}/1/0"])
+    def test_uuid_devices(self, ids: str) -> None:
+        assert _run(self.out, [self.pair], "--devices", ids, "--dry-run") == 0
+
+    @mark.parametrize("ids", [
+        "0,+0", "0,-0", "0,GPU-abc", "GPU-ab,GPU-abc", "GPU---", "GPU-abc-d",
+        "MIG-123456789", "MIG-GPU-a/1/0", f"MIG-GPU-{UUID}/01/0",
+    ])
     def test_ambiguous_devices(self, ids: str) -> None:
         with raises(SystemExit, match="2"):
             _run(self.out, [self.pair], f"--devices={ids}", "--dry-run")
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    def test_unreadable_checkpoint(self, key: str) -> None:
+        root = self.out / "weights"
+        nested = root / "pack"
+        nested.mkdir(parents=True)
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({key: str(root)}))
+
+        def deny(path: Path | str | int) -> object:
+            if path == nested or path == str(nested):
+                raise PermissionError(str(nested))
+            return DEFAULT
+
+        scan = patch("os.scandir", wraps=os.scandir, side_effect=deny)
+        with scan, raises(PermissionError, match="pack"):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_not_called()
 
     def test_regular_configs(self) -> None:
         policy = self.out / "policy.json"
