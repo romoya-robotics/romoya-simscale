@@ -490,9 +490,11 @@ On resume, the evaluator checks the recordings before it skips a pair. If a save
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
-Each pair's signature covers the paths and contents of all files in its asset directories, including nested files. The evaluator hashes each distinct asset directory once per launch. Before and after each worker runs, it rechecks that pair's file list and metadata. Use a new output root if you add, remove, or edit asset files. Keep all dependencies inside their asset instance directories. Use regular files and directories for local inputs. The evaluator follows links to regular files and rejects links to subdirectories inside asset and checkpoint folders. Write outputs outside input directories.
+Each pair's signature covers the paths and contents of all files in its asset directories, including nested files. The evaluator hashes each distinct asset directory once per launch. Use a new output root if you add, remove, or edit asset files. Keep all dependencies inside their asset instance directories. Use regular files and directories for local inputs. The evaluator follows links to regular files and rejects links to subdirectories inside asset and checkpoint folders. Write outputs outside input directories.
 
-If the evaluator cannot list an asset or checkpoint directory during discovery or preflight, it stops before launching workers or changing saved results. If a later check fails, the affected queue stops. Other workers may finish.
+Keep input directories in place until the run ends. Before and after each worker, the evaluator checks file and directory metadata for the selected assets and any `checkpoint` or `model_path` directories. These checks include the roots and all subdirectories. Even a temporary swap can change directory metadata and stop the queue. Directory timestamps alone do not affect a later resume.
+
+If the evaluator cannot list an asset or checkpoint directory during discovery or preflight, it stops before launching workers or changing saved results.
 
 The evaluator writes a temporary summary and atomically replaces `evaluation_summary.json`, preserving the existing file's read, write, and execute permission bits. If the write or replacement fails, the previous summary stays intact. Resume to rebuild it from completed pairs.
 
@@ -506,7 +508,7 @@ Keep every `.yaml` file under `simscale/configs/` unchanged during evaluation. T
 
 The launcher must be able to list every directory under `simscale/configs/` and each adjacent `data/` directory it checks. If access fails, the launcher reports the path and stops the affected queue. A policy or model can omit the `data/` directory.
 
-The evaluator hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it checks module paths, file metadata, and the list of checkpoint files. If a tracked input changes, that queue stops without publishing the affected result. Other workers may finish. Keep outputs outside checkpoint directories.
+The evaluator hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it rechecks module paths and file metadata. If a check fails, that queue stops without publishing the affected result. Other workers may finish.
 
 Keep other directories and ZIP archives on the import path unchanged during a run. Python can cache which modules they contain. Use immutable versions for remote models. Use a new output root if you change other imported dependencies or use custom import hooks, `.pkg` files, or code that adds package locations outside the search path. The evaluator cannot verify those inputs.
 

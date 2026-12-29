@@ -8,7 +8,6 @@ or per-episode model call is launched.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
@@ -34,6 +33,7 @@ from simscale.evaluation.protocol import action_steps, episode_targets, result_c
 from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
+type Versions = dict[Path, tuple[int, ...]]
 type InputFiles = dict[Path, list[tuple[str, str]]]
 _file_version = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
@@ -45,17 +45,21 @@ def _asset_category(value: str) -> tuple[str, str]:
     return role, category
 
 
-def _directory_files(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
+def _scan_tree(root: Path) -> tuple[Versions, Versions]:
     def fail(error: OSError) -> None:
         raise error
 
+    files: Versions = {}
+    directories: Versions = {}
     for directory, _, names in root.walk(on_error=fail):
+        directories[directory] = _file_version(directory.stat())
         for name in names:
             path = directory / name
             info = path.stat()
             if not S_ISREG(info.st_mode):
                 raise ValueError(f"Expected a regular evaluation input file: {path}")
-            yield path, info
+            files[path] = _file_version(info)
+    return files, directories
 
 
 def _worker_environment(device: str, directory: str) -> dict[str, str]:
@@ -79,13 +83,17 @@ def _worker_search_path(worker: Path, device: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(paths))
 
 
-def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[str, ...]) -> InputFiles:
+def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[str, ...]) -> tuple[InputFiles, Versions]:
     paths: InputFiles = {}
+    versions: Versions = {}
     for key in ("model_path", "checkpoint"):
         if isinstance(value := config.get(key), str) and value:
             root = Path(value).expanduser().absolute()
             if root.is_dir():
-                paths.update((path, []) for path, _ in _directory_files(root))
+                files, directories = _scan_tree(root)
+                paths.update((path, []) for path in files)
+                versions.update(files)
+                versions.update(directories)
             elif root.is_file():
                 paths[root] = []
     modules = (args.policy, config.get("model"))
@@ -100,7 +108,8 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
             search = tuple(loc for spec in specs for loc in spec.submodule_search_locations or ())
-    return paths
+    versions.update((path, _file_version(path.stat())) for path in paths if path not in versions)
+    return paths, versions
 
 
 def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: dict, task_overrides: dict) -> str:
@@ -277,26 +286,22 @@ def main() -> int:
     search_paths = {_worker_search_path(worker, device): device for device in dict.fromkeys(devices)}
     first, *others = search_paths
 
-    def worker_inputs() -> InputFiles:
+    def worker_inputs() -> tuple[InputFiles, Versions]:
         inputs = _input_files(args, policy_config, first)
         for other in others:
             if _input_files(args, policy_config, other) != inputs:
                 raise ValueError(f"Evaluation inputs differ on devices {search_paths[first]} and {search_paths[other]}")
         return inputs
 
-    files = worker_inputs()
-    versions = {path: _file_version(path.stat()) for path in files} | configs
+    files, versions = worker_inputs()
     settings_digest = _run_signature(args, files, policy_config, task_overrides)
-
-    def asset_files(root: Path) -> dict[Path, tuple[int, ...]]:
-        return {path: _file_version(info) for path, info in _directory_files(root)}
 
     paths = {path for pair in pairs for path in pair.assets.values()}
     resolved = {path: Path(path).expanduser().resolve(strict=True) for path in paths}
     roots = set(resolved.values())
-    versions_by_root = {root: asset_files(root) for root in roots}
+    versions_by_root = {root: _scan_tree(root) for root in roots}
     digests = {}
-    for root, members in versions_by_root.items():
+    for root, (members, _) in versions_by_root.items():
         contents = {}
         for member in members:
             with member.open("rb") as stream:
@@ -305,11 +310,14 @@ def main() -> int:
 
     def check_inputs(roots: set[Path]) -> None:
         for root in roots:
-            if asset_files(root) != versions_by_root[root]:
+            if _scan_tree(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
-        current = worker_inputs()
-        for path in current.keys() | versions.keys() | yaml_files():
-            if current.get(path) != files.get(path) or _file_version(path.stat()) != versions.get(path):
+        current, current_versions = worker_inputs()
+        for path in current_versions.keys() | versions.keys():
+            if current.get(path) != files.get(path) or current_versions.get(path) != versions.get(path):
+                raise ValueError(f"Evaluation inputs changed during this run: {path}")
+        for path in configs.keys() | yaml_files():
+            if _file_version(path.stat()) != configs.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
 
     targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()

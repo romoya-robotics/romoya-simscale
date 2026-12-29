@@ -45,15 +45,19 @@ class TestResume:
         self.result = tmp_path / self.pair.name / "eval_metadata.json"
         monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
         self.job = Mock(return_value=1)
-        self.model_path: str | None = None
 
         def finish(command: list[str], **kwargs: object) -> Mock:
             output = Path(command[command.index("--output") + 1])
             pot = command[command.index("--asset") + 1].split("=", 1)[1]
+            model_path = None
+            if "--policy-config" in command:
+                config = Path(command[command.index("--policy-config") + 1])
+                values = json.loads(config.read_bytes())
+                model_path = values.get("model_path", values.get("checkpoint"))
             self.job.edit()
             Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
                 output, assets_instance_paths={"pot": pot},
-                model_path=self.model_path,
+                model_path=model_path,
                 timeout_steps=540, n_action_steps=self.job(command, **kwargs),
             )
             self.job.written(output)
@@ -387,11 +391,36 @@ class TestResume:
         self.job.assert_called_once()
         assert not self.result.exists()
 
+    @mark.parametrize("source", ["asset", "checkpoint", "model_path"])
+    @mark.parametrize("nested", [False, True])
+    def test_temporary_directory_swap(self, source: str, nested: bool) -> None:
+        root = self.asset if source == "asset" else self.out / "weights"
+        folder = root / "nested" if nested else root
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "input").write_bytes(b"original")
+        config = self.out / "policy.json"
+        settings = {} if source == "asset" else {source: str(root)}
+        config.write_text(json.dumps(settings))
+
+        def swap() -> None:
+            original = folder.rename(self.out / "original")
+            folder.mkdir()
+            (folder / "input").write_bytes(b"replacement")
+            folder.rename(self.out / "replacement")
+            original.rename(folder)
+
+        self.job.edit = swap
+        with raises(ValueError, match="changed during this run"):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_called_once()
+        assert not self.result.exists()
+
     def test_unchanged_pair_can_be_reused(self) -> None:
         mesh = self.asset / "object.usd"
         mesh.write_bytes(b"original")
         assert _run(self.out, [self.pair]) == 0
         utime(mesh, (1, 1))
+        utime(self.asset, (1, 1))
         (Path(self.other.assets["pot"]) / "new.usd").touch()
         self.job.reset_mock()
         assert _run(self.out, [self.pair, self.other], "--resume") == 0
@@ -455,7 +484,6 @@ class TestResume:
         tracked.write_bytes(b"original")
         config = self.out / "policy.json"
         settings = {"checkpoint": str(root)} if source == "checkpoint" else {}
-        self.model_path = settings.get("checkpoint")
         config.write_text(json.dumps(settings))
 
         def deny(path: str | Path | int) -> object:
