@@ -492,7 +492,7 @@ After the run stops, repeat the command with `--resume` and the same output root
 - Keep the policy, seed, task settings, rollout settings, and physics mode unchanged. You can change GPU IDs or the number of GPUs.
 - Keep the `--asset-category` flags in the same order. The policy receives roles in that order, or in task order if you omit the flags.
 - Preserve key order in policy settings, task overrides, and resolved task and robot settings. JSON whitespace and filesystem listing order do not affect the run signature.
-- Choose a new `--output-root` for results from earlier versions. Also use a new root if you change the inputs, including files inside asset directories. The evaluator identifies assets by path alone.
+- Choose a new `--output-root` for runs from before signature version 24 or after changing tracked inputs. The signature covers original asset paths, file contents and directory names, including empty directories.
 
 The evaluator checks every selected pair before it starts workers or changes saved files. It skips matching completed pairs. Missing or empty pair directories start fresh. Interrupted pairs restart at episode one and keep earlier recordings in a separate directory.
 
@@ -504,12 +504,18 @@ With `--record-video`, each expected episode needs one finalized MP4 with a deco
 
 Use a positive integer for `n_action_steps`. A custom policy can set this attribute to a Python integer or a signed or unsigned NumPy integer. Booleans and durations are invalid. The configured count applies to every pair. If you omit it, the first completed result sets the count. The evaluator rejects inconsistent results before publication or reuse.
 
-The summary uses the results validated during this run. If a result changes after validation, the next resume checks the changed file. If writing the summary fails, resume to rebuild it.
+The summary uses the results validated during this run. If a result changes after validation, the next resume checks the changed file. The launcher replaces the summary atomically and preserves the previous file’s permission bits. If a write fails, the previous summary remains available. Resume to rebuild it.
+
+**Asset copies.** The launcher copies each distinct asset instance once per launch, including on resume. It hashes the copies and passes those same files to the simulator and policy. Keep the originals stable while it copies them. Allow space in `TMPDIR` for all selected instances. The launcher removes the copies on normal exit.
+
+Keep dependencies inside each instance and use relative references. Absolute references can still read original files. Treat the temporary paths in `assets` as read-only. Workers may share an instance. The category and instance names stay the same. Base policy decisions on relative paths and contents. Temporary paths, listing order and file metadata can vary. Results record the original paths.
+
+Choose an output folder outside the asset instances and checkpoints. Avoid the asset root and category directories. With `--assets-root dataset` and assets in `dataset/objects/`, separate launchers can use `dataset/run-A` and `dataset/run-B`. Inside asset and checkpoint directories the launcher follows links to regular files and rejects links to subdirectories.
 
 **Input checks.** Keep the original inputs in place until the run stops. Use regular files for JSON settings, run signatures, metadata, worker logs, and the summary. The launcher rejects named pipes at these paths.
 
 - For local `checkpoint` and `model_path` values, use a regular file or a directory containing only directories and regular files. Keep outputs outside these directories. The signature includes file contents and directory names, even for empty directories. Timestamps alone do not affect a later resume.
-- Local checkpoint monitoring requires Linux. The launcher uses inotify to detect moves and deletions of local checkpoint parent directories, even if they return. It needs read access to those directories up to the filesystem root. Changes on another host through a network filesystem can go undetected.
+- Local input monitoring requires Linux. The launcher uses inotify to detect moves and deletions of parent directories of tracked inputs, even if they return. It needs read access to those directories up to the filesystem root. Changes on another host through a network filesystem can go undetected.
 - Keep `simscale/configs/`, its subdirectories, and their YAML files in place. The launcher checks for changes even to other tasks during a run. On resume, it compares the resolved task and robot settings.
 - The launcher tracks adjacent `data/` directories and their `*.npz` files for matching policy and model modules and package initializers. This includes all bundled pot trajectories. These files must be regular files. For other policy data, use `checkpoint` or `model_path`, or choose a new output root when the data changes.
 

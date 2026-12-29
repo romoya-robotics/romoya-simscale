@@ -9,6 +9,7 @@ import json
 import os
 import re
 
+USD_EXTENSIONS = (".usd", ".usda", ".usdc")
 OBJ_Z_OFFSET = 0.005  # 5mm above-table offset for object initial placement
 
 
@@ -502,13 +503,12 @@ def get_asset_usd_path(asset_folder_path: str | Path) -> str:
         FileNotFoundError: The directory or its root USD file is missing.
     """
     folder = Path(asset_folder_path).absolute()
-    extensions = (".usd", ".usda", ".usdc")
-    for ext in extensions:
+    for ext in USD_EXTENSIONS:
         candidate = folder / f"{folder.name}{ext}"
         if candidate.is_file():
             return str(candidate)
     for candidate in sorted(folder.iterdir()):
-        if candidate.suffix.lower() in extensions and candidate.is_file():
+        if candidate.suffix.lower() in USD_EXTENSIONS and candidate.is_file():
             return str(candidate)
     raise FileNotFoundError(f"No USD file found in asset folder: {folder}")
 
