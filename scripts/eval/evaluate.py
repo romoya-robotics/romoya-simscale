@@ -21,7 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
 from simscale.evaluation.assets import discover_asset_selections, task_roles
-from simscale.evaluation.protocol import summarize_results
+from simscale.evaluation.files import check_file, read_text, regular_opener, write_text
+from simscale.evaluation.protocol import episode_targets, summarize_results
+from simscale.evaluation.video import validate_episode_videos
 from simscale.robot.spec import get_robot
 
 
@@ -42,7 +44,8 @@ def _module_source_hash(specification: str | None) -> str | None:
         root = Path(entry or os.curdir)
         for source in (root / relative.with_suffix(".py"), root / relative / "__init__.py"):
             if source.is_file():
-                return sha256(source.read_bytes()).hexdigest()
+                with open(source, "rb", opener=regular_opener) as stream:
+                    return sha256(stream.read()).hexdigest()
     return None
 
 
@@ -180,14 +183,22 @@ def main() -> int:
             print(" ".join(command))
         return 0
 
-    policy_config = json.loads(args.policy_config.read_text()) if args.policy_config else {}
-    task_overrides = json.loads(args.task_overrides.read_text()) if args.task_overrides else {}
+    destination = args.output_root / "evaluation_summary.json"
+    check_file(destination)
+    for _, output, _ in records:
+        check_file(output)
+        check_file(output.parent / ".eval_run_signature")
+        check_file(output.parent / "worker.log")
+    policy_config = json.loads(read_text(args.policy_config)) if args.policy_config else {}
+    task_overrides = json.loads(read_text(args.task_overrides)) if args.task_overrides else {}
     if not isinstance(policy_config, dict):
         parser.error("--policy-config must contain a JSON object")
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
     expected_n_action_steps = int(policy_config.get("n_action_steps", 1))
+
+    targets = episode_targets(args.episodes, args.num_envs) if args.record_video else ()
 
     def run_queue(device: str, jobs):
         results = []
@@ -197,12 +208,12 @@ def main() -> int:
             if output.exists():
                 if not args.resume:
                     raise FileExistsError(f"Result exists; pass --resume or choose a new output root: {output}")
-                if not signature_file.exists() or signature_file.read_text().strip() != signature:
+                if not signature_file.exists() or read_text(signature_file).strip() != signature:
                     raise ValueError(
                         f"Existing result has different or unverifiable run settings: {output}. "
                         "Choose a new output root."
                     )
-                saved = json.loads(output.read_text())
+                saved = json.loads(read_text(output))
                 if (saved.get("n_episodes") != args.episodes
                     or saved.get("assets_instance_paths") != {
                         role: str(Path(path).expanduser().resolve())
@@ -212,8 +223,8 @@ def main() -> int:
                     or saved.get("timeout_steps") != args.timeout_steps
                     or saved.get("n_action_steps") != expected_n_action_steps):
                     raise ValueError(f"Existing result does not match this run: {output}")
-                if args.record_video and len(list((output.parent / "videos").glob("*.mp4"))) != args.episodes:
-                    raise ValueError(f"Existing result is missing episode videos: {output.parent / 'videos'}")
+                if targets:
+                    validate_episode_videos(output.parent / "videos", targets, saved.get("success_rate"))
                 results.append(output)
                 continue
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -222,18 +233,18 @@ def main() -> int:
                     raise FileExistsError(
                         f"An interrupted evaluation exists in {output.parent}; pass --resume or choose a new output root"
                     )
-                if signature_file.read_text().strip() != signature:
+                if read_text(signature_file).strip() != signature:
                     raise ValueError(
                         f"Interrupted evaluation has different run settings: {output.parent}. "
                         "Choose a new output root."
                     )
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
-            signature_file.write_text(signature + "\n")
+            write_text(signature_file, signature + "\n")
             environment = os.environ.copy()
             if device != "cpu":
                 environment["CUDA_VISIBLE_DEVICES"] = device
             command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
-            with (output.parent / "worker.log").open("w") as log:
+            with open(output.parent / "worker.log", "w", opener=regular_opener) as log:
                 completed = subprocess.run(command, env=environment, stdout=log,
                                            stderr=subprocess.STDOUT, check=False)
             if completed.returncode:
@@ -253,15 +264,14 @@ def main() -> int:
             completed.extend(future.result())
     per_asset = []
     for output in sorted(completed):
-        saved = json.loads(output.read_text())
+        saved = json.loads(read_text(output))
         per_asset.append({
             **saved,
             "timestamp": datetime.fromtimestamp(output.stat().st_mtime, timezone.utc)
             .isoformat(timespec="seconds").replace("+00:00", "Z"),
         })
     summary = summarize_results(per_asset)
-    destination = args.output_root / "evaluation_summary.json"
-    destination.write_text(json.dumps(summary, indent=2) + "\n")
+    write_text(destination, json.dumps(summary, indent=2) + "\n")
     print(f"{len(completed)} asset selections; global success="
           f"{summary['global_success_rate']:.3f}; {destination}")
     return 0

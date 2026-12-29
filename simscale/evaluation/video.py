@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 import numpy as np
+
+from simscale.evaluation.files import regular_opener
 
 
 def episode_video_name(
@@ -19,6 +22,33 @@ def episode_video_name(
     outcome = "success" if success else "failure"
     reward = "" if q_score is None else f"_reward{int(round(q_score * 100)):03d}"
     return f"env_{slot:05d}_episode_{local_index:05d}_{outcome}_{date}{reward}.mp4"
+
+
+def validate_episode_videos(directory: Path, targets: tuple[int, ...], success_rate: float) -> None:
+    """Check episode coverage, first frames and the number of successful recordings."""
+    import av
+
+    successes = 0
+    pending = {f"env_{slot:05d}_episode_{index:05d}"
+               for slot, count in enumerate(targets) for index in range(1, count + 1)}
+    name = re.compile(r"(env_[0-9]+_episode_[0-9]+)_(success|failure)_"
+                      r"[0-9]{8}(?:_reward(?:[0-9]{3,}|-[0-9]{2,}))?\.mp4")
+    for path in directory.glob("*.mp4"):
+        if not (match := name.fullmatch(path.name)) or match[1] not in pending or not path.is_file():
+            raise ValueError(f"Unexpected episode video: {path}")
+        try:
+            with open(path, "rb", opener=regular_opener) as stream, av.open(stream, format="mp4") as clip:
+                if not clip.streams.video or next(clip.decode(video=0), None) is None:
+                    raise ValueError(f"Empty video: {path}")
+        except (av.FFmpegError, OSError) as exc:
+            raise ValueError(f"Invalid video {path}: {exc}") from exc
+        successes += match[2] == "success"
+        pending.remove(match[1])
+    if pending:
+        raise ValueError(f"Missing video for {min(pending)} in {directory}")
+    total = sum(targets)
+    if not total or successes / total != success_rate:
+        raise ValueError(f"Episode video outcomes in {directory} disagree with success_rate={success_rate}")
 
 
 class EpisodeVideoRecorder:

@@ -52,6 +52,24 @@ class TestResume:
         self.job.assert_not_called()
         assert snapshot() == before
 
+    def test_regular_configs(self) -> None:
+        policy = self.out / "policy.json"
+        policy.write_text('{"n_action_steps": 1}')
+        overrides = self.out / "overrides.json"
+        overrides.write_text("{}")
+        args = [f"--policy-config={policy}", f"--task-overrides={overrides}"]
+        assert _run(self.out, [self.pair], *args) == 0
+        assert _run(self.out, [self.pair], "--resume", *args) == 0
+        self.job.assert_called_once()
+
+    def test_summary_replaced_by_pipe(self) -> None:
+        summary = self.out / "evaluation_summary.json"
+        self.job.edit = lambda: os.mkfifo(summary)
+        with raises(ValueError, match=r"regular.*evaluation_summary\.json"):
+            _run(self.out, [self.pair])
+        assert summary.is_fifo()
+        assert self.result.is_file()
+
     @mark.parametrize("name", [
         "pair/eval_metadata.json", "pair/.eval_run_signature",
         "pair/worker.log", "evaluation_summary.json",
@@ -82,7 +100,9 @@ class TestResume:
             self.reject([self.pair], pipe.name, *args)
         assert pipe.is_fifo()
 
-    @mark.parametrize("damage", ["partial", "slot", "empty", "corrupt"])
+    @mark.parametrize("damage", [
+        "partial", "slot", "empty", "corrupt", "missing", "outcome",
+    ])
     def test_recordings(self, damage: str) -> None:
         assert _run(self.out, [self.pair], "--record-video") == 0
         videos = self.out / self.pair.name / "videos"
@@ -93,8 +113,18 @@ class TestResume:
         self.job.assert_called_once()
         if damage == "partial":
             clip.rename(videos / ".env_00000_episode_00001.partial.mp4")
+        elif damage == "outcome":
+            clip.rename(videos / clip.name.replace("success", "failure"))
+        elif damage == "missing":
+            clip.unlink()
         elif damage == "slot":
             clip.rename(videos / clip.name.replace("env_00000", "env_00001"))
         else:
             clip.write_bytes(b"" if damage == "empty" else b"invalid")
-        self.reject([self.pair], "video", "--record-video")
+        error = {
+            "missing": "Missing video",
+            "outcome": "video outcomes",
+            "partial": "Unexpected episode video",
+            "slot": "Unexpected episode video",
+        }.get(damage, "video")
+        self.reject([self.pair], error, "--record-video")

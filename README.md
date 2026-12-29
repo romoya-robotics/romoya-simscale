@@ -476,6 +476,8 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds. Use `--resume` to skip completed asset pairs with matching policy, seed, task settings, and rollout settings. Interrupted pairs restart from episode one; their earlier videos are kept in a separate directory.
 
+Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths. On resume with `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. The number of recordings labeled `success` must agree with the saved success rate. The first-frame check does not verify later frames. Restore damaged recordings or choose a new output root.
+
 For a custom policy wrapper, pass `--policy module:factory`. The evaluator calls `factory(env=env, assets=assets, config=config)` once per asset pair. Return a callable or an object with `act(observations)` that reads `observations["policy"]` and produces a float32 tensor of shape `[num_envs, 14]` on the environment device. [Evaluation worker](simscale/evaluation/worker.py)
 
 For a custom evaluation loop, create the environment in `evaluation` mode. After `env.step(actions)`, read `info["success"]` where `terminated | truncated` is true and clear policy history for those environments. [Environment factory](simscale/utils/task_creation.py), [Evaluation protocol](simscale/evaluation/protocol.py)
