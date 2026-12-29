@@ -383,24 +383,28 @@ Matching episode counts alone cannot confirm that older recordings are paired co
 
 If another interruption occurs while moving episodes, repeat the same `--resume` command. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. The camera tests also use the `lavfi` input and the `jpeg2000` and `libx264rgb` encoders. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
+LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. For the camera tests, use a build that supports `-fps_mode passthrough`, `-enc_time_base`, the `lavfi` input, MOV and MP4 output, and the `aac`, `jpeg2000`, `libx264rgb` and `png` encoders. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be an **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check.
 
-The recorder checks the numbered PNGs again before deferred encoding. It decodes every video before removing its source images. Each video must have the expected dimensions, frame rate, and timestamps. Both the reported and decoded frame counts must match the episode length. Frames must decode without corruption and have three color components in a pixel format LeRobot recognizes. For example, LeRobot accepts `yuv420p` but cannot write metadata for `gbrp`.
+The recorder checks the numbered PNGs again before deferred encoding. Before it removes source images, it decodes every camera video for that episode. The recorder accepts MP4 files with the major brand `isom`, `mp41` or `mp42`. Each file must contain one H.264 video stream in `yuv420p` and no audio. The dimensions and average frame rate must match the recording exactly. Each frame timestamp must differ from its expected time by less than 0.1 ms. Both the reported and decoded frame counts must match the episode length. The recorder rejects corrupt frames.
 
-Resume checks saved videos when it opens the dataset. Replay skips the cleanup step for episodes whose source folders are already gone. Finalization checks every video again, including videos that replay finished earlier.
+Cleanup removes the entire image folder for each validated camera and episode, including any extra files in that folder. Keep backups outside the dataset. Cleanup leaves other camera and episode folders alone. Empty parent folders can remain.
+
+Resume checks saved videos when it opens the dataset. Replay skips cleanup for episodes whose source folders are already gone. Finalization checks every video again and writes the verified recording rate to the camera metadata. A short clip can have a different nominal rate in `ffprobe` because its timestamps round to whole ticks. If remuxing also changed the average rate, restore the original MP4 or rebuild it from the PNGs.
 
 Fix any file access, disk space or decoder problems before retrying. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. Use a new output folder for other replay modes.
 
-For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. This file can be absent when `meta/info.json` reports zero episodes.
+For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. If `meta/info.json` reports zero episodes, a missing `meta/episodes.jsonl` is normal. You can resume in that case.
 
 - **No episode entry.** Fix the recording problem and restart with `--resume` to generate a replacement trial. PNGs alone cannot restore the trial.
 - **Saved episode.** Retry with `--resume`. The recorder reuses valid videos. It checks every PNG needed to rebuild missing, damaged, or incompatible videos before moving any affected MP4 to `.resume_quarantine/`.
 
-If the recorder reports `No decoder available`, check that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset and retry with `--resume`. Keep that copy until you verify the rebuilt video.
+When you restore a video, check that it belongs to the same camera, episode and run. The recorder cannot distinguish different footage with matching dimensions, format and timing. It may reuse a misplaced MP4 and delete the original PNGs. Keep a backup until you verify playback.
 
-If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
+If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset and retry with `--resume`. Keep that copy until you verify the rebuilt video.
+
+If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original compatible video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
