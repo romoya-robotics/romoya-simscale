@@ -28,7 +28,7 @@ Real robots, camera renderers, throughput benchmarks, and checks of the user's c
 | --- | --- |
 | R1 | The README gives one path to the JSON file in the repo. A program can read it with a standard JSON parser without installing SimScale, running its code, or using a GPU. |
 | R2 | The file has an integer format version. The README describes each field. Readers stop on unknown versions and ignore unknown fields in known versions. Removing, renaming, or redefining a field increases the version. Additions keep the version unless ignoring them could give an older reader a wrong answer. In that case the version increases. |
-| R3 | The file lists all stages, task IDs, robots, controllers, compute modes, and each task's object names. For each command it lists required object roles, valid names per input, and the compute mode for each device argument and default. For example, evaluation uses hybrid mode for `--devices cpu` and GPU mode for `--devices 0,1`. |
+| R3 | The file lists all stages, task IDs, robots, controllers, compute modes, and each task's object names. For each command it lists required object roles, valid names per input, the compute mode for each device argument and default, and [allowed environment counts](#environment-counts). For example, evaluation uses hybrid mode for `--devices cpu` and GPU mode for `--devices 0,1`. |
 | R4 | Every combination of listed names has exactly one answer, supported or unsupported. Each unsupported answer gives a reason. Unknown names are unsupported. A supported combination can still have restrictions on individual settings. |
 | R5 | A PR that adds or changes an answer provides [evidence for that combination](#evidence-for-combinations). |
 | R6 | The file describes every [randomizable property](#randomizable-properties). A PR that adds or changes a property entry supplies [evidence for the affected combinations](#evidence-for-properties). |
@@ -59,6 +59,24 @@ Reject both `--asset mug=example` and `--asset Workstation=example`.
 When an enabled property uses `domain_randomization.materials.per_object`, accept `Workstation` and reject `mug` for the pot task.
 Ignore that mapping if no enabled property uses it.
 
+#### Environment counts
+
+For each command, list the options and aliases that set the environment count, how the command selects the default, and which counts it allows for the resolved settings. Enforce these limits before launch even when randomization is off.
+
+Replay defaults to one environment and `--replay_mode state`. The optional `--state_render_only` flag requires state mode.
+Parse every `--batch_size` or `--num_envs` value as an integer. Apply the count limits only to the last value across both aliases.
+For example, accept `--state_render_only --batch_size 0 --num_envs 4` as four environments. Reversing the two count options gives zero and must fail.
+
+| Resolved replay options | Allowed environment counts |
+| --- | --- |
+| Action or state replay without `--state_render_only` | 1 |
+| State replay with `--state_render_only` | Any positive integer |
+| `--diagnostics_dir` | 1 |
+| `--resume` | Greater than 1, with `--state_render_only` in state mode |
+
+The count must satisfy every applicable row. Report `--resume` and `--diagnostics_dir` as conflicting because no count satisfies both.
+`--diagnostics_only` requires `--diagnostics_dir` and cannot be combined with `--state_render_only`.
+
 #### Randomization
 
 The file identifies the controls and values that enable each property. Apply the command's precedence rules first.
@@ -82,7 +100,9 @@ Enforce the combination's restrictions even when a default activates the propert
 | Teleoperation inherits lighting ranges | Ignore these unused defaults. The same rule applies to unused ranges of other disabled properties. |
 | Lighting is enabled | Require exactly two finite, nonnegative values in `dome_intensity_range`, lower bound first. Reject `[-1, 20]`, `[20, 1]`, and `[1, 2, 3]`. Accept `[300, 300]` as a fixed intensity. |
 
-Lighting randomization is active only when domain randomization is on and an environment map path is supplied. Otherwise ignore the lighting ranges.
+Lighting randomization requires both domain randomization and an environment map path. Otherwise ignore the lighting ranges.
+When domain randomization is off, ignore the map path even if supplied on the command line.
+In render-only replay, reject an explicit lighting request when `randomize_on_reset` is false. No control steps occur, so an interval cannot trigger a draw.
 R8 checks whether the path was supplied. It does not check whether the folder exists or contains usable maps.
 The file flags decisions that depend on local assets. Commands enforce only restrictions they can establish from inputs alone.
 
@@ -126,8 +146,8 @@ The first version covers object position and yaw, starting joint positions, arm 
 | Support | The combinations and options under which the sampled value affects the episode. The entry identifies when recorded state replaces it. |
 | Exceptions | Each restricted value, the combinations it excludes, and whether and how commands can detect it before launch. |
 | Dependencies | Required options and conflicting settings. An object cannot set both `region_size` and `position_range`. |
-| Timing | When sampling occurs, including resets and changes within an episode. The entry names each option or setting that changes this behavior and explains each choice. |
-| Sharing | Which combinations allow parallel environments and whether they sample separately. Environments in one simulator scene share the lighting. Separate evaluation workers have independent scenes. |
+| Timing | When sampling occurs, including resets and changes within an episode. The entry names each option or setting that changes this behavior and explains each choice. Lighting intervals count control steps since reset. With lighting and `randomize_on_reset` enabled, replay samples lighting once per scene at reset. Replay resets once per episode when running singly and once per batch when running in parallel. |
+| Sharing | For allowed [environment counts](#environment-counts), whether the property is sampled separately for parallel environments. Environments in one simulator scene share the lighting, including every slot in a replay batch. Separate evaluation workers have independent scenes. |
 
 ### Evidence for properties
 
@@ -141,10 +161,12 @@ Two intensities of 100 and 200 fail for `[300, 1200]` even though they differ.
 
 - For each supported sampling time, show a variable case and a fixed case. Observe at least two resets, scheduled sampling steps, or independent startups per case, as applicable.
 - Log each draw and the value the stage applies, even when values repeat. Verify that each draw takes effect at the declared time. Check for missing or extra draws and updates.
-- With lighting enabled and `randomize_interval_steps` set to 30, observe 60 control steps after a reset without resetting again. Each scene must sample and apply intensity exactly once at step 30 and once at step 60, and at no other step.
+- Enable lighting and set `randomize_interval_steps` to 30 for each supported mode below.
+  - In modes that advance physics, including state and action replay without `--state_render_only`, test reset sampling both on and off. Expect one intensity draw and application per scene at reset when enabled and none at reset when disabled. Count the first control step after reset as step 1. Run 60 control steps without another reset. In both cases, sample and apply intensity exactly once at step 30 and once at step 60, and at no other step.
+  - For render-only replay, enable reset sampling. Render at least 60 frames after each reset in both single and batched replay. Verify one intensity draw and application per scene at reset and no interval draws or updates during those frames.
 - The variable case must show at least two distinct values. If draws repeat, collect more observations. The fixed case must show the configured value every time.
-- For each option that disables sampling, verify that no random changes occur over the same period. Check scheduled and recorded poses against their own sources.
-- Where parallel environments are available, compare at least two in the same scene to verify sharing.
+- For each option that disables sampling, repeat the observation and verify that the disabled draws and updates stop. Check that other sampling times still follow the configuration. If R8 rules out the run, verify the rejection instead. Check scheduled and recorded poses against their own sources.
+- When the selected options allow parallel environments, compare at least two active environments in the same scene to verify sharing.
 
 For each new or changed limit, exception, or exclusion, identify the affected inputs and cite the constraint or demonstrate it with otherwise valid inputs.
 Under R11, apply this check to every restriction, including unchanged ones. Verify the constraint on the proposed revision.
@@ -155,6 +177,7 @@ Explain why each newly rejected randomization value is invalid. A recommendation
 CI requires all of the following.
 
 - All R3 names, including controllers, match their allowed inputs. Required roles match each stage and task. Device arguments, defaults, precedence, and compute mode mappings agree with the commands and settings.
+- Environment counts agree with each command's options, aliases, defaults, and restrictions. Replay cases cover the default batch size, both flag names and their precedence, nonpositive counts, 1, and larger batches across replay modes, `--state_render_only`, diagnostics, and resume. Check these decisions with randomization off and on.
 - Every R4 combination has exactly one answer. Every unsupported answer has a reason.
 - R6 entries match the available properties, options, YAML paths, activation rules, defaults, value forms, limits, dependencies, and exceptions.
 - The R7 lists and all entry details match the fields and operators the commit can evaluate.
