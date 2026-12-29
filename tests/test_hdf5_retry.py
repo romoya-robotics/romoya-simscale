@@ -223,6 +223,9 @@ def test_interrupted_quarantine_resumes(path: Path, stop_after: int) -> None:
         data.attrs["total"] = 8
         old = "_resume_quarantine/demo_3.state_only"
         file[old] = [99]
+    original = path.read_bytes()
+    with h5py.File(path, "r+") as file:
+        data = file["data"]
         move = file.move
 
         def interrupt(source: str, target: str) -> None:
@@ -236,6 +239,7 @@ def test_interrupted_quarantine_resumes(path: Path, stop_after: int) -> None:
         ):
             quarantine_state_suffix(file, 1)
 
+    assert path.read_bytes() == original
     with h5py.File(path, "r+") as file:
         quarantine_state_suffix(file, 1)
         assert list(file["data"]) == ["demo_0"]
@@ -246,6 +250,31 @@ def test_interrupted_quarantine_resumes(path: Path, stop_after: int) -> None:
         assert archived["demo_1.state_only/actions"][:].tolist() == [1, 1]
         assert archived["demo_2.state_only/actions"][:].tolist() == [2, 2]
         assert archived["demo_3.state_only.1/actions"][:].tolist() == [3, 3]
+
+
+def test_interrupted_stream_repair_keeps_original(path: Path) -> None:
+    with closing(_open(path)) as handler:
+        handler.write_episode(_episode(1), StreamWriteMode.APPEND)
+    original = path.read_bytes()
+    move = h5py.File.move
+
+    def interrupt(file: object, source: str, target: str) -> None:
+        move(file, source, target)
+        raise InterruptedError("stopped during stream repair")
+
+    with (
+        closing(StreamingHDF5DatasetFileHandler(resume=True)) as resumed,
+        patch.object(h5py.File, "move", interrupt),
+        pytest.raises(InterruptedError, match="during stream repair"),
+    ):
+        resumed.create(str(path))
+
+    assert path.read_bytes() == original
+    with closing(_open(path, resume=True)) as resumed:
+        assert resumed.demo_count == 0
+    with h5py.File(path, "r") as file:
+        archived = file["_resume_quarantine/demo_0.interrupted"]
+        assert archived["actions"][:].tolist() == [1]
 
 
 def test_quarantine_rejects_gaps(path: Path) -> None:
