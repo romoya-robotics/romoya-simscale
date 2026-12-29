@@ -20,7 +20,7 @@ Variation controlled only by task code, such as motion noise during generation, 
 
 This feature adds no robots, controllers, tasks, randomizable properties, or condition operators.
 A feature that adds one must update the file in the same change.
-Real robots, camera renderers, throughput benchmarks, and checks of the user's computer or asset files are out of scope.
+Real robots, camera renderers, throughput benchmarks, machine checks, and validation of asset file contents are out of scope.
 
 ## Requirements
 
@@ -35,19 +35,25 @@ Real robots, camera renderers, throughput benchmarks, and checks of the user's c
 | R7 | The file lists exactly the [state fields and operators](#conditions) that this commit can evaluate in user-defined conditions. Both lists are present and empty until SimScale can evaluate such conditions. |
 | R8 | Each stage command applies the [startup checks](#startup-checks) before starting Isaac Sim. If a startup or deferred check rejects the run, the command exits with a nonzero code. Standard error identifies each invalid input, its value or absence, and the reason. |
 | R9 | Without starting Isaac Sim, CI checks [agreement with the commands and settings](#agreement-with-the-commands-and-settings). The README's guides for adding tasks and robots include the file update. |
-| R10 | Every previously working combination keeps its names, commands, defaults, and output formats. A run that met the [support criteria](#evidence-for-combinations) before this feature must still work unless its resolved randomization settings or explicit sampling requests violate R8. |
+| R10 | Preserve working names, commands, defaults, and output formats. A run that met the [support criteria](#evidence-for-combinations) must still work unless its resolved randomization settings or explicit sampling requests violate R8. Provide [compatibility evidence](#backward-compatibility) for each affected command path. |
 | R11 | Recheck every entry when `uv.lock` changes an Isaac Sim or Isaac Lab package, even if the capability file is unchanged. This includes upgrades, downgrades, and changes to pinned Git revisions. Supply R5 evidence for every combination and R6 evidence for every property. Verify all R7 fields and operators, including units and conventions. |
 
 ### Startup checks
 
+A reader is a program that uses the JSON file and its documented rules. CI uses an independent reader to check the commands.
+The startup decision covers support and input validation. A command can still fail later when it loads assets or checks saved results.
+
 The file gives each command's defaults, including task and variant settings from YAML, and the order in which overrides apply.
-The caller supplies the reader with the command options and any values the command uses from recordings, profiles, or other overrides.
-A reader with the same inputs must reach the same startup decision without running SimScale.
+For each command, list the inputs it reads from recordings, profiles, and other overrides. State when each input is required.
+The caller supplies the reader with the command options and those inputs.
+After applying precedence and defaults, the command and reader reject missing required values.
+The command and reader track the source of each resolved value, even when an override repeats a default.
+Given the same inputs, the reader must reach the same startup decision without running SimScale.
 For example, evaluation defaults to GPU 0 even when the charger task's YAML specifies CPU physics.
 
 Report all independent errors together. If an unknown task prevents a role check, still report an invalid environment count.
 
-The file flags decisions that depend on local assets. Startup checks use the resolved inputs alone.
+The file flags decisions that depend on local assets. Startup checks use the resolved inputs and their sources.
 The command and reader defer only checks that depend on whether local asset directories exist or what they contain.
 Both identify the deferred checks and accept otherwise valid inputs without inspecting the assets.
 The command applies each deferred check as soon as normal asset resolution supplies the missing information, before using the setting.
@@ -56,7 +62,7 @@ This can happen after Isaac Sim starts.
 Each command rejects unsupported combinations and unknown names in the inputs it uses.
 
 Evaluation applies the same startup checks before a dry run or a resume, even when no pair needs work.
-A dry run reports deferred checks without resolving them.
+A dry run reports deferred checks without resolving them. With both `--dry-run` and `--resume`, the dry run takes precedence and skips saved-result checks.
 With `--resume` and no `--dry-run`, the evaluator separately checks whether saved results match the run. The reader does not inspect saved results.
 
 If the teleoperation follower starts before a controller connects, at least one listed controller must support the resolved run.
@@ -121,29 +127,32 @@ For example, a joint noise magnitude must be finite and nonnegative, even when a
 
 An explicit control value requests sampling if it enables the property, even when it replaces another enabling value.
 A range that only sets bounds never requests sampling by itself. Examples include the pot's `region_size` and `orientation_range_deg`.
-A shared switch requests a property only when the other settings also meet its activation conditions.
+An explicit shared switch requests each property whose other activation conditions hold. An inherited value alone never requests sampling.
 
-For each explicit request, check whether the resolved mode and settings allow the stage to sample and use the property.
-Reject the request if no such event is possible, regardless of recording length.
-A stage uses a sample when it applies the value to the scene or controller and the value survives any state restoration at that event.
+Reject an explicit request if the sample cannot take effect in the scene or controller during an episode.
+Decide from the resolved mode and settings, regardless of recording length.
+
+- At episode start, count only samples still in effect after setup, resets, and initial state restoration. A discarded setup sample never counts.
+- Measure that state just before the first control step or render-only replay frame. In teleoperation, measure after reset, before the follower steps, even if recording starts later.
+- At each later update, count only samples that survive any state restoration at that update.
+
 Scene changes count even when cameras are off and the recording contains no images.
 A request for shader variation applies to the material as a whole. It does not require every shader to use every sampled parameter.
 
-An inherited reset sample that recorded state replaces does not count as a request.
 Validate the settings of each enabled property even if no sample takes effect.
 Validate every other randomization setting the command uses, including defaults and ranges used to configure resets or compute scheduled poses.
 For example, reject a pot `region_size` of `[0.38]` in replay. The reset uses this range even if replay later restores recorded poses.
 Ignore only settings that neither configure the run nor request sampling.
 Reject invalid forms, nonfinite numbers, values outside the allowed set or limits, missing prerequisites, and conflicts.
-Enforce the combination's restrictions even when a default activates the property.
+Apply the combination's limits and dependencies even when a default activates the property. Only explicit requests require a possible sampling event.
 
 | Case | Expected decision with otherwise valid inputs |
 | --- | --- |
 | Replay or annotation restores recorded poses over inherited reset samples | Accept the run. The recording determines those poses, even if a profile sets the pot's `orientation_range_deg` to 30. |
-| Annotation restores recorded joint positions | Reject a profile that sets `config_overrides.kwargs.init_joint_pos_randomization` to `0.1` radians. Any positive profile value requests joint noise, even if the task already specifies `0.05` radians. Accept `0` because it fixes the joint offset at zero. |
+| Annotation resets during setup, resets again for the episode, then restores recorded joints | Accept an inherited joint noise magnitude of `0.05` radians. Reject a profile that sets `config_overrides.kwargs.init_joint_pos_randomization` to any positive value, including `0.05` or `0.1` radians. Accept `0` because it fixes the joint offset at zero. |
 | Teleoperation uses `--enable_pose_schedule` | Accept scheduled poses with no random offset. Validate the ranges used by the schedule. Reject a one-element `region_size` such as `[0.38]` or a nonfinite yaw range. |
 | Teleoperation inherits lighting ranges | Ignore these unused defaults. The same rule applies to unused ranges of other disabled properties. |
-| Generation saves only state and actions to HDF5 | Accept `--enable_domain_randomization --hdris_path maps` without `--save_lerobot` when sampling at reset, at 30-step intervals, or both. The same cases pass with RGB recording enabled. |
+| Generation saves only state and actions to HDF5 | Accept `--enable_domain_randomization --hdris_path maps` without `--save_lerobot` when sampling at reset, at 30-step intervals, or both. The same cases pass with RGB recording enabled. Reject the request if both reset and interval sampling are off. |
 | Lighting is enabled | Require exactly two finite, nonnegative values in `dome_intensity_range`, lower bound first. Reject `[-1, 20]`, `[20, 1]`, and `[1, 2, 3]`. Accept `[300, 300]` as a fixed intensity. |
 
 Lighting randomization requires both domain randomization and an environment map path. Otherwise ignore the lighting ranges.
@@ -162,25 +171,43 @@ The flag requests a split. It does not establish what the folder contains.
 ### Evidence for combinations
 
 The baseline is the PR's merge base with its target branch.
-For R10, record the baseline of the first implementation PR. Every later PR must preserve qualifying runs from that revision and its own baseline.
+Include the evidence required by R5, R6, R10, and R11 in the PR or link to it there.
 For each run, record the revision, command, result, and simulator versions from that revision's `uv.lock`. Include the pinned Git revision for source dependencies.
 
-Under R11, repeat runs for combinations and properties on the proposed revision.
-Reuse a run only if you document that its claim, inputs, relevant code, and dependencies are unchanged.
-Compare the prior and proposed lockfiles for the same platform and options, including all direct and indirect packages the run requires.
+R5, R6, and R11 require evidence for the proposed revision. Use the specified baseline for each comparison.
+Reuse a prior run only if you document that its claim, inputs, relevant code, and dependencies are unchanged for the revision under test.
+Compare the two lockfiles for the same platform and options, including all direct and indirect packages the run requires.
 If the comparison is incomplete, repeat the run.
 
-- **Supported.** A run on the proposed revision completes at least one episode and writes the stage's normal output. Replay, annotation, generation, and evaluation must exit with code 0.
+- **Supported.** A run on the revision under test completes at least one episode and writes the stage's normal output. Replay, annotation, generation, and evaluation must exit with code 0.
 - **Teleoperation.** Use the controller's own client, with simulated device inputs if needed. The follower keeps running. Its run passes when the HDF5 file contains the saved episode.
 - **Unsupported.** Cite a limiting code path or show a reproducible failure caused by the combination with otherwise valid inputs. A rejection by the capability check itself, missing assets, machine problems, or lack of testing cannot establish a restriction.
 
-If a command rejects the inputs before launch, a focused test may exercise the underlying stage with the same resolved inputs and simulator versions.
-Record the test command and outcome. This evidence rule also applies to property restrictions. Stage commands must still enforce R8.
+To investigate a prelaunch rejection, a focused test may exercise the underlying stage with the same resolved inputs and simulator versions.
+Record the test command and outcome. This evidence rule also applies to property restrictions. A focused test cannot replace an R10 command comparison.
 
+A combination is new only if the baseline lacked one of its names. Adding a file entry for existing names does not make the combination new.
 To rule out a new combination, supply the limiting code path or a failing run on the proposed revision.
 To rule out an existing combination, supply either form of evidence for both the baseline and the proposed revision. Documentation alone does not suffice.
-If a run protected by R10 fails after a change, including a simulator upgrade, treat it as a regression.
-Resolve the regression before release. An answer without evidence also blocks release.
+
+#### Backward compatibility
+
+Record the baseline of the first implementation PR in its description. R10 protects qualifying runs on that revision and on each PR's own baseline.
+List the affected combinations, command modes, and output formats, including those that depend on changed shared code, settings, or packages. Check each distinct path even when several share one R4 combination.
+For example, a change to shared replay logic requires separate checks for action replay, state replay with physics, and render-only replay.
+
+R10 also protects successful commands that intentionally run no new episode with valid simulation inputs.
+For example, evaluation `--dry-run` must still exit successfully without starting workers. So must `--resume` when all results are complete and match.
+Neither case establishes R5 support.
+
+For each applicable baseline, include these comparisons in the PR.
+
+- Compare supported names, options, and defaults.
+- For each affected path with a protected run, repeat at least one successful baseline command on the proposed revision. Require success on both revisions. Match inputs and seeds where supported. Use separate output directories and equivalent saved results for resumes.
+- Compare output formats, including file layout, fields, types, shapes, units, and action order where applicable. Record the results. Sampled values may differ within the declared limits.
+- Verify each new rejection separately. Show why the baseline run did not qualify or identify the R8 randomization rule it violates. A rejection cannot replace a required successful run.
+
+A failure on a protected path, including after a simulator upgrade, is a regression. Regressions and missing evidence block release.
 
 ### Randomizable properties
 
@@ -199,6 +226,7 @@ The first version covers object position and yaw, starting joint positions, arm 
 | Timing | When sampling occurs, including resets and changes within an episode. The entry names each option or setting that changes this behavior and explains each choice. The entry specifies which resets restart each interval and which environments share the counter. |
 | Sharing | For allowed [environment counts](#environment-counts), whether the property is sampled separately for parallel environments. Environments in one simulator scene share the lighting, including every slot in a replay batch. Separate evaluation workers have independent scenes. |
 
+An explicit reset is a call to reset the environment, including a setup call. An automatic reset occurs inside a control step.
 Lighting intervals count control steps since the last explicit environment reset.
 Each such reset restarts the scene's interval, including a partial reset during parallel generation.
 With lighting enabled, `randomize_on_reset` controls whether an explicit reset also samples lighting.
@@ -212,7 +240,7 @@ For teleoperation, one controller that supports the property suffices. One run c
 A focused test may control reset timing in the actual stage with the same simulator versions.
 Record the test command and results. R5 still requires a completed episode for each supported combination under review.
 
-Record the values the stage uses after any state restoration. Separate logs suffice.
+Record the values in effect at episode start and at each later update under the [randomization rules](#randomization). Separate logs suffice.
 Every sampled value must match the configured bounds or allowed choices in the declared units.
 For a derived value, apply the documented conversion first. For example, compare stiffness against the nominal gain times the scale bounds.
 Two intensities of 100 and 200 fail for `[300, 1200]` even though they differ.
@@ -221,7 +249,7 @@ Two intensities of 100 and 200 fail for `[300, 1200]` even though they differ.
 - Log each draw and the value the stage applies, even when values repeat. Verify that each target receives every parameter it uses at the declared time. Check for missing or extra draws and updates.
 - For each unused value, verify and record why the target does not use it. An unused draw cannot prove support. For example, SimScale skips the sampled index of refraction for OmniPBR. Verify it on a nonmetallic `UsdPreviewSurface` shader with `useSpecularWorkflow` set to 0.
 - Enable lighting and set `randomize_interval_steps` to 30. Check each supported mode below.
-  - In modes that advance physics, including state and action replay without `--state_render_only`, test reset sampling both on and off. Expect one intensity draw and application per scene at reset when enabled and none at reset when disabled. Count the first control step after the initial reset as step 1. Run 60 control steps without another reset. In both cases, sample and apply intensity exactly once at step 30 and once at step 60, and at no other step.
+  - In modes that advance physics, including state and action replay without `--state_render_only`, test reset sampling both on and off. Expect one intensity draw and application per scene at reset when enabled and none at reset when disabled. Count the first control step after the last reset before the episode as step 1. Run 60 control steps without another reset. In both cases, sample and apply intensity exactly once at step 30 and once at step 60, and at no other step.
   - In parallel generation, repeat both cases with two active environments. Reset just one after step 20 and continue counting through step 60 without further resets. The only interval draw and update for the scene must occur at step 50. At the partial reset, expect one shared intensity draw and update if reset sampling is on and none if it is off.
   - In evaluation, repeat with an automatic episode reset in one environment at step 20. With either reset sampling setting, expect no lighting change at that boundary. The scene must still sample and apply intensity once at step 30 and once at step 60, with no other interval updates.
   - For render-only replay, enable reset sampling. Render at least 60 frames after each reset in both single and batched replay. Verify one intensity draw and application per scene at reset and no interval draws or updates during those frames.
@@ -232,7 +260,7 @@ Two intensities of 100 and 200 fail for `[300, 1200]` even though they differ.
 
 For each new or changed limit, exception, or exclusion, identify the affected inputs and cite the constraint or demonstrate it with otherwise valid inputs.
 Under R11, apply this check to every restriction, including unchanged ones. Verify the constraint on the proposed revision.
-Explain why each newly rejected randomization value is invalid. A recommendation alone cannot prohibit a working run.
+For each new randomization rejection, explain why the setting is invalid or why the explicit request cannot take effect. A recommendation alone cannot prohibit a working run.
 
 ### Agreement with the commands and settings
 
@@ -246,12 +274,13 @@ CI requires all of the following.
 - R6 entries match the available properties, options, YAML paths, activation rules, defaults, value forms, limits, dependencies, and exceptions.
 - The R7 lists and all entry details match the fields and operators the commit can evaluate.
 - For every combination, property, and option requirement, give the command and an independent reader the same inputs. Compare their startup decisions and lists of deferred checks. The reader uses the JSON file and its documented rules without running SimScale. Test each option conflict with valid and invalid inputs. Every shipped configuration passes for its supported uses.
+- Compare reader and command decisions when a required recording or profile value is present, missing, or supplied by an override. Include an explicit value equal to the default.
 - When the controller is unknown at startup, compare the follower and reader using the rule that at least one controller must support the run. Check each named controller's answer separately against R4.
 - For pot replay, verify that the command and reader defer the mapping check when material library availability is unknown. Test the deferred check separately by simulating both directory states, present and absent. Cover the explicit material options and the invalid asset role.
 - For `--batch_size 0 --diagnostics_only` without `--diagnostics_dir`, verify that one replay invocation reports both the invalid count and the missing directory option.
 - Compare the reader and command on every R8 example and each rejection category a command can receive. Verify the exit code and error message for each rejection. Intercept simulator launch. Startup rejections must prevent launch. Accepted commands must reach it when simulation work remains.
 - For evaluation, reject `--dry-run --num-envs 0` before starting any workers. Check that both `--dry-run` and `--resume` reject `--record-video --observations proprioception` even with results for every pair.
-- With valid inputs, evaluation `--dry-run` exits with code 0 without starting workers. The same applies to `--resume` when every asset pair has a matching, complete result.
+- With valid inputs, evaluation `--dry-run` exits with code 0 without starting workers. Test with and without `--resume`. A resume without a dry run also exits successfully without workers when every asset pair has a matching, complete result.
 - For evaluation `--resume` without `--dry-run`, use the evaluator's existing checks to match saved results. Reject a seed mismatch. On a valid partial resume, start workers for every unfinished pair and skip the completed pairs.
 
 ### Conditions
