@@ -87,15 +87,21 @@ class ReplayTimeline:
             return
 
         obs = episode.data.get("obs", {})
-        if not obs or count == 1:
+        if not obs:
             return
         arms = episode.data["states"].get("articulation", {})
+        initial = episode.get_initial_state()
+        initial_arms = (initial or {}).get("articulation", {})
+        reset_checks: list[tuple[torch.Tensor, torch.Tensor]] = []
         post_step_matches: list[bool] = []
         grippers: list[tuple[torch.Tensor, torch.Tensor]] = []
         for side in ("left", "right"):
             states = arms.get(f"{side}_arm", {}).get("joint_position")
             if states is None or states.ndim != 2 or len(states) != count:
                 continue
+            reset = initial_arms.get(f"{side}_arm", {}).get("joint_position")
+            if reset is not None and (reset.ndim != 2 or len(reset) != 1):
+                reset = None
             joints = obs.get(f"{side}_arm_joint_pos")
             if (
                 joints is not None
@@ -108,6 +114,8 @@ class ReplayTimeline:
                 if not torch.equal(joints, positions):
                     return
                 post_step_matches.append(torch.equal(joints[1:], positions[:-1]))
+                if reset is not None and reset.shape[1] >= arm_width:
+                    reset_checks.append((joints[:1], reset[:, :arm_width]))
             elif (
                 isinstance(actions, torch.Tensor)
                 and actions.ndim == 2
@@ -124,7 +132,10 @@ class ReplayTimeline:
                 and finger.numel() == count
                 and 0 < arm_width < states.shape[1]
             ):
-                grippers.append((finger.reshape(count), states[:, arm_width]))
+                finger = finger.reshape(count)
+                grippers.append((finger, states[:, arm_width]))
+                if reset is not None and reset.shape[1] > arm_width:
+                    reset_checks.append((finger[:1], reset[:, arm_width]))
 
         if not post_step_matches and not grippers:
             return
@@ -136,9 +147,9 @@ class ReplayTimeline:
             return
         if not all(
             torch.equal(finger[1:], saved[:-1]) for finger, saved in grippers
-        ):
+        ) or any(not torch.equal(first, reset) for first, reset in reset_checks):
             self.states_before_actions = True
-        elif _same_state(episode.get_initial_state(), episode.get_state(0)):
+        elif count > 1 and _same_state(initial, episode.get_state(0)):
             logging.getLogger(__name__).warning(
                 "Replay timing is ambiguous for %s. Assuming pre-step states "
                 "because the first state matches the initial state.",
