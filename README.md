@@ -411,7 +411,12 @@ Each instance directory must contain `asset_size.json` and a regular `.usd`, `.u
 
 By default, every category must have the same numeric instance suffixes. The scripted pot policy requires matching indices. For policies that support every combination, use `--pairing cartesian`. Add `--dry-run` to list the selected pairs without starting Isaac Sim.
 
-**Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. List each GPU once. Use one identifier format per run. Choose decimal indices, GPU UUIDs or MIG IDs. Use the same MIG ID format throughout the list. The launcher rejects mixed formats, repeated indices such as `0,00` and overlapping UUID prefixes, even with `--dry-run`. Each listed device runs one pair at a time with `--num-envs` parallel environments.
+**Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. Each GPU runs one pair at a time with `--num-envs` parallel environments. List each device once and use one format per run.
+
+- Use decimal indices, GPU UUIDs, or MIG UUIDs. You can abbreviate a UUID to an unambiguous prefix. Keep the original hyphens.
+- For legacy MIG IDs, use `MIG-GPU-<full UUID>/<GPU instance>/<compute instance>` with unpadded decimal instance numbers.
+
+The launcher rejects malformed IDs, mixed formats, repeated indices such as `0,00`, and overlapping UUID prefixes even with `--dry-run`. A dry run checks syntax without querying the hardware.
 
 #### Plug In Your Model
 
@@ -486,7 +491,9 @@ The evaluator checks every selected pair before starting workers or changing sav
 
 The number of recordings labeled `success` must agree with the saved success rate. The first-frame check does not verify later frames. Restore damaged recordings or choose a new output root.
 
-Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths. The launcher takes a private snapshot of the policy settings and task overrides it uses for the run signature. Workers read that snapshot even if the original JSON files move during startup. Keep the originals in place for the launcher's file checks.
+Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths.
+
+The launcher gives each worker a private snapshot of the policy settings and task overrides. Keep the original JSON files in place during evaluation. A custom policy can read keys in insertion order, so reordering keys in either file requires a new output root. Changing only whitespace does not.
 
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
@@ -512,7 +519,7 @@ The evaluator also tracks `data/*.npz` next to matching policy and model modules
 
 Keep `simscale/configs/`, its subdirectories and their YAML files in place during evaluation. Keep each tracked `data/` directory in place too. The launcher compares directory metadata to detect temporary replacements. Adding or removing unrelated entries in those directories can also stop a run. Directory timestamps do not affect later retries. The launcher checks for file changes before and after each worker, including edits to other tasks. On resume, it compares the resolved task and robot settings.
 
-The launcher must be able to list every directory under `simscale/configs/` and each adjacent `data/` directory it checks. If access fails, the launcher reports the path and stops the affected queue. A policy or model can omit the `data/` directory.
+The launcher must be able to list each directory under `simscale/configs/`, `checkpoint`, and `model_path`, as well as each adjacent `data/` directory it checks. If access fails, the launcher reports the path and stops the affected queue. A policy or model can omit the `data/` directory.
 
 The evaluator hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it rechecks module paths and file metadata. If a check fails, that queue stops without publishing the affected result. Other workers may finish.
 

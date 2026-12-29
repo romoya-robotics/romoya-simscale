@@ -54,13 +54,14 @@ def _asset_category(value: str) -> tuple[str, str]:
     return role, category
 
 
-def _scan_tree(root: Path) -> tuple[Versions, Versions]:
-    def fail(error: OSError) -> None:
-        raise error
+def _raise_scan_error(error: OSError) -> None:
+    raise error
 
+
+def _scan_tree(root: Path) -> tuple[Versions, Versions]:
     files: Versions = {}
     directories: Versions = {}
-    for directory, _, names in root.walk(on_error=fail):
+    for directory, _, names in root.walk(on_error=_raise_scan_error):
         directories[directory] = _file_version(directory.stat())
         for name in names:
             path = directory / name
@@ -108,8 +109,8 @@ def _settings_digest(args: argparse.Namespace, files: InputFiles, policy_config:
         "pairing", "policy_config", "resume", "task_overrides",
     }
     settings = {key: value for key, value in vars(args).items() if key not in excluded}
-    settings["policy_config_contents"] = policy_config
-    settings["task_overrides_contents"] = task_overrides
+    settings["policy_config_contents"] = json.dumps(policy_config)
+    settings["task_overrides_contents"] = json.dumps(task_overrides)
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
@@ -211,11 +212,8 @@ def _evaluate(resources: ExitStack) -> int:
     args.output_root = args.output_root or Path("results") / task_name
 
     def config_paths(root: Path = Path(loader.__file__).parent) -> set[Path]:
-        def fail(error: OSError) -> None:
-            raise error
-
         paths: set[Path] = set()
-        for directory, _, names in root.walk(on_error=fail):
+        for directory, _, names in root.walk(on_error=_raise_scan_error):
             paths.add(directory)
             paths.update(directory / name for name in names if name.endswith(".yaml"))
         return paths
@@ -232,10 +230,19 @@ def _evaluate(resources: ExitStack) -> int:
         devices = [str(int(d)) for d in devices]
         duplicate = len(set(devices)) != len(devices)
     elif devices != ["cpu"]:
-        formats = ("GPU-[0-9a-fA-F-]+", "MIG-[0-9a-fA-F-]+", "MIG-GPU-[0-9a-fA-F-]+/[0-9]+/[0-9]+")
-        if not any(all(re.fullmatch(pattern, d) for d in devices) for pattern in formats):
-            parser.error(f"Use one format for --devices (GPU indices, GPU UUIDs or MIG IDs): {args.devices}")
-        duplicate = any(b.startswith(a) for a, b in pairwise(sorted(d.lower() for d in devices)))
+        uuid = "00000000-0000-0000-0000-000000000000"
+        if devices[0].startswith("MIG-GPU-"):
+            full = uuid.replace("0", "[0-9a-fA-F]")
+            index = "(?:0|[1-9][0-9]*)"
+            valid = all(re.fullmatch(f"MIG-GPU-{full}/{index}/{index}", d) for d in devices)
+            duplicate = len({d.lower() for d in devices}) != len(devices)
+        else:
+            shapes = [re.sub("[0-9a-fA-F]", "0", d) for d in devices]
+            valid = any(all(len(s) > len(prefix) and (prefix + uuid).startswith(s) for s in shapes)
+                        for prefix in ("GPU-", "MIG-"))
+            duplicate = any(b.startswith(a) for a, b in pairwise(sorted(d.lower() for d in devices)))
+        if not valid:
+            parser.error(f"Invalid --devices list. Use GPU indices, GPU UUIDs or MIG IDs in one format: {args.devices}")
     if duplicate:
         parser.error(f"Duplicate GPU IDs in --devices: {args.devices}")
     if args.record_video and "rgb" not in [part.strip() for part in args.observations.split(",")]:

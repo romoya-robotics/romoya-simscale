@@ -22,6 +22,7 @@ from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
 
+UUID = "12345678-abcd-1234-abcd-123456789abc"
 DURATIONS = (np.timedelta64(2, "ns"), np.timedelta64(2, "s"))
 EXTEND = "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)"
 
@@ -95,10 +96,48 @@ class TestResume:
         self.job.assert_called_once()
         assert not self.result.exists()
 
-    @mark.parametrize("ids", ["0,+0", "0,-0", "0,GPU-abc", "GPU-ab,GPU-abc"])
+    @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
+    def test_settings_order(self, flag: str) -> None:
+        path = self.out / "settings.json"
+        option = f"{flag}={path}"
+        settings = {"sim": {"decimation": 4, "dt": 0.01}}
+        path.write_text(json.dumps(settings))
+        assert _run(self.out, [self.pair], option) == 0
+        path.write_text(json.dumps(settings, indent=2))
+        assert _run(self.out, [self.pair], option, "--resume") == 0
+        self.job.assert_called_once()
+        path.write_text(json.dumps({"sim": {"dt": 0.01, "decimation": 4}}))
+        self.reject([self.pair], "settings", option)
+
+    @mark.parametrize("ids", ["GPU-ab,GPU-c", "MIG-a", f"MIG-GPU-{UUID}/1/0"])
+    def test_uuid_devices(self, ids: str) -> None:
+        assert _run(self.out, [self.pair], "--devices", ids, "--dry-run") == 0
+
+    @mark.parametrize("ids", [
+        "0,+0", "0,-0", "0,GPU-abc", "GPU-ab,GPU-abc", "GPU---", "GPU-abc-d",
+        "MIG-123456789", "MIG-GPU-a/1/0", f"MIG-GPU-{UUID}/01/0",
+    ])
     def test_ambiguous_devices(self, ids: str) -> None:
         with raises(SystemExit, match="2"):
             _run(self.out, [self.pair], f"--devices={ids}", "--dry-run")
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    def test_unreadable_checkpoint(self, key: str) -> None:
+        root = self.out / "weights"
+        nested = root / "pack"
+        nested.mkdir(parents=True)
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({key: str(root)}))
+
+        def deny(path: Path | str | int) -> object:
+            if path == nested or path == str(nested):
+                raise PermissionError(str(nested))
+            return DEFAULT
+
+        scan = patch("os.scandir", wraps=os.scandir, side_effect=deny)
+        with scan, raises(PermissionError, match="pack"):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_not_called()
 
     def test_regular_configs(self) -> None:
         policy = self.out / "policy.json"
@@ -540,6 +579,12 @@ class TestResume:
         mesh.write_bytes(b"original")
         pairs = [self.pair, Pair("shared", self.pair.assets)]
         loaded: list[Path] = []
+        stat, initial = Path.stat, mesh.stat()
+
+        def stable(path: Path, *, follow_symlinks: bool = True) -> stat_result:
+            if path == mesh:
+                return initial
+            return stat(path, follow_symlinks=follow_symlinks)
 
         def read_asset(command: list[str], **_: object) -> int:
             arg = command[command.index("--asset") + 1]
@@ -555,9 +600,9 @@ class TestResume:
         flag = f"--assets-root={root}"
         with (
             mesh.open("r+b") as stream, mmap(stream.fileno(), 0) as mapped,
+            patch.object(Path, "stat", stable),
             patch.object(cli, "file_digest", wraps=cli.file_digest) as digest,
         ):
-            mapped[:] = b"original"
             assert _run(root / "out", pairs, flag) == 0
         assert len(loaded) == 2 and loaded[0] == loaded[1]
         files = [Path(call.args[0].name) for call in digest.call_args_list]
