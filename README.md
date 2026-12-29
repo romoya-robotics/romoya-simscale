@@ -483,73 +483,57 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Training settings.** Use `--camera-width`, `--camera-height`, and `--image-downsample-factor` to match your training images. Set history offsets and `n_action_steps` in the policy config to match training. If training used different controller gains or randomization, match them in the [task settings](#71-changing-parameters) or pass a JSON object with the same keys via `--task-overrides`.
 
+Use positive integers for `--episodes`, `--num-envs`, and `--timeout-steps`. Separate observation names with commas. The launcher rejects empty entries, including a trailing comma, even with `--dry-run`.
+
 **Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds.
-
-**Resuming evaluation.** Once the run has stopped, pass `--resume` with the same output root, policy, seed, task settings, rollout settings, and physics mode. You can change GPU IDs or the number of GPUs. With `--resume --dry-run`, the preview lists all selected pairs. The evaluator assigns devices only after it checks saved results during the actual run.
-
-The evaluator checks every selected pair before starting a rollout or changing saved files. It skips completed pairs with matching results and distributes the remaining pairs evenly across devices. Interrupted pairs restart from episode one and keep their earlier videos in a separate directory.
-
-Before publishing or reusing a result, the evaluator checks the episode count, asset paths, model path, timeout, action count, and checksum. The success rate must match a whole number of successful episodes, even when recording is off. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. If validation fails on a new result, the evaluator leaves the pair incomplete. Fix the cause, then run with `--resume` to retry it.
-
-The number of recordings labeled `success` must agree with the saved success rate. The first-frame check does not verify later frames. Restore damaged recordings or choose a new output root.
-
-Use regular files for policy configuration, task overrides, run signatures, metadata, worker logs and the summary. The launcher rejects named pipes at these paths.
-
-Keep the `--asset-category` flags in the same order on resume. The worker passes asset roles to the policy in that order. Without those flags, it uses the task's object order. The run signature preserves the order of asset roles and keys in policy settings, task overrides, and resolved task and robot settings. Reordering them requires a new output root. JSON whitespace and filesystem listing order do not affect the signature.
-
-The launcher gives each worker a private snapshot of the policy settings and task overrides. Keep the original JSON files in place during evaluation.
-
-Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
-
-Each pair's signature covers its original asset paths and the contents of every file in those directories, including nested files. Use a new output root for runs from before signature version 22 or after adding, removing, or editing asset files.
-
-The launcher copies each distinct asset instance once per launch, including on resume. It hashes the copies and gives those same files to the simulator and policy. A temporary memory-mapped edit to a source file can leave its timestamps unchanged, but it cannot change a copy the worker already has. Keep the source files stable while the launcher copies them.
-
-The signature also covers directory names within each selected asset and local `checkpoint` or `model_path` tree. It records whether a tracked policy or model has an adjacent `data/` directory. If you add, remove, or rename a tracked directory, even an empty one, use a new output root. Changing only timestamps between runs is safe.
-
-Allow enough space in `TMPDIR` for all distinct selected instances. Keep dependencies inside each instance and use relative references. Absolute references can still read the original files. The launcher removes the copies when it exits normally.
-
-Choose a separate output folder outside the asset instances and checkpoints. Do not use the asset root or a category directory itself as the output folder. With `--assets-root dataset` and assets in `dataset/objects/`, separate launchers can create `dataset/run-A` and `dataset/run-B` while both runs are active.
-
-Use regular files and directories on a local filesystem. The evaluator follows links to regular files and rejects links to subdirectories inside asset and checkpoint folders. Keep input directories in place until the run ends. Before and after each worker, the evaluator checks file and directory metadata in the selected asset instances and any `checkpoint` or `model_path` directories. Directory timestamps alone do not affect a later resume.
-
-The launcher uses Linux inotify to watch the directories leading to each tracked local input, up to the filesystem root. With `--assets-root dataset/objects`, this includes `dataset/`. If a watched directory moves or disappears during a worker run, the evaluator rejects the result even if the directory returns. The launcher needs read access to these directories. Changes made on another host through a network filesystem can go undetected.
-
-If the evaluator cannot list an asset or checkpoint directory during discovery or preflight, it stops before launching workers or changing saved results.
-
-The evaluator writes a temporary summary and atomically replaces `evaluation_summary.json`, preserving the existing file's read, write, and execute permission bits. If the write or replacement fails, the previous summary stays intact. Resume to rebuild it from completed pairs.
-
-Pass `--policy MODULE:FACTORY`. For the built-in YAM wrapper, also set `model` to `MODULE:CLASS` in the policy JSON. Both specifications require one colon, a name on each side and no whitespace. Custom factories can use their own model IDs, such as `local://pot/v1`. The evaluator records `model_path` when present and otherwise uses `checkpoint`. This value must be a string or null. The launcher checks these settings before writing a run signature.
-
-Both `python scripts/eval/evaluate.py` and `python -m scripts.eval.evaluate` start the worker as a script. Before starting Isaac Sim, the launcher runs that script once per selected pair and requested device to locate the required modules. This check and the rollout use the same asset copies, JSON snapshots and GPU visibility. Both honor the worker's `PYTHONSAFEPATH` and `PYTHONPATH`, even when you launch the evaluator with `python -E`. Each process starts with an empty bytecode cache and disables automatic bytecode writes.
-
-Python's `find_spec` checks where each module would load, including in packages split with `pkgutil.extend_path`. **Parent package initializers run during this check, including on resume.** Keep them safe to run before Isaac Sim starts. Defer simulator imports and other startup work to the policy or model itself. The check does not call the factory or verify that the named factory or class exists.
-
-The worker writes its search path and the selected module locations to a temporary file. The launcher stops if it cannot locate a required module, cannot track its file, or finds different inputs across pairs or devices. Keep policy code outside temporary asset directories. Imports must be independent of temporary filenames and the launcher's private Python `-X` options.
-
-Keep the import path, policy and model code, configuration, task overrides and checkpoints unchanged until the run stops. The signature covers the selected modules and matching files and package initializers in search order. Changing a matching file can invalidate a run even if another file takes precedence. For ZIP imports, the evaluator tracks matching members and hashes the entire archive. It also tracks files under `checkpoint` and `model_path`.
-
-The evaluator also tracks `data/*.npz` next to matching policy and model modules and their package initializers. These entries must be regular files. The launcher rejects named pipes before reading them. This check covers the bundled pot trajectories. Changing any of these files requires a new output root, even if the selected pair uses a different trajectory. For other policy data, use `checkpoint` or `model_path` to identify the file or directory, or choose a new output root when the data changes.
-
-Keep `simscale/configs/`, its subdirectories and their YAML files in place during evaluation. Keep each tracked `data/` directory in place too. The launcher compares directory metadata to detect temporary replacements. Adding or removing unrelated entries in those directories can also stop a run. Directory timestamps do not affect later retries. The launcher checks for file changes before and after each worker, including edits to other tasks. On resume, it compares the resolved task and robot settings.
-
-The launcher must be able to list each directory under `simscale/configs/`, `checkpoint`, and `model_path`, as well as each adjacent `data/` directory it checks. If access fails, the launcher reports the path and stops the affected queue. A policy or model can omit the `data/` directory.
-
-The evaluator hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it rechecks module paths and file metadata. If a check fails, that queue stops without publishing the affected result. Other workers may finish.
-
-Keep other directories and ZIP archives on the import path unchanged during a run. Python can cache which modules they contain. Use immutable versions for remote models. Use a new output root if you change other imported dependencies or customize Python startup. Custom import hooks and `.pkg` files can introduce dependencies the evaluator cannot track. Modules outside the worker's reported search path can fail preflight.
-
-Use a positive integer for `n_action_steps`. A custom policy can set its `n_action_steps` attribute to a Python integer or a signed or unsigned NumPy integer. Booleans and durations are invalid. The count must stay constant and match any configured count. The worker checks it before rollout, after each action call and `on_episode_end` callback, and before saving. Without a configured count, the first published result sets the count for all pairs. On resume, saved results must agree on that count. If a worker reports a different count, the evaluator rejects its result before publication.
-
-The policy factory receives copies of the asset and configuration dictionaries. Use the temporary paths in `assets` and treat the files as read-only. Workers can share an instance. The category and instance names stay the same. Base policy decisions on relative paths and file contents. Temporary paths, directory listing order, and file metadata can vary across runs. Saved results record the original asset paths.
-
-The launcher does not copy checkpoints, model files, or policy code. Keep these files unchanged, including through writable memory maps. Metadata checks can miss edits through an existing mapping.
-
-Each completed `eval_metadata.json` includes the pair's `run_signature` and a `result_sha256` checksum that covers the signature and the result. Resume verifies the checksum and compares the signature with both the requested run and `.eval_run_signature`. The summary uses the results validated during this run. If a saved result changes after validation, the next resume checks the changed file. Use a new `--output-root` for runs from earlier versions or if you change the weights, module paths, or physics mode. Earlier versions could record an incorrect action count or leave a policy file out of the signature.
 
 For a custom policy wrapper, pass `--policy module:factory`. The evaluator calls `factory(env=env, assets=assets, config=config)` once per asset pair. Return a callable or an object with `act(observations)` that reads `observations["policy"]` and produces a float32 tensor of shape `[num_envs, 14]` on the environment device. [Evaluation worker](simscale/evaluation/worker.py)
 
 For a custom evaluation loop, create the environment in `evaluation` mode. After `env.step(actions)`, read `info["success"]` where `terminated | truncated` is true and clear policy history for those environments. [Environment factory](simscale/utils/task_creation.py), [Evaluation protocol](simscale/evaluation/protocol.py)
+
+#### Resume an evaluation
+
+After the run stops, repeat the command with `--resume` and the same output root. Use one launcher per output root. Keep the pair directories on the same filesystem as the root.
+
+- Keep the policy, seed, task settings, rollout settings, and physics mode unchanged. You can change GPU IDs or the number of GPUs.
+- Keep the `--asset-category` flags in the same order. The policy receives roles in that order, or in task order if you omit the flags.
+- Preserve key order in policy settings, task overrides, and resolved task and robot settings. JSON whitespace and filesystem listing order do not affect the run signature.
+- Choose a new `--output-root` for runs from before signature version 25 or after changing tracked inputs. The signature covers original asset paths, file contents and directory names, including empty directories.
+
+The evaluator checks every selected pair before it starts rollouts or changes saved files. It skips matching completed pairs and distributes the remaining pairs evenly across devices. With `--resume --dry-run`, the preview lists all pairs and leaves device assignments pending. Missing or empty pair directories start fresh. Interrupted pairs restart at episode one and keep earlier recordings in a separate directory.
+
+Before each queued worker starts, the evaluator rechecks the pair directory. It moves each new `.eval_run_signature` into place atomically. Retries keep the original signature. Import probes and workers each get a private copy of the parsed policy settings and task overrides. The policy factory can remove keys from its dictionaries without changing the checkpoint and asset paths in the result.
+
+**Result checks.** The evaluator checks both new and saved results against the requested assets, model, episode count, and timeout. It checks the metrics and checksum before publishing or reusing a result. The success rate must correspond to a whole number of successful episodes, even without recordings. Each published `eval_metadata.json` includes the run signature and a `result_sha256` checksum covering the result and signature. Resume compares the signature with both the requested run and `.eval_run_signature`.
+
+With `--record-video`, each expected episode needs one finalized MP4 with a decodable first frame. The number of recordings labeled `success` must agree with the success rate. These checks cannot detect damage confined to later frames or swapped labels that preserve the count. Restore damaged recordings or choose a new output root.
+
+Use a positive integer for `n_action_steps`. A custom policy can set this attribute to a Python integer or a signed or unsigned NumPy integer. Booleans and durations are invalid. The configured count applies to every pair. If you omit it, the first completed result sets the count. The evaluator rejects inconsistent results before publication or reuse.
+
+The summary uses the results validated during this run. If a result changes after validation, the next resume checks the changed file. The launcher replaces the summary atomically and preserves the previous file’s permission bits. If a write fails, the previous summary remains available. Resume to rebuild it.
+
+**Asset copies.** The launcher copies each distinct asset instance once per launch, including on resume. It hashes the copies and passes those same files to the simulator and policy. Keep the originals stable while it copies them. Allow space in `TMPDIR` for all selected instances. The launcher removes the copies on normal exit.
+
+Keep dependencies inside each instance and use relative references. Absolute references can still read original files. Treat the temporary paths in `assets` as read-only. Workers may share an instance. The category and instance names stay the same. Base policy decisions on relative paths and contents. Temporary paths, listing order and file metadata can vary. Results record the original paths.
+
+Choose an output folder outside the asset instances and checkpoints. Avoid the asset root and category directories. With `--assets-root dataset` and assets in `dataset/objects/`, separate launchers can use `dataset/run-A` and `dataset/run-B`. Inside asset and checkpoint directories the launcher follows links to regular files and rejects links to subdirectories.
+
+**Input checks.** Keep the original inputs in place until the run stops. Use regular files for JSON settings, run signatures, metadata, worker logs, and the summary. The launcher rejects named pipes at these paths.
+
+- For local `checkpoint` and `model_path` values, use a regular file or a directory containing only directories and regular files. Keep outputs outside these directories. The signature includes file contents and directory names, even for empty directories. Timestamps alone do not affect a later resume.
+- Local input monitoring requires Linux. The launcher uses inotify to detect moves and deletions of parent directories of tracked inputs, even if they return. It needs read access to those directories up to the filesystem root. Changes on another host through a network filesystem can go undetected.
+- Keep `simscale/configs/`, its subdirectories, and their YAML files in place. The launcher checks for changes even to other tasks during a run. On resume, it compares the resolved task and robot settings.
+- The launcher tracks adjacent `data/` directories and their `*.npz` files for matching policy and model modules and package initializers. This includes all bundled pot trajectories. These files must be regular files. For other policy data, use `checkpoint` or `model_path`, or choose a new output root when the data changes.
+
+The launcher must be able to list each tracked directory. It hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it checks module paths, file lists, and metadata. Adding unrelated entries to tracked directories can stop a run. If a check fails, that queue stops without publishing the affected result. Other workers may finish.
+
+**Python imports.** Both `python scripts/eval/evaluate.py` and `python -m scripts.eval.evaluate` start the worker as a script. Each worker starts with an empty bytecode cache and disables automatic bytecode writes.
+
+Before rollouts, including on resume, the launcher starts a Python process for each pair on each requested device. It checks the worker’s search path and uses `find_spec` to locate the policy module and, for the bundled YAM wrapper, the model module. Parent package initializers may run before Isaac Sim starts. All combinations must resolve to the same tracked inputs. The signature includes the selected module locations. The worker looks up the factory or class during rollout.
+
+The signature tracks matching policy and model files and package initializers in search order, including packages split with `pkgutil.extend_path`. Changing a matching file can invalidate a run even when another file takes precedence. For ZIP imports, the launcher records matching members and hashes the entire archive.
+
+Keep the import path, ZIP archives, policy code and model files unchanged during the run. Metadata checks can miss edits through existing writable memory maps. Python can cache their contents. Use immutable versions for remote models. Choose a new output root if you change untracked dependencies or customize Python startup. The evaluator cannot verify custom import hooks, interpreter flags that affect imports, `.pkg` files, or package locations added outside the search path.
 
 #### Throughput Benchmark
 

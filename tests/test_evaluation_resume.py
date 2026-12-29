@@ -395,6 +395,22 @@ class TestResume:
                     sys.path.insert(0, str(archive / "alt"))
                 self.reject([self.pair], "settings")
 
+    @mark.parametrize("option", [
+        "--episodes=0", "--num-envs=-1", "--timeout-steps=0",
+        "--observations=rgb,", "--observations= ",
+        "--observations=rgb, ,depth",
+    ])
+    @mark.parametrize("flags", [(), ("--dry-run",)])
+    def test_invalid_rollout(
+        self, option: str, flags: tuple[str, ...], capsys: CaptureFixture[str],
+    ) -> None:
+        with raises(SystemExit) as error:
+            _run(self.out, [self.pair], option, *flags)
+        assert error.value.code == 2
+        assert option.partition("=")[0] in capsys.readouterr().err
+        self.job.assert_not_called()
+        assert not self.result.parent.exists()
+
     @mark.parametrize("safe", [True, False])
     def test_local_policy(self, safe: bool, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.setenv("PYTHONSAFEPATH", "1" if safe else "")
@@ -476,6 +492,7 @@ class TestResume:
     @mark.parametrize("field,wrong", [
         ("n_episodes", 2), ("timeout_steps", 1), ("success_rate", 0.5),
         ("assets_instance_paths", {}), ("model_path", "other"),
+        ("run_signature", "other"),
     ])
     def test_wrong_worker_result(self, field: str, wrong: object) -> None:
         def change(output: Path) -> None:
@@ -592,6 +609,91 @@ class TestResume:
         self.job.edit = Mock()
         assert _run(self.out, [self.pair], "--resume") == 0
         assert self.job.call_count == 2
+
+    @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
+    def test_private_worker_settings(self, flag: str) -> None:
+        source = self.out / "settings.json"
+        source.write_text('{"sim": {"decimation": 2}}')
+
+        def edit(command: list[str], **_: object) -> int:
+            settings = Path(command[command.index(flag) + 1])
+            assert json.loads(settings.read_bytes())["sim"]["decimation"] == 2
+            settings.write_text("{}")
+            return 1
+
+        self.job.side_effect = edit
+        pairs = [self.pair, self.other]
+        assert _run(self.out, pairs, f"{flag}={source}") == 0
+        assert _run(self.out, pairs, f"{flag}={source}", "--resume") == 0
+        assert self.job.call_count == 2
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    @mark.parametrize("nested", [False, True])
+    def test_checkpoint_pipe(self, key: str, nested: bool) -> None:
+        root = self.out / "weights"
+        if nested:
+            root.mkdir()
+        os.mkfifo(root / "pipe" if nested else root)
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({key: str(root)}))
+        flag = f"--policy-config={config}"
+        self.reject([self.pair], "regular.*weights", flag)
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    def test_checkpoint_directories(self, key: str) -> None:
+        root = self.out / "weights"
+        root.mkdir()
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({key: str(root)}))
+        flag = f"--policy-config={config}"
+        assert _run(self.out, [self.pair], flag) == 0
+        utime(root, (1, 1))
+        assert _run(self.out, [self.pair], "--resume", flag) == 0
+        self.job.assert_called_once()
+        (root / "adapter").mkdir()
+        self.reject([self.pair], "settings", flag)
+
+    @mark.parametrize("location", ["parent", "root", "nested", "file_parent"])
+    def test_checkpoint_swap(self, location: str) -> None:
+        parent = self.out / "release"
+        root = parent / "weights"
+        nested = root / "nested"
+        nested.mkdir(parents=True)
+        path = nested / "model"
+        path.write_text("original")
+        source = path if location == "file_parent" else root
+        config = self.out / "settings.json"
+        config.write_text(json.dumps({"checkpoint": str(source)}))
+        folder = {"parent": parent, "root": root}.get(location, nested)
+
+        def swap() -> None:
+            original = folder.rename(self.out / "original")
+            path.parent.mkdir(parents=True)
+            path.write_text("replacement")
+            assert path.read_text() == "replacement"
+            folder.rename(self.out / "replacement")
+            original.rename(folder)
+
+        self.job.edit = swap
+        with raises(ValueError, match="changed"):
+            _run(self.out, [self.pair], f"--policy-config={config}")
+        self.job.assert_called_once()
+        assert not self.result.exists()
+        assert not (self.out / "evaluation_summary.json").exists()
+
+    @mark.parametrize("key", ["checkpoint", "model_path"])
+    def test_invalid_model_path(self, key: str) -> None:
+        config = self.out / "policy.json"
+        config.write_text(json.dumps({key: 42}))
+        self.reject([self.pair], key, f"--policy-config={config}")
+
+    def test_remote_model(self) -> None:
+        config = self.out / "policy.json"
+        config.write_text('{"model_path": "team/model@v1"}')
+        flag = f"--policy-config={config}"
+        assert _run(self.out, [self.pair], flag) == 0
+        assert _run(self.out, [self.pair], "--resume", flag) == 0
+        self.job.assert_called_once()
 
     @mark.parametrize("source", ["asset", "checkpoint", "model_path", "data"])
     @mark.parametrize("remove", [False, True])

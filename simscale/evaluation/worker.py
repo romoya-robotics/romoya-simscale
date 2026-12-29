@@ -31,6 +31,7 @@ if __name__ == "__main__" and (report := sys._xoptions.get("simscale_report_path
     raise SystemExit(0)
 
 from simscale.envs.launcher import add_simulation_args, launch_app
+from simscale.evaluation.arguments import parse_rollout_args
 from simscale.evaluation.files import read_text
 from simscale.rendering.settings import add_camera_resolution_args
 
@@ -84,15 +85,10 @@ def main() -> int:
     parser.add_argument("--use-unseen-materials", action="store_true")
     add_camera_resolution_args(parser)
     add_simulation_args(parser)
-    args = parser.parse_args()
-    if min(args.episodes, args.num_envs, args.timeout_steps) <= 0:
-        parser.error("--episodes, --num-envs and --timeout-steps must be positive")
+    args, modalities = parse_rollout_args(parser)
     assets = dict(args.asset)
     if len(assets) != len(args.asset):
         parser.error("Pass each asset role exactly once")
-    modalities = [part.strip() for part in args.observations.split(",")]
-    if not modalities or any(not part for part in modalities):
-        parser.error("--observations requires one or more modalities")
     if args.record_video_dir and "rgb" not in modalities:
         parser.error("--record-video-dir requires rgb observations")
     args.enable_cameras |= any(m in {"rgb", "depth", "background_mask"} for m in modalities)
