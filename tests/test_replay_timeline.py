@@ -165,6 +165,45 @@ def test_moving_gripper_identifies_pre_step_without_matching_reset(
     )
 
 
+@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("joint", [0, 6], ids=["arm", "gripper-only"])
+def test_stationary_observations_rule_out_reset_pose(
+    count: int, joint: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    episode = Episode(14, slice(count))
+    reset = torch.zeros(1, 7)
+    reset[0, joint] = 0.37 if joint == 0 else -0.01
+    episode.initial["articulation"]["left_arm"]["joint_position"] = reset
+    episode.data["actions"] = episode.data["actions"][:count]
+    key = "left_arm_joint_pos" if joint == 0 else "left_gripper_state"
+    episode.data["obs"] = {key: episode.data["obs"][key][:count]}
+
+    timeline = ReplayTimeline(episode)
+    first = timeline.before_action(0)
+    assert torch.equal(
+        first["articulation"]["left_arm"]["joint_position"], torch.zeros(1, 7)
+    )
+    assert [height_m(state) for state, _ in timeline.steps()] == pytest.approx(
+        [0.30, 0.27, 0.22][:count]
+    )
+    assert timeline.after_action(count - 1) is None
+    assert not caplog.messages
+
+
+@pytest.mark.parametrize("height_after_m", [0.27, 0.30])
+def test_single_post_step_keeps_the_result_state(
+    height_after_m: float, caplog: pytest.LogCaptureFixture
+) -> None:
+    episode = Episode(14, slice(1, 2))
+    episode.states["rigid_object"]["pot"]["root_pose"][0, 2] = height_after_m
+    episode.data["actions"] = episode.data["actions"][:1]
+    episode.data["obs"] = {"left_arm_joint_pos": torch.zeros(1, 6)}
+    timeline = ReplayTimeline(episode)
+    assert height_m(timeline.before_action(0)) == pytest.approx(0.30)
+    assert height_m(timeline.after_action(0)) == pytest.approx(height_after_m)
+    assert not caplog.messages
+
+
 def test_terminal_state_identifies_pre_step_without_observations(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
