@@ -24,7 +24,7 @@ This repository is a simulation infrastructure for data collection, data generat
 
   <p align="center"><img src="media/domain_randomization_0.gif" width="32%" alt="Pot rollout under warm lighting"> <img src="media/domain_randomization_1.gif" width="32%" alt="Pot rollout with a different pot and worktop finish"> <img src="media/domain_randomization_4.gif" width="32%" alt="Pot rollout with another combination of materials and lighting"></p>
 
-- ⚡ **Evaluate policies in parallel.** With high-quality OVRTX rendering and three 320 × 240 RGB cameras per environment, the pot task reached **1,679 environment steps/s across 256 environments** on one NVIDIA RTX 5090. [Benchmark settings and policy evaluation](#45-evaluation-policy-protocol-and-throughput-benchmark)
+- ⚡ **Evaluate policies in parallel.** The pot task reached **1,679 environment steps/s across 256 environments** on one NVIDIA RTX 5090 before the OVRTX 0.7 upgrade. Each environment used three 320 × 240 RGB cameras. [Benchmark settings and policy evaluation](#45-evaluation-policy-protocol-and-throughput-benchmark)
 
   <p align="center"><a href="media/parallel_envs.mp4"><img src="media/parallel_envs.webp" width="100%" alt="Animated 64-environment pot task rollout; click to watch the full-resolution video"></a></p>
 
@@ -324,7 +324,11 @@ The YAM leader polls both arms at 50 Hz by default. Use `--hz` to change the pol
 
 State replay renders each pose and writes a LeRobot dataset. The example keeps every frame, preserves recorded actions and proprioception, and produces new top and wrist camera videos. Use a fresh output directory for each export.
 
-Replay and annotation pair each action with the scene just before it. When the arms stay still, replay checks finger motion to tell when the recorder saved each state. If you see a timing warning, the joint observations fit both layouts and the first saved state matches the initial scene. Replay assumes the recorder saved states before each action. A recorder that saves them afterward can produce the same data if the first step changes nothing. Check the first moving frame against the source before using that export.
+State replay and annotation use the scene just before each action. When the arms stay still, replay checks recorded finger motion to determine whether the recorder saved states before or after each action.
+
+If the log says `Replay timing is ambiguous`, check the named episode's first moving frame against the source before using the export. Replay assumes the states were saved before each action because the first state matches the initial scene. A recorder that saves states after each action can produce the same result when the first action changes nothing.
+
+With `--state_render_only --camera_renderer isaac_rtx --device cuda:0`, replay uses Isaac Lab’s transform conversion to keep camera views aligned with recorded poses between physics steps. Physics stays on the GPU.
 
 To watch the replay on a machine with a display, omit `--headless`. Keep `--enable_cameras` to record the camera views.
 
@@ -493,7 +497,7 @@ uv run scripts/eval/benchmark_eval_throughput.py --task PutPotOnCooktop-v0 \
     --camera_renderer ovrtx --render_profile quality --enable_cameras --headless
 ```
 
-The OVRTX `quality` profile reached **1,679 environment steps/s** on one RTX 5090 with 256 environments and three 320 × 240 RGB cameras each. The benchmark times physics, rendering, observation assembly, and GPU synchronization in `env.step()`. Appearance randomization and recording were off.
+Before the OVRTX 0.7 upgrade, the `quality` profile reached **1,679 environment steps/s** on one RTX 5090 with 256 environments and three 320 × 240 RGB cameras each. The benchmark times physics, rendering, observation assembly, and GPU synchronization in `env.step()`. Appearance randomization and recording were off.
 
 ## 5. Tasks
 
@@ -817,6 +821,8 @@ rendering: {render_width: 320, render_height: 240, image_downsample_factor: 1}
 
 `--render_profile` accepts `original`, `balanced` (default), and `quality` for OVRTX, Newton Warp, and Newton OptiX. Each backend implements its own lighting and sampling settings. For higher-quality OVRTX images, use `--enable_cameras --render_profile quality`.
 
+OVRTX 0.7 uses one pinhole calibration per tiled render product. With `--ovrtx_product_layout auto` (the default) or `combined`, only views with matching lens and output settings share a product. Different calibrations use separate products, even across environments of the same sensor. Use `--ovrtx_product_layout separate` to keep each sensor's views apart from other sensors. More products can increase GPU memory use and reduce throughput.
+
 In Python, pass `camera_renderer` and `render_profile` to `create_task_environment()`. Omitted values inherit the session settings. For a custom Isaac Lab scene, use `CameraSettings(render_profile="quality").make_renderer_cfg()` from `simscale.rendering` as the sensor's `renderer_cfg`.
 
 <details>
@@ -828,7 +834,7 @@ Replay, generation, and the throughput benchmark accept `--camera_renderer` and 
 
 | Renderer | Appearance and runtime |
 | :---: | :---: |
-| `ovrtx` (default) | Both profiles trace up to three bounces so polished metal picks up reflections. `balanced` disables ray splitting and uses matte workstation trim. `quality` enables ray splitting and keeps the authored trim. |
+| `ovrtx` (default) | `original` keeps the renderer’s default bounce limit and ray splitting settings. `balanced` and `quality` trace up to three bounces. `balanced` disables ray splitting and uses matte workstation trim. `quality` enables ray splitting and keeps the authored trim. |
 | `isaac_rtx` | Isaac Sim’s Kit RTX cameras in the standard environment. |
 | `newton_warp` | Newton’s software ray tracer with diffuse materials in the optional camera environment. |
 | `newton_optix` | Newton shading with OptiX acceleration. Use the optional camera environment, a CUDA device (e.g. `--device cuda:0`), and an NVIDIA R590 or newer driver. |

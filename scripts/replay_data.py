@@ -357,6 +357,7 @@ def main():
         objects_randomization=None,
         init_joint_pos_randomization=0.0,
         mode="replay",  # Replay mode
+        state_render_only=args.state_render_only,
         num_envs=args.batch_size,
         device=args.device,  # matches the launched app device (cpu by default for replay)
         observation_modalities=observation_modalities,

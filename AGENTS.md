@@ -44,7 +44,7 @@ If you cannot read a required guide, stop the affected work. Name the guide and 
 - When an operation fails, raise a specific error naming the bad value. Never hide failures or substitute defaults.
 - Include units in physical quantity names, such as `mass_kg`.
 - Keep calculations separate from file access and simulator startup.
-- Comment only on facts the code cannot express.
+- Do not add comments to code or configuration. Docstrings and tool directives are allowed.
 
 ## Correct mistakes and prevent repeats
 
