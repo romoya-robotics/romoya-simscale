@@ -172,9 +172,7 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
 
         def _raise_if_failed(self) -> None:
             if self._terminal_error is not None:
-                raise RuntimeError(
-                    f"Cannot continue HDF5 recording after error: {self._terminal_error}"
-                ) from self._terminal_error
+                raise RuntimeError(f"HDF5 recording failed: {self._terminal_error}") from self._terminal_error
 
         def write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
             """Submit an episode write with an independently owned, compact data snapshot.
@@ -328,7 +326,6 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
         self._writer.write_episode(episode, write_mode)
 
     def _discard_pending(self) -> None:
-        """Wait for queued appends before discarding a reset episode."""
         self._writer.executor.submit(self._writer._raise_if_failed).result()
         del self._hdf5_data_group[f"demo_{self._demo_count}"]
 
@@ -606,6 +603,10 @@ class ManualControlRecorderManager(StreamingRecorderManager):
                     lerobot_count = (
                         lerobot_recorder.episode_count if lerobot_recorder is not None else None
                     )
+                    if hdf5_count is not None and lerobot_count is not None and hdf5_count != lerobot_count:
+                        raise RuntimeError(
+                            f"Resume required after unmatched saves: HDF5={hdf5_count}, LeRobot={lerobot_count}"
+                        )
                     save_hdf5 = self._dataset_file_handler is not None and (
                         target is None or hdf5_count < target
                     )
@@ -622,9 +623,6 @@ class ManualControlRecorderManager(StreamingRecorderManager):
                         if save_lerobot:
                             lerobot_recorder.save_episode(env_id=env_id, encode_videos=False)
                         if not save_hdf5:
-                            # The HDF5 may already be complete while LeRobot is catching
-                            # up after an interrupted async save. Clear simulator state
-                            # without appending an unwanted extra HDF5 episode.
                             self._clear_episode_cache([env_id])
                             self._exported_successful_episode_count[env_id] = (
                                 self._exported_successful_episode_count.get(env_id, 0) + 1
