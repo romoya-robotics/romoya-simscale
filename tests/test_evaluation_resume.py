@@ -1,4 +1,5 @@
 import json
+import os
 import py_compile as pyc
 import sys
 from contextlib import nullcontext
@@ -7,13 +8,14 @@ from os import environ, pathsep, scandir, stat_result, utime
 from pathlib import Path
 from shutil import copyfile
 from subprocess import check_call, run
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 from zipfile import ZipFile
 
 import numpy as np
 from pytest import CaptureFixture, MonkeyPatch, fixture, mark, raises
 
 from scripts.eval import evaluate as cli
+from simscale.configs import loader
 from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation, result_checksum
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
@@ -25,9 +27,8 @@ EXTEND = "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)"
 def _run(root: Path, pairs: list[Pair], *args: str) -> int:
     argv = ["evaluate", "--task=PutPotOnCooktop-v0", "--policy=test_policy:p"]
     argv += ["--episodes=1", "--num-envs=1", "--seed=17", "--devices=cpu"]
-    argv += [f"--output-root={root}", *args]
     find = patch.object(cli, "discover_asset_selections", return_value=pairs)
-    with patch.object(sys, "argv", argv), find:
+    with patch("sys.argv", [*argv, f"--output-root={root}", *args]), find:
         return cli.main()
 
 
@@ -44,17 +45,16 @@ class TestResume:
         self.result = tmp_path / self.pair.name / "eval_metadata.json"
         monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
         self.job = Mock(return_value=1)
+        self.model_path: str | None = None
 
-        def finish(command: list[str], **options: object) -> Mock:
+        def finish(command: list[str], **kwargs: object) -> Mock:
             output = Path(command[command.index("--output") + 1])
-            asset = command[command.index("--asset") + 1].split("=", 1)[1]
+            pot = command[command.index("--asset") + 1].split("=", 1)[1]
             self.job.edit()
             Evaluation(17, 1, 1, (Episode(0, 1, True, None, 1),)).save(
-                output,
-                assets_instance_paths={"pot": asset},
-                model_path=None,
-                timeout_steps=540,
-                n_action_steps=self.job(command, **options),
+                output, assets_instance_paths={"pot": pot},
+                model_path=self.model_path,
+                timeout_steps=540, n_action_steps=self.job(command, **kwargs),
             )
             self.job.written(output)
             return Mock(returncode=0)
@@ -114,18 +114,13 @@ class TestResume:
         previous.write_bytes(b"prior evaluation")
         self.reject([self.pair], "saved physics mode is unknown")
 
-    @mark.parametrize(
-        ("field", "value", "error"),
-        [
-            *((k, None, k) for k in ("success_rate", "q_score", "model_path")),
-            ("success_rate", 2, "success_rate"),
-            ("q_score", "bad", "q_score"),
-            *((k, True, k) for k in ("n_episodes", "n_action_steps")),
-            ("n_episodes", 1.0, "n_episodes"),
-            ("n_action_steps", 3, "checksum"),
-            ("timeout_steps", 540.0, "timeout_steps"),
-        ],
-    )
+    @mark.parametrize(("field", "value", "error"), [
+        *((k, None, k) for k in ("success_rate", "q_score", "model_path")),
+        ("success_rate", 2, "success_rate"), ("q_score", "bad", "q_score"),
+        *((k, True, k) for k in ("n_episodes", "n_action_steps")),
+        ("n_episodes", 1.0, "n_episodes"), ("n_action_steps", 3, "checksum"),
+        ("timeout_steps", 540.0, "timeout_steps"),
+    ])
     def test_bad_result(self, field: str, value: object, error: str) -> None:
         assert _run(self.out, [self.pair]) == 0
         metadata = json.loads(self.result.read_text())
@@ -349,11 +344,13 @@ class TestResume:
             clip.write_bytes(b"" if damage == "empty" else b"invalid")
         self.reject([self.pair], "video", "--record-video")
 
-    @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py"])
-    def test_live_edit(self, file: str) -> None:
+    @mark.parametrize("file", ["test_policy.py", "test_policy/__init__.py",
+                               "data/pot.npz", "simscale/configs/task.yaml"])
+    def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setattr(cli.loader, "__file__", self.out / "loader.py")
         (self.out / "test_policy.py").touch()
         source = self.out / file
-        source.parent.mkdir(exist_ok=True)
+        source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("gain = 1")
         self.job.edit = lambda: source.write_text("gain = 2")
         with raises(ValueError, match="changed"):
@@ -434,27 +431,46 @@ class TestResume:
         self.job.assert_called_once()
         assert not self.result.parent.exists()
 
-    @mark.parametrize("source", ["asset", "checkpoint"])
-    def test_unreadable_directory(self, source: str) -> None:
-        root = self.asset if source == "asset" else self.out / "weights"
-        folder = root / "nested"
-        folder.mkdir(parents=True)
-        (folder / "input").write_bytes(b"original")
+    @mark.parametrize("source", ["asset", "checkpoint", "data", "robot"])
+    @mark.parametrize("during_worker", [False, True])
+    def test_unreadable_directory(
+        self, source: str, during_worker: bool, monkeypatch: MonkeyPatch,
+    ) -> None:
+        configs = self.out / "simscale/configs"
+        configs.mkdir(parents=True)
+        monkeypatch.setattr(loader, "__file__", configs / "loader.py")
+        (self.out / "test_policy.py").touch()
+        root = self.out / "weights"
+        tracked = {
+            "asset": self.asset / "nested/input",
+            "checkpoint": root / "nested/input",
+            "data": self.out / "data/pot.npz",
+            "robot": configs / "robot/yam.yaml",
+        }[source]
+        tracked.parent.mkdir(parents=True)
+        tracked.write_bytes(b"original")
         config = self.out / "policy.json"
         settings = {"checkpoint": str(root)} if source == "checkpoint" else {}
+        self.model_path = settings.get("checkpoint")
         config.write_text(json.dumps(settings))
 
-        def scan(path: str | Path | int) -> object:
-            if not isinstance(path, int) and Path(path) == folder:
-                raise PermissionError(str(folder))
-            return scandir(path)
+        def deny(path: str | Path | int) -> object:
+            if (
+                not isinstance(path, int)
+                and Path(path) == tracked.parent
+                and (not during_worker or self.job.called)
+            ):
+                assert tracked.read_bytes() == b"original"
+                raise PermissionError(str(path))
+            return DEFAULT
 
         with (
-            patch("os.scandir", scan),
-            raises(PermissionError, match="nested"),
+            patch("os.scandir", wraps=scandir, side_effect=deny),
+            patch("os.listdir", wraps=os.listdir, side_effect=deny),
+            raises(PermissionError, match=tracked.parent.name),
         ):
             _run(self.out, [self.pair], f"--policy-config={config}")
-        self.job.assert_not_called()
+        assert self.job.call_count == int(during_worker)
         assert not self.result.exists()
 
     def test_unreadable_instance(self) -> None:

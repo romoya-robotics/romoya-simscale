@@ -486,6 +486,8 @@ The evaluator checks every selected pair before starting workers or changing sav
 
 Before publishing or reusing a result, the evaluator checks the episode count, asset paths, model path, timeout, action count, and checksum. With `--record-video`, each expected episode must have one finalized MP4 with a decodable first frame. If validation fails on a new result, the evaluator leaves the pair incomplete. Fix the cause, then run with `--resume` to retry it.
 
+On resume, the evaluator checks the recordings before it skips a pair. If a saved recording fails validation, restore it or choose a new output root.
+
 Use one launcher per output root. Keep the pair directories on the same filesystem as the root. Before starting each queued worker, the evaluator rechecks the pair directory. A retry keeps the existing `.eval_run_signature`. Missing or empty directories start fresh. The evaluator writes each new signature under the output root and moves it into place atomically.
 
 Each pair's signature covers the paths and contents of all files in its asset directories, including nested files. The evaluator hashes each distinct asset directory once per launch. Before and after each worker runs, it rechecks that pair's file list and metadata. Use a new output root if you add, remove, or edit asset files. Keep all dependencies inside their asset instance directories. Use regular files and directories for local inputs. The evaluator follows links to regular files and rejects links to subdirectories inside asset and checkpoint folders. Write outputs outside input directories.
@@ -498,7 +500,13 @@ Keep the import search path, policy and model code, configuration, task override
 
 The evaluator tracks matching policy files, model files, and package initializers in search order, including packages split with `pkgutil.extend_path`. A change to a matching file can invalidate a run even when another file takes precedence. For ZIP imports, the evaluator records matching members and hashes the entire archive. It also tracks files under `checkpoint` or `model_path`. The path check and each worker start with separate empty bytecode caches and disable automatic bytecode writes.
 
-The evaluator hashes each tracked file once per run. Before and after each worker, it checks module paths, file metadata, and the list of checkpoint files. If a tracked input changes, that queue stops without publishing the affected result. Other workers may finish. Keep outputs outside checkpoint directories.
+The evaluator also tracks `data/*.npz` next to matching policy and model modules and their package initializers. This includes the bundled pot trajectories. Changing any of these files requires a new output root, even if the selected pair uses a different trajectory. For other policy data, use `checkpoint` or `model_path` to identify the file or directory, or choose a new output root when the data changes.
+
+Keep every `.yaml` file under `simscale/configs/` unchanged during evaluation. The launcher checks for file changes before and after each worker, including edits to other tasks. On resume, it compares the resolved task and robot settings.
+
+The launcher must be able to list every directory under `simscale/configs/` and each adjacent `data/` directory it checks. If access fails, the launcher reports the path and stops the affected queue. A policy or model can omit the `data/` directory.
+
+The evaluator hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it checks module paths, file metadata, and the list of checkpoint files. If a tracked input changes, that queue stops without publishing the affected result. Other workers may finish. Keep outputs outside checkpoint directories.
 
 Keep other directories and ZIP archives on the import path unchanged during a run. Python can cache which modules they contain. Use immutable versions for remote models. Use a new output root if you change other imported dependencies or use custom import hooks, `.pkg` files, or code that adds package locations outside the search path. The evaluator cannot verify those inputs.
 

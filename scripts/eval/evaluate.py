@@ -28,6 +28,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
+from simscale.configs import loader
 from simscale.evaluation.assets import discover_asset_selections, task_roles
 from simscale.evaluation.protocol import action_steps, episode_targets, result_checksum, summarize_results
 from simscale.evaluation.video import validate_episode_videos
@@ -93,6 +94,8 @@ def _input_files(args: argparse.Namespace, config: dict[str, Any], roots: tuple[
             specs = [spec for entry in search if (spec := PathFinder.find_spec(part, [entry]))]
             for rank, spec in enumerate(specs):
                 if spec.origin:
+                    if (data := Path(spec.origin).absolute().parent / "data").is_dir():
+                        paths.update((p, []) for p in data.iterdir() if p.name.endswith(".npz") and p not in paths)
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
             search = tuple(loc for spec in specs for loc in spec.submodule_search_locations or ())
@@ -111,7 +114,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=6, files={})
+    settings.update(signature_version=8, files={})
     for path, bindings in files.items():
         with path.open("rb") as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -200,6 +203,14 @@ def main() -> int:
     task_name = args.task.rsplit("-v", 1)[0]
     args.assets_root = args.assets_root or Path("objects")
     args.output_root = args.output_root or Path("results") / task_name
+
+    def yaml_files(root: Path = Path(loader.__file__).parent) -> set[Path]:
+        def fail(error: OSError) -> None:
+            raise error
+
+        return {d / name for d, _, names in root.walk(on_error=fail) for name in names if name.endswith(".yaml")}
+
+    configs = {p: _file_version(p.stat()) for p in yaml_files()}
     roles = dict(args.asset_category) if args.asset_category else task_roles(args.task)
     if args.asset_category and len(roles) != len(args.asset_category):
         parser.error("Pass each task object once")
@@ -253,7 +264,7 @@ def main() -> int:
             print(" ".join(command))
         return 0
 
-    configs = {p: _file_version(p.stat()) for p in (args.policy_config, args.task_overrides) if p}
+    configs.update((p, _file_version(p.stat())) for p in (args.policy_config, args.task_overrides) if p)
     policy_config = json.loads(args.policy_config.read_text()) if args.policy_config else {}
     task_overrides = json.loads(args.task_overrides.read_text()) if args.task_overrides else {}
     if not isinstance(policy_config, dict):
@@ -287,7 +298,7 @@ def main() -> int:
             if asset_files(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
         current = _input_files(args, policy_config, search_path)
-        for path in current.keys() | versions.keys():
+        for path in current.keys() | versions.keys() | yaml_files():
             if current.get(path) != files.get(path) or _file_version(path.stat()) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
 
