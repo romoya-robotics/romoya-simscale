@@ -99,7 +99,12 @@ def write_asset_paths(data_group: h5py.Group, asset_paths: dict[str, str]) -> No
     data_group.attrs[key] = json.dumps(portable, sort_keys=True)
 
 
-def copy_source_metadata(source_file, destination, *, asset_paths=None) -> None:
+def copy_source_metadata(
+    source_file: str | os.PathLike[str],
+    destination: h5py.Group,
+    *,
+    asset_paths: dict[str, str] | None = None,
+) -> None:
     """Carry source metadata into an open output data group using the actual scene assets.
 
     Recorder-owned attributes such as total frames and environment ID keep their

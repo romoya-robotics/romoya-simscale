@@ -1,8 +1,11 @@
 import gc
+import json
+import os
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from importlib import import_module
+from multiprocessing import get_context
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import Mock, patch
@@ -13,7 +16,10 @@ from isaaclab.envs.mdp.recorders import ActionStateRecorderManagerCfg
 from isaaclab.managers import DatasetExportMode
 from isaaclab.utils.datasets import EpisodeData
 
-from simscale.datasets.metadata import quarantine_state_suffix
+from simscale.datasets.metadata import (
+    copy_source_metadata,
+    quarantine_state_suffix,
+)
 from simscale.utils.frame_buffer import DiskFrameBuffer
 from simscale.utils.recorders import (
     LeRobotRecorderManager,
@@ -45,6 +51,52 @@ def _episode(*steps: int, **fields: object) -> EpisodeData:
     episode.seed = 42
     episode.success = True
     return episode
+
+
+def _exit_before_first_episode(path: Path, source: Path) -> None:
+    with h5py.File(path, "w") as file:
+        data = file.create_group("data")
+        data.attrs["total"] = 0
+        copy_source_metadata(source, data, asset_paths={"pot": "pots/example"})
+        os._exit(86)
+
+
+def test_resume_after_exit_before_first_episode(path: Path) -> None:
+    source = path.with_name("source.hdf5")
+    with h5py.File(source, "w") as file:
+        file.create_group("data").attrs["scene"] = "example"
+
+    writer = get_context("spawn").Process(
+        target=_exit_before_first_episode, args=(path, source)
+    )
+    writer.start()
+    writer.join(60)
+    if writer.is_alive():
+        writer.kill()
+        writer.join()
+        pytest.fail("Recorder initialization timed out")
+    assert writer.exitcode == 86
+
+    with h5py.File(path, "r") as file:
+        data = file["data"]
+        assert data.attrs["scene"] == "example"
+        assert json.loads(data.attrs["ASSETS_INSTANCE_PATHS"]) == {
+            "pot": "pots/example"
+        }
+        assert data.attrs["total"] == 0
+    with closing(_open(path, resume=True)) as resumed:
+        assert resumed.demo_count == 0
+        episode = _episode(
+            7,
+            processed_actions=torch.tensor([7]),
+            initial_state={"x": torch.zeros(1)},
+        )
+        resumed.write_episode(episode, StreamWriteMode.LAST)
+    with closing(_open(path, resume=True)) as reopened:
+        assert reopened.demo_count == 1
+    with h5py.File(path, "r") as file:
+        assert file["data/demo_0/actions"][:].tolist() == [7]
+        assert file["data"].attrs["total"] == 1
 
 
 @pytest.mark.parametrize("streamed", [False, True])
