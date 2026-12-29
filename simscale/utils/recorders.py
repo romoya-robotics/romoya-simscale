@@ -75,6 +75,8 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
 
     def create(self, file_path: str, env_name: str = None):
         """Create a new state dataset, or append to a valid one in resume mode."""
+        if self._hdf5_file_stream is not None:
+            raise RuntimeError("HDF5 dataset file stream is already in use")
         normalized_path = file_path if file_path.endswith(".hdf5") else f"{file_path}.hdf5"
         if self._resume and os.path.isfile(normalized_path):
             with h5py.File(normalized_path, "r") as dataset:
