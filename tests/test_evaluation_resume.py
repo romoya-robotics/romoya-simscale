@@ -59,10 +59,11 @@ class TestResume:
             self.job.written(output)
             return Mock(returncode=0)
 
-        def worker_path(*_args: object, **_kwargs: object) -> bytes:
-            return json.dumps(sys.path).encode()
+        def worker_path(command: list[str], **_kwargs: object) -> int:
+            Path(command[-1]).write_bytes(json.dumps(sys.path).encode())
+            return 0
 
-        monkeypatch.setattr(cli.subprocess, "check_output", worker_path)
+        monkeypatch.setattr(cli.subprocess, "check_call", worker_path)
         monkeypatch.setattr(cli.subprocess, "run", finish)
 
     def reject(self, pairs: list[Pair], error: str, *args: str) -> None:
@@ -500,19 +501,30 @@ class TestResume:
         assert summary.read_bytes() == before
 
 
+def test_invalid_worker_path(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    site = tmp_path / "sitecustomize.py"
+    site.write_text("import sys\nsys.path.append(42)")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    out = tmp_path / "out"
+    with raises(ValueError, match=r"Invalid worker search path.*42"):
+        _run(out, [Pair("pair", {"pot": str(tmp_path)})])
+    assert not out.exists()
+
+
 @mark.parametrize("module", [True, False])
 @mark.parametrize(
-    ("ignore_env", "shutdown"),
+    ("ignore_env", "startup"),
     [
         (True, None),
         (False, None),
+        (True, "stale-pyc"),
         (True, '{"event":"shutdown"}'),
         (True, '["log"]'),
         (False, "done"),
     ],
 )
 def test_cli_detects_worker_policy_edit(
-    tmp_path: Path, module: bool, ignore_env: bool, shutdown: str | None
+    tmp_path: Path, module: bool, ignore_env: bool, startup: str | None
 ) -> None:
     launcher = tmp_path / "scripts/eval/evaluate.py"
     launcher.parent.mkdir(parents=True)
@@ -533,9 +545,16 @@ def test_cli_detects_worker_policy_edit(
             f"__path__ = [{str(source / 'simscale')!r}]"
         )
     paths = (directory,) if ignore_env else (tmp_path, source)
-    if shutdown is not None:
-        (paths[0] / "sitecustomize.py").write_text(
-            f"import atexit\natexit.register(print, {shutdown!r})\n"
+    site = paths[0] / "sitecustomize.py"
+    if startup == "stale-pyc":
+        site.write_text(f"import sys\nsys.path.remove({str(directory)!r})")
+        with patch.object(sys, "pycache_prefix", None):
+            mode = pyc.PycInvalidationMode.UNCHECKED_HASH
+            pyc.compile(str(site), doraise=True, invalidation_mode=mode)
+        site.write_text("")
+    elif startup is not None:
+        site.write_text(
+            f"import atexit\natexit.register(print, {startup!r})\n"
         )
     encoding = "utf-16-le" if ignore_env else "utf-8"
     env = dict(
@@ -544,6 +563,7 @@ def test_cli_detects_worker_policy_edit(
         PYTHONIOENCODING=encoding,
     )
     env.pop("PYTHONSAFEPATH", None)
+    env.pop("PYTHONPYCACHEPREFIX", None)
     entry = ["-m", "scripts.eval.evaluate"] if module else [str(launcher)]
     command = [
         sys.executable,

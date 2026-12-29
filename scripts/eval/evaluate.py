@@ -59,14 +59,21 @@ def _directory_files(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
 
 def _worker_search_path(worker: Path) -> tuple[str, ...]:
     """Read the worker interpreter's import roots without the launcher's Python flags."""
-    output = subprocess.check_output(
-        [sys.executable, "-B", "-P", "-c", "import json, sys; print(json.dumps(sys.path))"],
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-    )
+    probe = "import json, sys\nwith open(sys.argv[1], 'x', encoding='utf-8') as f: json.dump(sys.path, f)"
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "paths.json"
+        subprocess.check_call(
+            [sys.executable, "-B", "-P", "-c", probe, str(output)],
+            env={**os.environ, "PYTHONPYCACHEPREFIX": directory},
+            stdout=subprocess.DEVNULL,
+        )
+        paths = json.loads(output.read_bytes())
+    if not isinstance(paths, list) or not paths or not all(isinstance(path, str) for path in paths):
+        raise ValueError(f"Invalid worker search path: {paths!r}")
     roots = [str(worker.parents[2])]
     if not os.environ.get("PYTHONSAFEPATH"):
         roots.append(str(worker.parent))
-    roots.extend(json.loads(output.splitlines()[-1]))
+    roots.extend(paths)
     return tuple(dict.fromkeys(roots))
 
 
@@ -104,7 +111,7 @@ def _run_signature(args: argparse.Namespace, files: InputFiles, policy_config: d
     task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
     settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
-    settings.update(signature_version=5, files={})
+    settings.update(signature_version=6, files={})
     for path, bindings in files.items():
         with path.open("rb") as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
