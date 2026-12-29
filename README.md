@@ -391,18 +391,20 @@ The recorder checks the numbered PNGs again before deferred encoding. Before it 
 
 Cleanup removes the entire image folder for each validated camera and episode, including any extra files in that folder. Keep backups outside the dataset. Cleanup leaves other camera and episode folders alone. Empty parent folders can remain.
 
+If finalization stops abruptly, extra MP4 or Parquet files and directories under `images/` or `.resume_quarantine/` can retain a `.pending-cleanup` suffix. For long or colliding names, the recorder replaces the final character with `_` instead. After the writer stops, inspect these names and restore them without overwriting existing files before retrying.
+
 Resume checks saved videos when it opens the dataset. Replay skips cleanup for episodes whose source folders are already gone. Finalization checks every video again and writes the verified recording rate to the camera metadata. A short clip can have a different nominal rate in `ffprobe` because its timestamps round to whole ticks. If remuxing also changed the average rate, restore the original MP4 or rebuild it from the PNGs.
 
 Fix any file access, disk space or decoder problems before retrying. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. Use a new output folder for other replay modes.
 
 For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. If `meta/info.json` reports zero episodes, a missing `meta/episodes.jsonl` is normal. You can resume in that case.
 
-- **No episode entry.** Fix the recording problem and restart with `--resume` to generate a replacement trial. PNGs alone cannot restore the trial.
+- **No episode entry.** If `meta/info.json` has the same episode count as `meta/episodes.jsonl`, fix the recording problem and restart with `--resume` to generate a replacement trial. PNGs alone cannot restore the trial. If the counts disagree, preserve the output and start a new run in another folder.
 - **Saved episode.** Retry with `--resume`. The recorder reuses valid videos. It checks every PNG needed to rebuild missing, damaged, or incompatible videos before moving any affected MP4 to `.resume_quarantine/`.
 
 When you restore a video, check that it belongs to the same camera, episode and run. The recorder cannot distinguish different footage with matching dimensions, format and timing. It may reuse a misplaced MP4 and delete the original PNGs. Keep a backup until you verify playback.
 
-If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset and retry with `--resume`. Keep that copy until you verify the rebuilt video.
+If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset. Retry generation with `--resume`. For replay, `--resume` works only with batched state-render-only replay. Keep the MP4 copy until you verify the rebuilt video.
 
 If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original compatible video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
 

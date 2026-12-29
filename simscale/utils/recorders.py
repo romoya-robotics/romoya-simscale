@@ -1631,10 +1631,22 @@ class LeRobotRecorderManager:
             for key in meta.video_keys:
                 path = self.dataset.root / meta.get_video_file_path(0, key)
                 meta.features[key]["info"] = get_video_info(path) | {"video.fps": float(self.dataset.fps)}
-            self.dataset.consolidate(
-                run_compute_stats=run_compute_stats,
-                keep_image_files=True,
-            )
+            with ExitStack() as rollback:
+                for folder in ("images", ".resume_quarantine"):
+                    folder_path = self.dataset.root / folder
+                    for pattern in ("*.mp4", "*.parquet"):
+                        matches = sorted(
+                            folder_path.rglob(pattern), key=lambda path: len(path.parts), reverse=True
+                        )
+                        for path in matches:
+                            hidden = path.with_name(f"{path.name}.pending-cleanup")
+                            if len(os.fsencode(hidden.name)) > os.pathconf(path.parent, "PC_NAME_MAX") or hidden.exists():
+                                hidden = path.with_name(f"{path.name[:-1]}_")
+                            if hidden.exists():
+                                raise FileExistsError(f"Cannot stage camera extra {path}: {hidden} exists")
+                            path.rename(hidden)
+                            rollback.callback(hidden.rename, path)
+                self.dataset.consolidate(run_compute_stats=run_compute_stats, keep_image_files=True)
         for episode in meta.episodes:
             self._remove_episode_images(int(episode["episode_index"]))
         print(f"[LeRobotRecorder] Dataset consolidated: {self._episode_count} episodes")

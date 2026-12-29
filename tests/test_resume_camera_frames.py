@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -13,6 +14,7 @@ from simscale.utils.video_tools import find_working_video_tools
 
 INVALID_PNG_FORMATS = ("gray", "rgba", "rgb48be", "pal8")
 BAD_IMAGES = ("payload", "size", *INVALID_PNG_FORMATS)
+LONG_EXTRA = "a" * 236 + ".mp4"
 SOURCES = ("truncated", "gap", "extra", "none", "missing", *BAD_IMAGES)
 ENC = {"gray": "jpeg2000", "codec": "jpeg2000", "gbrp": "libx264rgb"}
 BAD_VIDEOS = {
@@ -191,7 +193,8 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
             _write_media(root / REAR_VIDEO, length, damage)
         recorder.consolidate(run_compute_stats=True)
     if error is not None:
-        error.match(CLEANUP_ERRORS[damage])
+        detail = str(error.value).replace(str(tmp_path), "")
+        assert re.search(CLEANUP_ERRORS[damage], detail)
     removed = valid or mode == "after_cleanup"
     assert len(list(root.rglob("*.png"))) == (0 if removed else 2 * n)
     info_path = root / "meta/info.json"
@@ -278,3 +281,53 @@ def test_recheck_sources_before_encoding(tmp_path: Path, damage: str) -> None:
             recorder.consolidate(run_compute_stats=True)
     assert len(list(root.rglob("*.png"))) == 4
     assert not list(root.rglob("*.mp4"))
+
+
+@pytest.mark.parametrize(
+    "extra_name", ["preview.mp4", "sidecar.parquet", LONG_EXTRA]
+)
+@pytest.mark.parametrize("extra_kind", ["file", "directory"])
+@pytest.mark.parametrize(
+    "extra_dir", [REAR_IMAGES, "images/other", "images/other/episode_000001"]
+)
+def test_cleanup_extra_camera_files(
+    tmp_path: Path, extra_name: str, extra_dir: str, extra_kind: str
+) -> None:
+    root = _saved_root(tmp_path)
+    extra = root / extra_dir / extra_name
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    if extra_kind == "directory":
+        extra.mkdir()
+        (extra / "sentinel").write_bytes(b"extra")
+    else:
+        extra.write_bytes(b"extra")
+
+    with closing(_recorder(root, resume=True)) as recorder:
+        recorder.consolidate(run_compute_stats=True)
+
+    if extra_dir.endswith("episode_000001"):
+        extra = (
+            root / ".resume_quarantine/images/other"
+            / "episode_000001.interrupted" / extra_name
+        )
+    assert extra.exists() == (extra_dir != REAR_IMAGES)
+    assert not list(root.rglob("*.png"))
+    for video_path in (root / REAR_VIDEO, root / FRONT_VIDEO):
+        with av.open(str(video_path)) as video:
+            assert len(list(video.decode(video=0))) == 2
+
+
+def test_consolidate_rejects_extra_live_video(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    extra = root / "videos/chunk-000/other/preview.mp4"
+    extra.parent.mkdir(parents=True)
+    extra.write_bytes(b"extra")
+
+    with (
+        closing(_recorder(root, resume=True)) as recorder,
+        pytest.raises(AssertionError),
+    ):
+        recorder.consolidate(run_compute_stats=True)
+
+    assert extra.read_bytes() == b"extra"
+    assert len(list(root.rglob("*.png"))) == 4
