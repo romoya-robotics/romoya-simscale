@@ -254,6 +254,42 @@ def test_interrupted_quarantine_resumes(path: Path, stop_after: int) -> None:
         assert archived["demo_3.state_only.1/actions"][:].tolist() == [3, 3]
 
 
+def test_duplicate_create_preserves_active_stream(path: Path) -> None:
+    with closing(_open(path, resume=True)) as handler:
+        flushed = Event()
+        flush = handler.flush
+
+        def signal_flush() -> None:
+            flush()
+            flushed.set()
+
+        with patch.object(handler, "flush", signal_flush):
+            handler.write_episode(_episode(1), StreamWriteMode.APPEND)
+            assert flushed.wait(10)
+        with pytest.raises(RuntimeError, match="already in use"):
+            handler.create(str(path))
+        handler.write_episode(_episode(2), StreamWriteMode.LAST)
+
+    with h5py.File(path, "r") as file:
+        assert file["data"].attrs["total"] == 2
+        assert file["data/demo_0/actions"][:].tolist() == [1, 2]
+        assert "_resume_quarantine" not in file
+
+
+def test_duplicate_create_leaves_other_file_untouched(path: Path) -> None:
+    with closing(_open(path)) as writer:
+        writer.write_episode(_episode(1), StreamWriteMode.APPEND)
+    original = path.read_bytes()
+
+    with (
+        closing(_open(path.with_name("active.hdf5"), resume=True)) as handler,
+        pytest.raises(RuntimeError, match="already in use"),
+    ):
+        handler.create(str(path))
+
+    assert path.read_bytes() == original
+
+
 def test_interrupted_stream_repair_keeps_original(
     path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
