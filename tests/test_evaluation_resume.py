@@ -2,13 +2,16 @@ import io
 import json
 import os
 import py_compile as pyc
+import shlex
 import sys
+from argparse import ArgumentParser
 from contextlib import nullcontext
 from itertools import product
 from mmap import mmap
 from os import scandir, stat_result, utime
 from pathlib import Path
-from subprocess import check_call
+from shutil import copyfile
+from subprocess import check_call, run
 from threading import Barrier
 from unittest.mock import DEFAULT, Mock, patch
 from zipfile import ZipFile
@@ -21,6 +24,8 @@ from simscale.evaluation.assets import AssetSelection as Pair
 from simscale.evaluation.protocol import Episode, Evaluation, result_checksum
 from simscale.evaluation.video import EpisodeVideoRecorder as Recorder
 
+ROOT = Path(cli.__file__).resolve().parents[2]
+WORKER = ROOT / "simscale/evaluation/worker.py"
 UUID = "12345678-abcd-1234-abcd-123456789abc"
 DURATIONS = (np.timedelta64(2, "ns"), np.timedelta64(2, "s"))
 EXTEND = "import pkgutil\n__path__ = pkgutil.extend_path(__path__, __name__)"
@@ -30,7 +35,8 @@ def _run(root: Path, pairs: list[Pair], *args: str) -> int:
     argv = ["evaluate", "--task=PutPotOnCooktop-v0", "--policy=test_policy:p"]
     argv += ["--episodes=1", "--num-envs=1", "--seed=17", "--devices=cpu"]
     find = patch.object(cli, "discover_asset_selections", return_value=pairs)
-    with patch("sys.argv", [*argv, f"--output-root={root}", *args]), find:
+    env = patch.dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    with patch("sys.argv", [*argv, f"--output-root={root}", *args]), find, env:
         return cli.main()
 
 
@@ -38,6 +44,7 @@ class TestResume:
     @fixture(autouse=True)
     def setup(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
         self.out = tmp_path
+        (tmp_path / "test_policy.py").touch()
         self.asset = tmp_path / "assets/objects/pots/pot"
         self.asset.mkdir(parents=True)
         other = tmp_path / "assets/other"
@@ -80,6 +87,56 @@ class TestResume:
             _run(self.out, pairs, "--resume", *args)
         self.job.assert_not_called()
         assert snapshot() == before
+
+    @mark.parametrize(("option", "value"), [
+        ("--task-description", "-x"),
+        ("--task-description", "--"),
+        ("--task-description", "--task-overrides"),
+        ("--task-description", "--policy-config"),
+        ("--task-description", "--output"),
+        ("--task-description", "--help"),
+        ("--task-description", "left"),
+        ("--task-description", ""),
+        ("--task-description", "move -x = 5"),
+        ("--hdris-path", "-lights"),
+        ("--materials-path", "--materials"),
+    ])
+    def test_worker_text(
+        self, option: str, value: str, capsys: CaptureFixture[str],
+    ) -> None:
+        settings = self.out / "settings.json"
+        settings.write_text("{}")
+        flags = (
+            f"{option}={value}",
+            f"--task-overrides={settings}", f"--policy-config={settings}",
+        )
+        parser = ArgumentParser(allow_abbrev=False)
+        parser.add_argument(option, dest="value", required=True)
+        assert _run(self.out, [self.pair], *flags, "--dry-run") == 0
+        preview = shlex.split(capsys.readouterr().out.splitlines()[-1])
+        assert _run(self.out, [self.pair], *flags) == 0
+        for command in (self.job.call_args.args[0], preview):
+            args, _ = parser.parse_known_args(command[2:])
+            assert args.value == value
+
+    def test_worker_paths(
+        self, monkeypatch: MonkeyPatch, capsys: CaptureFixture[str],
+    ) -> None:
+        monkeypatch.chdir(self.out)
+        settings = Path("--task-overrides")
+        settings.write_text("{}")
+        flags = (f"--policy-config={settings}", "--record-video", "--dry-run")
+        assert _run(Path("-runs"), [self.pair], *flags) == 0
+        preview = shlex.split(capsys.readouterr().out.splitlines()[-1])
+        parser = ArgumentParser(allow_abbrev=False)
+        parser.add_argument("--policy-config", type=Path)
+        parser.add_argument("--output", type=Path)
+        parser.add_argument("--record-video-dir", type=Path)
+        args, _ = parser.parse_known_args(preview[2:])
+        pair = self.out / "-runs" / self.pair.name
+        assert args.policy_config.samefile(settings)
+        assert args.output.absolute() == pair / "eval_metadata.json"
+        assert args.record_video_dir.absolute() == pair / "videos"
 
     @mark.parametrize("flag", ["--policy-config", "--task-overrides"])
     def test_config_swap(self, flag: str) -> None:
@@ -147,6 +204,10 @@ class TestResume:
 
     def test_task_order(self) -> None:
         settings = {"sim": {"dt": 0.01, "decimation": 4}}
+        settings["rendering"] = {
+            "render_width": 320, "render_height": 240,
+            "image_downsample_factor": 1,
+        }
         with patch.object(cli, "get_task_config", return_value=settings):
             assert _run(self.out, [self.pair]) == 0
             settings["sim"] = dict(reversed(settings["sim"].items()))
@@ -181,6 +242,10 @@ class TestResume:
         with scan, raises(PermissionError, match="pack"):
             _run(self.out, [self.pair], f"--policy-config={config}")
         self.job.assert_not_called()
+        (root / "latest").symlink_to(self.asset)
+        self.reject([self.pair], "latest", f"--policy-config={config}")
+        config.write_text(json.dumps({key: 123}))
+        self.reject([self.pair], "123", f"--policy-config={config}")
 
     def test_regular_configs(self) -> None:
         policy = self.out / "policy.json"
@@ -334,7 +399,8 @@ class TestResume:
             else:
                 assert _run(self.out, [self.other]) == 0
                 fresh = Pair("fresh", self.pair.assets)
-                self.reject([fresh, self.pair, self.other], "does not match")
+                pairs = [fresh, self.pair, self.other]
+                self.reject(pairs, "does not match.*other/eval_metadata.json")
 
     @mark.parametrize("key", ["checkpoint", "model_path", "dir", "split"])
     def test_policy_config(self, key: str) -> None:
@@ -384,6 +450,131 @@ class TestResume:
                     assert _run(self.out, [self.pair]) == 0
                     sys.path.insert(0, str(archive / "alt"))
                 self.reject([self.pair], "settings")
+
+    @mark.parametrize("option", [
+        "--episodes=0", "--num-envs=-1", "--timeout-steps=0",
+        "--observations=rgb,", "--observations= ",
+        "--observations=rgb, ,depth",
+        "--seed=-1", "--seed=4294967296", "--observations=rgb,proprioceptoin",
+        "--camera-width=0", "--camera-height=0", "--image-downsample-factor=0",
+    ])
+    @mark.parametrize("flags", [(), ("--dry-run",)])
+    def test_invalid_rollout(
+        self, option: str, flags: tuple[str, ...], capsys: CaptureFixture[str],
+    ) -> None:
+        with raises(SystemExit) as error:
+            _run(self.out, [self.pair], option, *flags)
+        assert error.value.code == 2
+        assert option.partition("=")[0] in capsys.readouterr().err
+        self.job.assert_not_called()
+        assert not self.result.parent.exists()
+
+    def test_rgb_resolution(self) -> None:
+        path = self.out / "task.json"
+        path.write_text('{"rendering":{"render_width":321}}')
+        args = (f"--task-overrides={path}", "--image-downsample-factor=2")
+        self.reject([self.pair], "321.*divisible", *args)
+        retry = (*args, "--camera-width=320", "--resume")
+        assert _run(self.out, [self.pair], *retry) == 0
+
+    @mark.parametrize(("key", "value"), [
+        ("render_width", True), ("render_height", 240.0),
+        ("image_downsample_factor", "2"),
+    ])
+    def test_camera_setting_types(self, key: str, value: object) -> None:
+        path = self.out / "task.json"
+        path.write_text(json.dumps({"rendering": {key: value}}))
+        self.reject([self.pair], key, f"--task-overrides={path}")
+
+    @mark.parametrize(("options", "error"), [
+        (("--image-downsample-factor=16",), "20x15"),
+        (("--camera-width=322", "--image-downsample-factor=2"), "161x120"),
+        (("--video-camera=missing_camera_rgb",), "missing_camera_rgb"),
+        (("--video-camera=top_camera_depth",), "top_camera_depth"),
+    ])
+    def test_recording_preflight(
+        self, options: tuple[str, ...], error: str,
+    ) -> None:
+        self.reject([self.pair], error, "--record-video", *options)
+        assert _run(self.out, [self.pair], "--resume", *options) == 0
+
+    @mark.parametrize("safe", [True, False])
+    def test_local_policy(self, safe: bool, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setenv("PYTHONSAFEPATH", "1" if safe else "")
+        monkeypatch.setattr(cli, "__file__", self.out / "scripts/eval/run.py")
+        policy = self.out / "simscale/evaluation/test_policy.py"
+        policy.parent.mkdir(parents=True)
+        copyfile(WORKER, policy.with_name("worker.py"))
+        policy.write_text("gain = 1")
+        assert _run(self.out, [self.pair]) == 0
+        policy.write_text("gain = 2")
+        if safe:
+            assert _run(self.out, [self.pair], "--resume") == 0
+            self.job.assert_called_once()
+        else:
+            self.reject([self.pair], "settings or inputs")
+
+    @mark.parametrize("spec", ["", "os", "os:", ":p", "os:p:x", "os: ",
+                               "missing.module:p"])
+    def test_invalid_policy(self, spec: str) -> None:
+        error = "missing.module" if "missing" in spec else "MODULE:FACTORY"
+        self.reject([self.pair], error, f"--policy={spec}")
+
+    @mark.parametrize("model", [None, 3, "", ":C", "os:", "os:a:b", "os: "])
+    def test_invalid_yam_model(self, model: object) -> None:
+        cfg = self.out / "policy.json"
+        cfg.write_text(json.dumps({} if model is None else {"model": model}))
+        yam = "--policy=simscale.evaluation.yam_policy_wrapper:create_policy"
+        self.reject([self.pair], "MODULE:CLASS", yam, f"--policy-config={cfg}")
+
+    @mark.parametrize("init,visible", [
+        (EXTEND.replace("__path__ =", "__path__[:] ="), True),
+        ("from pkgutil import extend_path\n__path__ = list(__path__)", False),
+        ("", False), ('"""__path__ documentation."""', False), (EXTEND, True),
+        ("from pkgutil import extend_path\nif False: __path__ = "
+         "extend_path(__path__, __name__)", False),
+        ("def paths():\n    from pkgutil import extend_path\n    return "
+         "extend_path(__path__, __name__)\n__path__ = paths()", True),
+    ])
+    @mark.parametrize("bytecode", [False, True])
+    def test_package(self, init: str, visible: bool, bytecode: bool) -> None:
+        sys.path.append(str(self.out / "back"))
+        for root in (self.out, self.out / "back"):
+            (root / "team").mkdir(parents=True)
+            (root / "team/__init__.py").write_text(init)
+        (self.out / "back/team/policy.py").write_text("raise AssertionError")
+        if bytecode:
+            src = self.out / "team/__init__.py"
+            pyc.compile(str(src), str(src.with_suffix(".pyc")), doraise=True)
+            src.unlink()
+        policy = "--policy=team.policy:p"
+        if visible:
+            assert _run(self.out, [self.pair], policy) == 0
+        else:
+            self.reject([self.pair], "team.policy", policy)
+
+    @mark.parametrize("model", ["local://pot/v1", "vendor:revision"])
+    def test_custom_model_id(self, model: str) -> None:
+        config = self.out / "policy.json"
+        config.write_text(json.dumps({"model": model}))
+        flag = f"--policy-config={config}"
+        assert _run(self.out, [self.pair], flag) == 0
+        config.write_text(json.dumps({"model": "changed"}))
+        self.reject([self.pair], "settings", flag)
+
+    def test_balance_pending_pairs(self, capsys: CaptureFixture[str]) -> None:
+        pairs = [Pair(f"pair{i}", self.pair.assets) for i in range(8)]
+        assert _run(self.out, pairs[::2], "--devices=0") == 0
+        self.job.reset_mock()
+        flags = ("--devices=4,7", "--resume")
+        assert _run(self.out, pairs, *flags, "--dry-run") == 0
+        preview = capsys.readouterr().out
+        assert "pair1" in preview and "device=7" not in preview
+        self.job.assert_not_called()
+        assert _run(self.out, pairs, *flags) == 0
+        envs = [call.kwargs["env"] for call in self.job.call_args_list]
+        devices = [e["CUDA_VISIBLE_DEVICES"] for e in envs]
+        assert sorted(devices) == ["4", "4", "7", "7"]
 
     @mark.parametrize("field,wrong", [
         ("n_episodes", 2), ("timeout_steps", 1), ("success_rate", 0.5),
@@ -461,6 +652,9 @@ class TestResume:
     def test_live_edit(self, file: str, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
         monkeypatch.setattr(cli, "__file__", self.out / "scripts/eval/run.py")
+        worker = self.out / "simscale/evaluation/worker.py"
+        worker.parent.mkdir(parents=True)
+        copyfile(WORKER, worker)
         configs = self.out / "simscale/configs"
         configs.mkdir(parents=True)
         monkeypatch.setattr(cli.loader, "__file__", configs / "loader.py")
@@ -896,3 +1090,88 @@ def test_mixed_usd_formats(tmp_path: Path, pairing: str) -> None:
         else [f"pot_{i}__cooktop_{j}" for i, j in product(range(3), repeat=2)]
     )
     assert [pair.name for pair in pairs] == expected
+
+
+@mark.parametrize("module", [True, False])
+@mark.parametrize("ignore_env,startup", [
+    (False, None), (False, "done"), (True, None),
+    (True, "stale-pyc"), (True, "safe-path"), (True, "worker-script"),
+    (True, "device"), (True, "args"), (True, "invalid-path"),
+    (True, '{"event":"shutdown"}'), (True, '["log"]'),
+])
+def test_cli_detects_worker_policy_edit(
+    tmp_path: Path, module: bool, ignore_env: bool, startup: str | None
+) -> None:
+    launcher = tmp_path / "scripts/eval/evaluate.py"
+    launcher.parent.mkdir(parents=True)
+    copyfile(cli.__file__, launcher)
+    worker = tmp_path / "simscale/evaluation/worker.py"
+    worker.parent.mkdir(parents=True)
+    copyfile(WORKER, worker)
+    directory = tmp_path / "policies" if ignore_env else worker.parent
+    directory.mkdir(exist_ok=True)
+    policy = directory / "local_policy.py"
+    asset = tmp_path / "objects/Pot/001"
+    asset.mkdir(parents=True)
+    (asset / "asset_size.json").write_text("{}")
+    (asset / "001.usd").touch()
+    (tmp_path / "simscale/__init__.py").write_text(
+        f"import sys\n__path__ = [{str(ROOT / 'simscale')!r}]\n"
+        f"if sys.argv[0] == {str(worker)!r}:\n"
+        "    import local_policy\n    raise SystemExit(1)\n"
+    )
+    condition = {
+        "args": "'PutPotOnCooktop-v0' in sys.argv and sys.argv[-1] == 'cpu'"
+                " and '--asset' in sys.argv and not os.path.samefile("
+                "sys.argv[sys.argv.index('--asset') + 1].split('=', 1)[1],"
+                " 'objects/Pot/001')",
+        "safe-path": "not sys.flags.safe_path",
+        "worker-script": "sys.argv[0].endswith('worker.py')",
+        "device": "os.environ.get('CUDA_VISIBLE_DEVICES') == '4'",
+    }.get(startup or "")
+    startup_dir = tmp_path if condition else directory
+    paths = (startup_dir,) if ignore_env else (tmp_path, ROOT)
+    site = paths[0] / "sitecustomize.py"
+    if condition:
+        site.write_text(f"import os, sys\nif {condition}:\n"
+                        f"    sys.path.append({str(directory)!r})\n")
+    elif startup == "invalid-path":
+        site.write_text("import sys\nsys.path.append(42)")
+    elif startup == "stale-pyc":
+        site.write_text(f"import sys\nsys.path.remove({str(directory)!r})")
+        with patch.object(sys, "pycache_prefix", None):
+            mode = pyc.PycInvalidationMode.UNCHECKED_HASH
+            pyc.compile(str(site), doraise=True, invalidation_mode=mode)
+        site.write_text("")
+    elif startup is not None:
+        site.write_text(f"import atexit\natexit.register(print, {startup!r})")
+    encoding = "utf-16-le" if ignore_env else "utf-8"
+    env = dict(os.environ, PYTHONIOENCODING=encoding)
+    env["PYTHONPATH"] = os.pathsep.join(map(str, paths))
+    for k in ("CUDA_VISIBLE_DEVICES", "PYTHONSAFEPATH", "PYTHONPYCACHEPREFIX"):
+        env.pop(k, None)
+    entry = ["-m", "scripts.eval.evaluate"] if module else [str(launcher)]
+    device = "4" if startup == "device" else "cpu"
+    command = [
+        sys.executable, *(["-E"] if ignore_env else []), *entry,
+        "--task=PutPotOnCooktop-v0", "--policy=local_policy:create",
+        "--asset-category=pot=Pot", "--seed=17", f"--devices={device}",
+        "--output-root=out", "--resume",
+    ]
+    errors = (f"failed on {device}", "different run settings")
+    for gain, message in enumerate(errors, start=1):
+        policy.write_text(f"print('loaded gain {gain}')")
+        if device == "4" and gain == 1:
+            mixed = [*command, "--devices=4,5"]
+            check = run(mixed, cwd=tmp_path, env=env, capture_output=True)
+            assert check.returncode != 0 and b"devices" in check.stderr
+            assert not (tmp_path / "out").exists()
+        result = run(command, cwd=tmp_path, env=env, capture_output=True)
+        assert result.returncode != 0
+        if startup == "invalid-path":
+            assert b"ValueError: Invalid worker search path" in result.stderr
+            assert b"42" in result.stderr and not (tmp_path / "out").exists()
+            return
+        assert message in result.stderr.decode()
+        log = tmp_path / "out/001/worker.log"
+        assert "loaded gain 1" in log.read_text(encoding=encoding)

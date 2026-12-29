@@ -4,16 +4,34 @@ from __future__ import annotations
 
 import argparse
 import importlib
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import random
 import sys
 import time
 import traceback
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+if __name__ == "__main__" and (report := sys._xoptions.get("simscale_report_path")):
+    paths = sys.path.copy()
+    origins = []
+    for name in json.loads(sys._xoptions["simscale_modules"]):
+        try:
+            spec = find_spec(name)
+        except ModuleNotFoundError as exc:
+            if not exc.name or not (name + ".").startswith(exc.name + "."):
+                raise
+            spec = None
+        origins.append(spec.origin if spec else None)
+    with Path(report).open("x", encoding="utf-8") as output:
+        json.dump([paths, origins], output)
+    raise SystemExit(0)
+
 from simscale.envs.launcher import add_simulation_args, launch_app
+from simscale.evaluation.arguments import parse_rollout_args
 from simscale.evaluation.files import read_text
 from simscale.rendering.settings import add_camera_resolution_args
 
@@ -67,15 +85,10 @@ def main() -> int:
     parser.add_argument("--use-unseen-materials", action="store_true")
     add_camera_resolution_args(parser)
     add_simulation_args(parser)
-    args = parser.parse_args()
-    if min(args.episodes, args.num_envs, args.timeout_steps) <= 0:
-        parser.error("--episodes, --num-envs and --timeout-steps must be positive")
+    args, modalities = parse_rollout_args(parser, worker=True)
     assets = dict(args.asset)
     if len(assets) != len(args.asset):
         parser.error("Pass each asset role exactly once")
-    modalities = [part.strip() for part in args.observations.split(",")]
-    if not modalities or any(not part for part in modalities):
-        parser.error("--observations requires one or more modalities")
     if args.record_video_dir and "rgb" not in modalities:
         parser.error("--record-video-dir requires rgb observations")
     args.enable_cameras |= any(m in {"rgb", "depth", "background_mask"} for m in modalities)
@@ -94,10 +107,11 @@ def main() -> int:
         import numpy as np
         import torch
 
-        from simscale.evaluation.protocol import episode_targets, evaluate
+        from simscale.evaluation.protocol import action_steps, episode_targets, evaluate
         from simscale.evaluation.observations import downsample_policy_rgb
         from simscale.utils.task_creation import create_task_environment
 
+        configured_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
         random.seed(args.seed)
         np.random.seed(args.seed)
         torch.manual_seed(args.seed)
@@ -124,6 +138,11 @@ def main() -> int:
         recorder = None
         try:
             policy = _factory(args.policy)(env=env, assets=assets.copy(), config=policy_config.copy())
+
+            def policy_steps(expected: int | None) -> int:
+                return action_steps(getattr(policy, "n_action_steps", configured_steps or 1), expected=expected)
+
+            steps = policy_steps(configured_steps)
             act = policy.act if hasattr(policy, "act") else policy
             if not callable(act):
                 raise TypeError("Policy factory must return a callable or an object with act(observations)")
@@ -136,7 +155,7 @@ def main() -> int:
                     max_episodes_per_slot=episode_targets(args.episodes, args.num_envs),
                 )
 
-            def act_and_record(observations):
+            def act_and_record(observations: Any) -> Any:
                 observations = downsample_policy_rgb(
                     observations, int(env.cfg._image_downsample_factor))
                 if recorder is not None:
@@ -144,7 +163,9 @@ def main() -> int:
                 if args.task_description is not None:
                     observations = {**observations, "task_description": args.task_description}
                 with torch.no_grad():
-                    return act(observations)
+                    actions = act(observations)
+                policy_steps(steps)
+                return actions
 
             def finished(episode):
                 if recorder is not None:
@@ -155,9 +176,10 @@ def main() -> int:
                 print(f"[evaluation] slot={episode.environment} episode={episode.local_index} "
                       f"success={int(episode.success)} steps={episode.action_calls}", flush=True)
 
-            def reset_slot(slot):
+            def reset_slot(slot: int) -> None:
                 if hasattr(policy, "on_episode_end"):
                     policy.on_episode_end(slot)
+                    policy_steps(steps)
 
             started = time.monotonic()
             result = evaluate(env, act_and_record, episodes=args.episodes,
@@ -168,10 +190,9 @@ def main() -> int:
             model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
             if model_path is not None and not isinstance(model_path, str):
                 raise TypeError("model_path or checkpoint in policy config must be a string")
-            n_action_steps = getattr(policy, "n_action_steps", policy_config.get("n_action_steps", 1))
             result.save(
                 args.output, assets_instance_paths=assets, model_path=model_path,
-                timeout_steps=args.timeout_steps, n_action_steps=n_action_steps,
+                timeout_steps=args.timeout_steps, n_action_steps=policy_steps(steps),
             )
             print(f"[evaluation] {len(result.episodes)} episodes; success={result.success_rate:.3f}; "
                   f"elapsed={elapsed:.1f}s; output={args.output}", flush=True)

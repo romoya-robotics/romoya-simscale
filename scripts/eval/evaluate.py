@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 from shutil import copyfileobj
 from stat import S_ISREG
 import subprocess
@@ -36,12 +37,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from simscale.configs import get_task_config
 from simscale.configs import loader
+from simscale.evaluation.arguments import parse_rollout_args
 from simscale.evaluation.assets import discover_asset_selections, task_roles
 from simscale.evaluation.files import check_file, read_text, regular_opener, write_text
-from simscale.evaluation.protocol import episode_targets, result_checksum, summarize_results
-from simscale.evaluation.video import validate_episode_videos
-from simscale.robot.spec import get_robot
+from simscale.evaluation.protocol import action_steps, episode_targets, result_checksum, summarize_results
+from simscale.evaluation.video import validate_episode_videos, validate_video_dimensions
+from simscale.robot.spec import RobotSpec, get_robot
 
+type WorkerImports = tuple[tuple[str, ...], tuple[str, ...]]
 type Versions = dict[Path, tuple[int, ...]]
 type InputFiles = dict[Path, list[tuple[str, str]]]
 _file_version = attrgetter("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
@@ -72,14 +75,50 @@ def _scan_tree(root: Path) -> tuple[Versions, Versions]:
     return files, directories
 
 
+def _worker_option(flag: str, value: str | Path | int) -> list[str]:
+    """Bind option-like text while keeping staged paths replaceable by flag."""
+    text = str(value)
+    if not text.startswith("-"):
+        return [flag, text]
+    if isinstance(value, Path):
+        return [flag, str(value.absolute())]
+    return [f"{flag}={text}"]
+
+
+def _prepare_worker(command: list[str], device: str, directory: str, snapshots: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    command = command.copy()
+    for flag, contents in snapshots.items():
+        snapshot = Path(directory) / f"{flag[2:]}.json"
+        snapshot.write_text(contents)
+        command[command.index(flag) + 1] = str(snapshot)
+    environment = dict(os.environ, PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
+    if device != "cpu":
+        environment["CUDA_VISIBLE_DEVICES"] = device
+    return command, environment
+
+
+def _worker_imports(command: list[str], device: str, modules: list[str], snapshots: dict[str, str]) -> WorkerImports:
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "paths.json"
+        command, environment = _prepare_worker(command, device, directory, snapshots)
+        subprocess.check_call(
+            [command[0], "-X", f"simscale_report_path={output}", "-X", f"simscale_modules={json.dumps(modules)}", *command[1:]],
+            env=environment,
+            stdout=subprocess.DEVNULL,
+        )
+        paths, origins = json.loads(output.read_bytes())
+    if not isinstance(paths, list) or not paths or not all(isinstance(path, str) for path in paths):
+        raise ValueError(f"Invalid worker search path: {paths!r}")
+    for name, origin in zip(modules, origins, strict=True):
+        if not origin:
+            raise ValueError(f"Cannot resolve module {name!r} for --devices entry {device}")
+    return tuple(paths), tuple(origins)
+
+
 def _input_files(
-    args: argparse.Namespace, config: dict[str, Any], worker: Path, checkpoints: set[Path],
+    args: argparse.Namespace, config: dict[str, Any], imports: WorkerImports, checkpoints: set[Path],
 ) -> tuple[InputFiles, Versions]:
-    roots = sys.path.copy()
-    if __name__ == "__main__" and not sys.flags.safe_path:
-        roots.pop(1)
-    if not os.environ.get("PYTHONSAFEPATH"):
-        roots.insert(1, str(worker.parent))
+    roots, origins = imports
     paths: InputFiles = {}
     versions: Versions = {}
     for root in checkpoints:
@@ -101,6 +140,8 @@ def _input_files(
                     path = Path(getattr(spec.loader, "archive", spec.origin))
                     paths.setdefault(path.absolute(), []).append((f"{module}:{rank}" if rank else module, spec.origin))
             search = [loc for spec in specs for loc in spec.submodule_search_locations or ()]
+    if missing := set(origins) - {origin for bindings in paths.values() for _, origin in bindings}:
+        raise ValueError(f"Worker modules outside tracked search path: {missing}")
     for path in paths:
         info = path.stat()
         if not S_ISREG(info.st_mode):
@@ -109,8 +150,30 @@ def _input_files(
     return paths, versions
 
 
+def _check_rendering(
+    args: argparse.Namespace, modalities: list[str], rendering: dict[str, Any], robot: RobotSpec,
+) -> None:
+    def positive_int(key: str, override: int | None) -> int:
+        value = rendering[key] if override is None else override
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"rendering.{key} must be a positive integer, got {value!r}")
+        return value
+
+    width = positive_int("render_width", args.camera_width)
+    height = positive_int("render_height", args.camera_height)
+    factor = positive_int("image_downsample_factor", args.image_downsample_factor)
+    if "rgb" in modalities and (width % factor or height % factor):
+        raise ValueError(f"RGB dimensions {width}x{height} must be divisible by the downsample factor {factor}")
+    if args.record_video:
+        cameras = [f"{name}_camera_rgb" for name in robot.camera_names]
+        if args.video_camera not in cameras:
+            raise ValueError(f"Invalid --video-camera {args.video_camera!r}. Choose from {cameras}")
+        validate_video_dimensions(width // factor, height // factor)
+
+
 def _settings_digest(
-    args: argparse.Namespace, files: InputFiles, versions: Versions, policy_config: dict, task_overrides: dict,
+    args: argparse.Namespace, files: InputFiles, versions: Versions, policy_config: dict,
+    task_overrides: dict, task_config: dict, robot: RobotSpec,
 ) -> str:
     excluded = {
         "asset_category", "assets_root", "devices", "dry_run", "output_root",
@@ -119,11 +182,10 @@ def _settings_digest(
     settings = {key: value for key, value in vars(args).items() if key not in excluded}
     settings["policy_config_contents"] = policy_config
     settings["task_overrides_contents"] = task_overrides
-    task_config = get_task_config(args.task, "evaluation", task_overrides)
     settings["task_config"] = task_config
-    settings["robot_config"] = get_robot("yam", overrides=task_config.get("robot")).raw
+    settings["robot_config"] = robot.raw
     directories = sorted(str(path) for path in versions.keys() - files.keys())
-    settings.update(signature_version=24, directories=directories, files={})
+    settings.update(signature_version=25, directories=directories, files={})
     for path, bindings in sorted(files.items()):
         with open(path, "rb", opener=regular_opener) as stream:
             settings["files"][str(path)] = file_digest(stream, "sha256").hexdigest(), bindings
@@ -213,7 +275,7 @@ def _evaluate(resources: ExitStack) -> int:
     parser.add_argument("--resume", action="store_true",
                         help="Skip matching complete results; restart interrupted pairs and keep their videos")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    args, modalities = parse_rollout_args(parser)
     task_name = args.task.rsplit("-v", 1)[0]
     args.assets_root = args.assets_root or Path("objects")
     args.output_root = args.output_root or Path("results") / task_name
@@ -252,7 +314,7 @@ def _evaluate(resources: ExitStack) -> int:
             parser.error(f"Invalid --devices list. Use GPU indices, GPU UUIDs or MIG IDs in one format: {args.devices}")
     if duplicate:
         parser.error(f"Duplicate GPU IDs in --devices: {args.devices}")
-    if args.record_video and "rgb" not in [part.strip() for part in args.observations.split(",")]:
+    if args.record_video and "rgb" not in modalities:
         parser.error("--record-video requires rgb observations")
     pairs = discover_asset_selections(args.assets_root, roles, pairing=args.pairing)
     if not pairs:
@@ -261,8 +323,8 @@ def _evaluate(resources: ExitStack) -> int:
     records = []
     for pair in pairs:
         output = args.output_root / pair.name / "eval_metadata.json"
-        command = [sys.executable, str(worker), "--task", args.task,
-                   "--policy", args.policy, "--output", str(output),
+        command = [sys.executable, str(worker), *_worker_option("--task", args.task),
+                   *_worker_option("--policy", args.policy), *_worker_option("--output", output),
                    "--episodes", str(args.episodes), "--num-envs", str(args.num_envs),
                    "--timeout-steps", str(args.timeout_steps), "--seed", str(args.seed),
                    "--observations", args.observations]
@@ -270,7 +332,7 @@ def _evaluate(resources: ExitStack) -> int:
             command.append("--headless")
         if args.dry_run:
             for role, path in pair.assets.items():
-                command += ["--asset", f"{role}={path}"]
+                command += _worker_option("--asset", f"{role}={path}")
         for flag, value in [
             ("--policy-config", args.policy_config),
             ("--task-description", args.task_description),
@@ -282,21 +344,22 @@ def _evaluate(resources: ExitStack) -> int:
             ("--image_downsample_factor", args.image_downsample_factor),
         ]:
             if value is not None:
-                command += [flag, str(value)]
+                command += _worker_option(flag, value)
         if args.enable_domain_randomization:
             command.append("--enable-domain-randomization")
         if args.use_unseen_materials:
             command.append("--use-unseen-materials")
         if args.record_video:
-            command += ["--record-video-dir", str(output.parent / "videos"),
-                        "--video-camera", args.video_camera]
+            command += _worker_option("--record-video-dir", output.parent / "videos")
+            command += _worker_option("--video-camera", args.video_camera)
         records.append((pair, output, command))
 
     if args.dry_run:
         for index, (pair, output, command) in enumerate(records):
-            print(f"{pair.name}: device={devices[index % len(devices)]} "
+            device = "pending resume checks" if args.resume else devices[index % len(devices)]
+            print(f"{pair.name}: device={device} "
                   f"assets={pair.assets} output={output}")
-            print(" ".join(command))
+            print(shlex.join(command))
         return 0
 
     destination = args.output_root / "evaluation_summary.json"
@@ -328,6 +391,18 @@ def _evaluate(resources: ExitStack) -> int:
         parser.error("--policy-config must contain a JSON object")
     if not isinstance(task_overrides, dict):
         parser.error("--task-overrides must contain a JSON object")
+    task_config = get_task_config(args.task, "evaluation", task_overrides)
+    robot = get_robot("yam", overrides=task_config.get("robot"))
+    _check_rendering(args, modalities, task_config["rendering"], robot)
+    import_spec = re.compile(r"[^:\s]+:[^:\s]+")
+    if not import_spec.fullmatch(args.policy):
+        raise ValueError(f"--policy must be MODULE:FACTORY, got {args.policy!r}")
+    modules = [args.policy.partition(":")[0]]
+    if args.policy == "simscale.evaluation.yam_policy_wrapper:create_policy":
+        model = policy_config.get("model")
+        if not isinstance(model, str) or not import_spec.fullmatch(model):
+            raise ValueError(f"Policy config needs model=MODULE:CLASS, got {model!r}")
+        modules.append(model.partition(":")[0])
     checkpoints: set[Path] = set()
     for key in ("model_path", "checkpoint"):
         value = policy_config.get(key)
@@ -337,10 +412,7 @@ def _evaluate(resources: ExitStack) -> int:
             checkpoints.add(Path(value).expanduser().absolute())
     watch_parents(root for root in checkpoints if root.exists())
     expected_model_path = policy_config.get("model_path", policy_config.get("checkpoint"))
-    expected_steps = policy_config.get("n_action_steps")
-    if "n_action_steps" in policy_config and (type(expected_steps) is not int or expected_steps <= 0):
-        raise ValueError(f"n_action_steps must be a positive integer, got {expected_steps!r}")
-    files, versions = _input_files(args, policy_config, worker, checkpoints)
+    expected_steps = action_steps(policy_config["n_action_steps"]) if "n_action_steps" in policy_config else None
 
     paths = {path for pair in pairs for path in pair.assets.values()}
     resolved = {path: Path(path).expanduser().resolve(strict=True) for path in paths}
@@ -351,8 +423,6 @@ def _evaluate(resources: ExitStack) -> int:
     if output_root in parents or any(output_root.is_relative_to(root) for root in roots):
         raise ValueError(f"Choose an output directory separate from asset directories: {output_root}")
     watch_parents(roots)
-    watch_parents(versions)
-    settings_digest = _settings_digest(args, files, versions, policy_config, task_overrides)
     versions_by_root = {root: _scan_tree(root) for root in roots}
     staging = Path(resources.enter_context(TemporaryDirectory())).resolve()
     copies = {root: staging / str(i) / root.parent.name / root.name for i, root in enumerate(roots)}
@@ -370,6 +440,32 @@ def _evaluate(resources: ExitStack) -> int:
                 contents[str(relative)] = file_digest(copy, "sha256").hexdigest()
         digests[root] = sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
 
+    snapshots = {
+        flag: json.dumps(settings)
+        for flag, source, settings in (("--policy-config", args.policy_config, policy_config),
+                                       ("--task-overrides", args.task_overrides, task_overrides))
+        if source is not None
+    }
+    imports: dict[WorkerImports, str] = {}
+    for pair, _, command in records:
+        for role, path in pair.assets.items():
+            command += _worker_option("--asset", f"{role}={copies[resolved[path]]}")
+        command += ["--device", "cpu" if devices == ["cpu"] else "cuda:0"]
+        for device in devices:
+            imports[_worker_imports(command, device, modules, snapshots)] = f"{device} (pair {pair.name})"
+    first, *others = imports
+
+    def worker_inputs() -> tuple[InputFiles, Versions]:
+        inputs = _input_files(args, policy_config, first, checkpoints)
+        for other in others:
+            if other[1] != first[1] or _input_files(args, policy_config, other, checkpoints) != inputs:
+                raise ValueError(f"Evaluation inputs differ on devices {imports[first]} and {imports[other]}")
+        return inputs
+
+    files, versions = worker_inputs()
+    watch_parents(versions)
+    settings_digest = _settings_digest(args, files, versions, policy_config, task_overrides, task_config, robot)
+
     def check_inputs(roots: Iterable[Path]) -> None:
         poller = select.poll()
         poller.register(parent_watch, select.POLLIN)
@@ -378,7 +474,7 @@ def _evaluate(resources: ExitStack) -> int:
         for root in roots:
             if _scan_tree(root) != versions_by_root[root]:
                 raise ValueError(f"Evaluation asset changed during this run: {root}")
-        current, current_versions = _input_files(args, policy_config, worker, checkpoints)
+        current, current_versions = worker_inputs()
         for path in current_versions.keys() | versions.keys():
             if current.get(path) != files.get(path) or current_versions.get(path) != versions.get(path):
                 raise ValueError(f"Evaluation inputs changed during this run: {path}")
@@ -413,17 +509,12 @@ def _evaluate(resources: ExitStack) -> int:
         if expected_steps is not None and steps != expected_steps:
             raise ValueError(f"n_action_steps {steps} does not match {expected_steps} in {path}")
 
-    snapshots = {
-        flag: json.dumps(settings)
-        for flag, source, settings in (("--policy-config", args.policy_config, policy_config),
-                                       ("--task-overrides", args.task_overrides, task_overrides))
-        if source is not None
-    }
     type Job = tuple[Path, list[str], dict[str, str], str]
     queues: list[list[Job]] = [[] for _ in devices]
     asset_sources: dict[Path, dict[str, Path]] = {}
     completed: dict[Path, tuple[dict[str, Any], float]] = {}
     publication_lock = Lock()
+    next_queue: int | None = None
     physics_mode = "cpu" if devices == ["cpu"] else "gpu"
     for index, (pair, output, command) in enumerate(records):
         if output in asset_sources:
@@ -432,7 +523,7 @@ def _evaluate(resources: ExitStack) -> int:
         asset_sources[output] = instances
         assets = {role: str(root) for role, root in instances.items()}
         content = {role: digests[root] for role, root in instances.items()}
-        encoded = json.dumps([settings_digest, assets, content])
+        encoded = json.dumps([settings_digest, first[1], assets, content])
         signature = f"{physics_mode}:{sha256(encoded.encode()).hexdigest()}"
         signature_file = output.parent / ".eval_run_signature"
         if output.parent.exists() and any(output.parent.iterdir()):
@@ -449,7 +540,10 @@ def _evaluate(resources: ExitStack) -> int:
                 completed[output] = saved, output.stat().st_mtime
                 expected_steps = saved["n_action_steps"]
                 continue
-        queues[index % len(devices)].append((output, command, assets, signature))
+        if next_queue is None:
+            next_queue = index % len(devices)
+        queues[next_queue].append((output, command, assets, signature))
+        next_queue = (next_queue + 1) % len(devices)
 
     def run_queue(device: str, jobs: list[Job]) -> None:
         nonlocal expected_steps
@@ -457,8 +551,6 @@ def _evaluate(resources: ExitStack) -> int:
             sources = asset_sources[output]
             check_inputs(sources.values())
             staged_assets = {role: str(copies[root]) for role, root in sources.items()}
-            for role, path in staged_assets.items():
-                command += ["--asset", f"{role}={path}"]
             signature_file = output.parent / ".eval_run_signature"
             output.parent.mkdir(parents=True, exist_ok=True)
             if any(output.parent.iterdir()) and (not signature_file.is_file() or output.exists()):
@@ -479,16 +571,8 @@ def _evaluate(resources: ExitStack) -> int:
                     pending.write_text(signature + "\n")
                     pending.rename(signature_file)
             _prepare_video_directory(output.parent / "videos", resume=args.resume)
-            environment = os.environ.copy()
-            if device != "cpu":
-                environment["CUDA_VISIBLE_DEVICES"] = device
-            command += ["--device", "cpu" if device == "cpu" else "cuda:0"]
             with TemporaryDirectory(dir=output.parent) as directory, open(output.parent / "worker.log", "w", opener=regular_opener) as log:
-                environment.update(PYTHONPYCACHEPREFIX=directory, PYTHONDONTWRITEBYTECODE="1")
-                for flag, contents in snapshots.items():
-                    snapshot = Path(directory) / f"{flag[2:]}.json"
-                    snapshot.write_text(contents)
-                    command[command.index(flag) + 1] = str(snapshot)
+                command, environment = _prepare_worker(command, device, directory, snapshots)
                 staged = Path(directory) / output.name
                 command[command.index("--output") + 1] = str(staged)
                 execution = subprocess.run(command, env=environment, stdout=log,
@@ -501,7 +585,7 @@ def _evaluate(resources: ExitStack) -> int:
                 check_inputs(sources.values())
                 with publication_lock:
                     check_steps(saved["n_action_steps"], staged)
-                    saved["assets_instance_paths"] = {role: str(root) for role, root in sources.items()}
+                    saved["assets_instance_paths"] = assets
                     saved["run_signature"] = signature
                     saved["result_sha256"] = result_checksum(saved)
                     write_text(staged, json.dumps(saved, indent=2) + "\n")

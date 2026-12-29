@@ -418,7 +418,7 @@ Give the evaluator a Python function that loads your policy. The evaluator suppl
 
 #### Run the Three Included Pot Pairs
 
-The scripted pot policy runs on three included asset pairs: `000000`, `000003`, and `000004`. This command opens the simulator viewport and records 50 episodes per pair across 50 parallel environments.
+The scripted pot policy runs on three included asset pairs: `000000`, `000003`, and `000004`. It requires RGB observations and the exact instruction `put the pot on the cooktop`. This command opens the simulator viewport and records 50 episodes per pair across 50 parallel environments.
 
 ```bash
 # The scripted policy has no checkpoint; learned policies put it in --policy-config JSON.
@@ -444,7 +444,11 @@ Example outputs from the scripted pot policy:
 | `000003` | 49/50 | [Success 1](results/PutPotOnCooktop/000003/videos/env_00000_episode_00001_success_20261201_reward100.mp4), [Success 2](results/PutPotOnCooktop/000003/videos/env_00001_episode_00001_success_20261201_reward100.mp4), [Failure](results/PutPotOnCooktop/000003/videos/env_00016_episode_00001_failure_20261201_reward000.mp4) | [Metrics](results/PutPotOnCooktop/000003/eval_metadata.json) |
 | `000004` | 48/50 | [Success 1](results/PutPotOnCooktop/000004/videos/env_00000_episode_00001_success_20261201_reward100.mp4), [Success 2](results/PutPotOnCooktop/000004/videos/env_00001_episode_00001_success_20261201_reward100.mp4), [Failure](results/PutPotOnCooktop/000004/videos/env_00016_episode_00001_failure_20261201_reward000.mp4) | [Metrics](results/PutPotOnCooktop/000004/eval_metadata.json) |
 
-**Object Selection.** The bundled folders are `Pot_eval` and `Cooktop_eval`, while the task YAML names `Pot` and `Cooktop`. Keep both `--asset-category` flags when using `./objects`; for downloaded assets, use their `objects/` directory and the YAML categories. By default, every category must have the same numeric instance suffixes. Use `--pairing cartesian` to try every combination instead. Add `--dry-run` to print the selected pairs without starting Isaac Sim.
+**Object Selection.** Keep both `--asset-category` flags for the bundled `Pot_eval` and `Cooktop_eval` folders. For downloaded assets, use their `objects/` directory and the task YAML categories, `Pot` and `Cooktop`.
+
+Each instance directory must contain `asset_size.json` and a regular `.usd`, `.usda`, or `.usdc` file directly inside it. Extensions are case-insensitive. Nested files count toward the run signature but cannot serve as the root USD file.
+
+By default, every category must have the same numeric instance suffixes. The scripted pot policy requires matching indices. For policies that support every combination, use `--pairing cartesian`. Add `--dry-run` to list the selected pairs without starting Isaac Sim.
 
 **Multiple GPUs.** Use `--devices 0,1` to split asset pairs across two GPUs. Each GPU runs one pair at a time with `--num-envs` parallel environments. List each device once and use one format per run.
 
@@ -514,9 +518,15 @@ OMNI_KIT_ACCEPT_EULA=YES uv run scripts/eval/evaluate.py \
 
 **Prediction timing.** Return `[batch, horizon, 14]` with at least `n_action_steps` actions, or `[batch, 14]` when `n_action_steps` is 1. You can also return the four named components: `left_arm`, `left_gripper`, `right_arm`, and `right_gripper`. History offsets count control steps backward; missing history repeats the first observation. Set `warmup_steps` to hold the current pose before the first action. If your model keeps memory, clear it in `on_episode_end(slot)` when that environment resets. `inputs.slots` identifies the environment rows in each inference batch.
 
-**Language.** `--task-description` reaches the YAM wrapper as `inputs.task_description` and custom policies as `observations["task_description"]`. A different description requires a new output directory when resuming.
+**Language.** `--task-description` reaches the YAM wrapper as `inputs.task_description` and custom policies as `observations["task_description"]`. For a value that starts with a hyphen, attach it to the option with `=`, as in `--task-description=-x`. Quote text with spaces, as in `--task-description="move -x = 5"`. A different description requires a new output directory when resuming.
 
 **Training settings.** Use `--camera-width`, `--camera-height`, and `--image-downsample-factor` to match your training images. Set history offsets and `n_action_steps` in the policy config to match training. If training used different controller gains or randomization, match them in the [task settings](#71-changing-parameters) or pass a JSON object with the same keys via `--task-overrides`.
+
+**Rollout arguments.** Use positive integers for `--episodes`, `--num-envs`, camera dimensions, `--image-downsample-factor`, and `--timeout-steps`. Set `--seed` to an integer from 0 through 4294967295. For `--observations`, separate names with commas and omit trailing commas. Supported names are `rgb`, `depth`, `proprioception`, and `background_mask`.
+
+A preview (`--dry-run`) checks explicit arguments and lists pairs without reading task overrides. On a real run, the launcher applies camera settings from the command line over the task configuration. Use positive JSON integers for `render_width`, `render_height`, and `image_downsample_factor` in the `rendering` block. For RGB observations, the factor must divide both camera dimensions evenly.
+
+**Video recording.** With `--record-video`, include `rgb` in `--observations` and choose an RGB key from the configured robot with `--video-camera`. The standard YAM keys are `top_camera_rgb` (default), `left_wrist_camera_rgb`, and `right_wrist_camera_rgb`. Both dimensions must be even after downsampling. For example, 320 × 240 with a factor of 8 records 40 × 30 video. A factor of 16 gives 20 × 15, which works for RGB observations alone. The launcher rejects that size for video before writing a run signature.
 
 **Episode results.** The evaluator divides episodes as evenly as possible across environments and reads `info["success"]` and `info["q_score"]` at episode end or timeout. At 30 Hz, `--timeout-steps 540` allows 18 simulated seconds.
 
@@ -531,13 +541,13 @@ After the run stops, repeat the command with `--resume` and the same output root
 - Keep the policy, seed, task settings, rollout settings, and physics mode unchanged. You can change GPU IDs or the number of GPUs.
 - Keep the `--asset-category` flags in the same order. The policy receives roles in that order, or in task order if you omit the flags.
 - Preserve key order in policy settings, task overrides, and resolved task and robot settings. JSON whitespace and filesystem listing order do not affect the run signature.
-- Choose a new `--output-root` for runs from before signature version 24 or after changing tracked inputs. The signature covers original asset paths, file contents and directory names, including empty directories.
+- Choose a new `--output-root` for runs from before signature version 25 or after changing tracked inputs. The signature covers original asset paths, file contents and directory names, including empty directories.
 
-The evaluator checks every selected pair before it starts workers or changes saved files. It skips matching completed pairs. Missing or empty pair directories start fresh. Interrupted pairs restart at episode one and keep earlier recordings in a separate directory.
+The evaluator checks every selected pair before it starts rollouts or changes saved files. It skips matching completed pairs and distributes the remaining pairs evenly across devices. With `--resume --dry-run`, the preview lists all pairs and leaves device assignments pending. Missing or empty pair directories start fresh. Interrupted pairs restart at episode one and keep earlier recordings in a separate directory.
 
-Before each queued worker starts, the evaluator rechecks the pair directory. It moves each new `.eval_run_signature` into place atomically. Retries keep the original signature. Each worker gets its own copy of the parsed policy settings and task overrides. The policy factory can remove keys from its dictionaries without changing the checkpoint and asset paths in the result.
+Before each queued worker starts, the evaluator rechecks the pair directory. It moves each new `.eval_run_signature` into place atomically. Retries keep the original signature. Import probes and workers each get a private copy of the parsed policy settings and task overrides. The policy factory can remove keys from its dictionaries without changing the checkpoint and asset paths in the result.
 
-**Result checks.** The evaluator checks both new and saved results against the requested assets, model, episode count, and timeout. It checks the metrics and checksum before publishing or reusing a result. Each published `eval_metadata.json` includes the run signature and a `result_sha256` checksum covering the result and signature. Resume compares the signature with both the requested run and `.eval_run_signature`.
+**Result checks.** The evaluator checks both new and saved results against the requested assets, model, episode count, and timeout. It checks the metrics and checksum before publishing or reusing a result. The success rate must correspond to a whole number of successful episodes, even without recordings. Each published `eval_metadata.json` includes the run signature and a `result_sha256` checksum covering the result and signature. Resume compares the signature with both the requested run and `.eval_run_signature`.
 
 With `--record-video`, each expected episode needs one finalized MP4 with a decodable first frame. The number of recordings labeled `success` must agree with the success rate. These checks cannot detect damage confined to later frames or swapped labels that preserve the count. Restore damaged recordings or choose a new output root.
 
@@ -560,11 +570,13 @@ Choose an output folder outside the asset instances and checkpoints. Avoid the a
 
 The launcher must be able to list each tracked directory. It hashes each tracked policy, model, and checkpoint file once per run. Before and after each worker, it checks module paths, file lists, and metadata. Adding unrelated entries to tracked directories can stop a run. If a check fails, that queue stops without publishing the affected result. Other workers may finish.
 
-**Python imports.** Both `python scripts/eval/evaluate.py` and `python -m scripts.eval.evaluate` start the worker as a script. With Python's default import settings, the launcher checks the project root, the worker directory, then the remaining search path. Each worker starts with an empty bytecode cache and disables automatic bytecode writes.
+**Python imports.** Both `python scripts/eval/evaluate.py` and `python -m scripts.eval.evaluate` start the worker as a script. Each worker starts with an empty bytecode cache and disables automatic bytecode writes.
+
+Before rollouts, including on resume, the launcher starts a Python process for each pair on each requested device. It checks the worker’s search path and uses `find_spec` to locate the policy module and, for the bundled YAM wrapper, the model module. Parent package initializers may run before Isaac Sim starts. All combinations must resolve to the same tracked inputs. The signature includes the selected module locations. The worker looks up the factory or class during rollout.
 
 The signature tracks matching policy and model files and package initializers in search order, including packages split with `pkgutil.extend_path`. Changing a matching file can invalidate a run even when another file takes precedence. For ZIP imports, the launcher records matching members and hashes the entire archive.
 
-Keep the import path and ZIP archives unchanged during the run. Python can cache their contents. Use immutable versions for remote models. Choose a new output root if you change untracked dependencies or customize Python startup. The evaluator cannot verify custom import hooks, interpreter flags that affect imports, `.pkg` files, or package locations added outside the search path.
+Keep the import path, ZIP archives, policy code and model files unchanged during the run. Metadata checks can miss edits through existing writable memory maps. Python can cache their contents. Use immutable versions for remote models. Choose a new output root if you change untracked dependencies or customize Python startup. The evaluator cannot verify custom import hooks, interpreter flags that affect imports, `.pkg` files, or package locations added outside the search path.
 
 #### Throughput Benchmark
 
