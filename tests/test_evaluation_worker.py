@@ -23,15 +23,13 @@ def test_invalid_count_stops_rollout(
     initial: object,
     after_act: int,
     after_reset: int,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     launcher = Mock(add_simulation_args=_simulation_args)
     environment = Mock()
     environment.reset.return_value = ({}, {})
     environment.step.return_value = ({}, 0, [True], [False], {})
     environment.cfg._image_downsample_factor = 1
-    tasks = Mock()
-    tasks.create_task_environment.return_value = environment
+    tasks = Mock(create_task_environment=Mock(return_value=environment))
     policy = Mock(n_action_steps=initial)
 
     def act(_observations: object) -> None:
@@ -42,7 +40,6 @@ def test_invalid_count_stops_rollout(
 
     policy.act.side_effect = act
     policy.on_episode_end.side_effect = reset
-    factory = Mock(return_value=policy)
     config = tmp_path / "policy.json"
     config.write_text(json.dumps({"n_action_steps": 1}))
     output = tmp_path / "result.json"
@@ -51,23 +48,17 @@ def test_invalid_count_stops_rollout(
         "torch": Mock(no_grad=nullcontext),
         "simscale.evaluation.observations": Mock(),
         "simscale.utils.task_creation": tasks,
-        "example_policy": Mock(create=factory),
+        "example_policy": Mock(create=Mock(return_value=policy)),
     }
     argv = [
-        "worker",
-        "--task=PutPotOnCooktop-v0",
+        "worker", "--task=PutPotOnCooktop-v0",
         "--policy=example_policy:create",
-        f"--policy-config={config}",
-        f"--asset=pot={tmp_path}",
-        f"--output={output}",
-        "--seed=17",
-        "--num-envs=1",
-        "--episodes=2",
-        "--device=cpu",
+        f"--policy-config={config}", f"--asset=pot={tmp_path}",
+        f"--output={output}", "--seed=17", "--num-envs=1",
+        "--episodes=2", "--device=cpu",
     ]
-    for name, module in modules.items():
-        monkeypatch.setitem(sys.modules, name, module)
     with (
+        patch.dict(sys.modules, modules),
         patch("random.seed"),
         patch("numpy.random.seed"),
         patch.object(sys, "argv", argv),

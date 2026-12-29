@@ -280,10 +280,7 @@ class TestResume:
     def test_worker_local_policy(
         self, safe_path: bool, monkeypatch: MonkeyPatch
     ) -> None:
-        if safe_path:
-            monkeypatch.setenv("PYTHONSAFEPATH", "1")
-        else:
-            monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        monkeypatch.setenv("PYTHONSAFEPATH", "1" if safe_path else "")
         launcher = self.out / "scripts/eval/evaluate.py"
         policy = self.out / "simscale/evaluation/test_policy.py"
         policy.parent.mkdir(parents=True)
@@ -303,6 +300,23 @@ class TestResume:
 
     def test_missing_policy(self) -> None:
         self.reject([self.pair], "missing.module", "--policy=missing.module:p")
+
+    def test_shadowed_policy(self) -> None:
+        for root in (self.out, self.out / "back"):
+            (root / "team").mkdir(parents=True)
+            (root / "team/__init__.py").touch()
+        (self.out / "back/team/policy.py").touch()
+        sys.path.append(str(self.out / "back"))
+        self.reject([self.pair], "team.policy", "--policy=team.policy:p")
+
+    @mark.parametrize("model", ["local://pot/v1", "vendor:revision"])
+    def test_custom_model_id(self, model: str) -> None:
+        config = self.out / "policy.json"
+        config.write_text(json.dumps({"model": model}))
+        flag = f"--policy-config={config}"
+        assert _run(self.out, [self.pair], flag) == 0
+        config.write_text(json.dumps({"model": "changed"}))
+        self.reject([self.pair], "settings", flag)
 
     def test_linked_checkpoint_directory(self) -> None:
         checkpoint = self.out / "checkpoint"
@@ -328,15 +342,10 @@ class TestResume:
         ]
         assert len(devices) == 3 and set(devices) == {"4", "7"}
 
-    @mark.parametrize(
-        ("field", "wrong"),
-        [
-            ("n_episodes", 2),
-            ("timeout_steps", 1),
-            ("assets_instance_paths", {}),
-            ("model_path", "other"),
-        ],
-    )
+    @mark.parametrize("field,wrong", [
+        ("n_episodes", 2), ("timeout_steps", 1),
+        ("assets_instance_paths", {}), ("model_path", "other"),
+    ])
     def test_wrong_worker_result(self, field: str, wrong: object) -> None:
         def change(output: Path) -> None:
             saved = json.loads(output.read_text())
@@ -711,22 +720,17 @@ def test_cli_detects_worker_policy_edit(
         PYTHONPATH=pathsep.join(map(str, paths)),
         PYTHONIOENCODING=encoding,
     )
-    env.pop("CUDA_VISIBLE_DEVICES", None)
-    env.pop("PYTHONSAFEPATH", None)
-    env.pop("PYTHONPYCACHEPREFIX", None)
+    for key in (
+        "CUDA_VISIBLE_DEVICES", "PYTHONSAFEPATH", "PYTHONPYCACHEPREFIX",
+    ):
+        env.pop(key, None)
     entry = ["-m", "scripts.eval.evaluate"] if module else [str(launcher)]
     device = "4" if startup == "device" else "cpu"
     command = [
-        sys.executable,
-        *(["-E"] if ignore_env else []),
-        *entry,
-        "--task=PutPotOnCooktop-v0",
-        "--policy=local_policy:create",
-        "--asset-category=pot=Pot",
-        "--seed=17",
-        f"--devices={device}",
-        "--output-root=out",
-        "--resume",
+        sys.executable, *(["-E"] if ignore_env else []), *entry,
+        "--task=PutPotOnCooktop-v0", "--policy=local_policy:create",
+        "--asset-category=pot=Pot", "--seed=17", f"--devices={device}",
+        "--output-root=out", "--resume",
     ]
     errors = (f"failed on {device}", "different run settings")
     for gain, message in enumerate(errors, start=1):
