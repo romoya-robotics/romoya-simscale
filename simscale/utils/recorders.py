@@ -197,6 +197,12 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 future.result()
 
         def _do_write_episode(self, episode: EpisodeData, write_mode: StreamWriteMode) -> None:
+            """Append (or create) and extend the episode's datasets, then flush to disk.
+
+            Args:
+                episode (EpisodeData): Episode data; nested dicts are written as nested groups.
+                write_mode (StreamWriteMode): Append a chunk or finalize the episode.
+            """
             self._raise_if_failed()
             handler = self.file_handler
             rollback = ExitStack()
@@ -212,11 +218,9 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                 attrs[key] = value
 
             def create_dataset_helper(group: h5py.Group, key: str, value: dict | list | torch.Tensor) -> None:
-                exists = key in group
-                if not exists:
-                    rollback.callback(group.pop, key, None)
                 if isinstance(value, dict):
-                    if not exists:
+                    if key not in group:
+                        rollback.callback(group.pop, key, None)
                         key_group = group.create_group(key)
                     else:
                         key_group = group[key]
@@ -227,14 +231,17 @@ class StreamingHDF5DatasetFileHandler(HDF5DatasetFileHandler):
                         data = torch.stack(value).cpu().numpy()
                     else:
                         data = value.cpu().numpy()
-                    if not exists:
-                        group.create_dataset(
+                    if key not in group:
+                        rollback.callback(group.pop, key, None)
+                        dataset = group.create_dataset(
                             key,
-                            data=data,
+                            shape=data.shape,
                             maxshape=(None, *data.shape[1:]),
                             chunks=(self.file_handler.chunks_length, *data.shape[1:]),
+                            dtype=data.dtype,
                             compression=self.file_handler.compression,
                         )
+                        dataset[0: data.shape[0]] = data
                     else:
                         dataset = group[key]
                         start = dataset.shape[0]
