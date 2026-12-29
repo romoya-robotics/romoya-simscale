@@ -367,7 +367,15 @@ class TestResume:
         yam = "--policy=simscale.evaluation.yam_policy_wrapper:create_policy"
         self.reject([self.pair], "MODULE:CLASS", yam, f"--policy-config={cfg}")
 
+    @mark.parametrize("key", ["model_path", "checkpoint"])
+    def test_invalid_model_path(self, key: str) -> None:
+        config = self.out / "policy.json"
+        config.write_text(json.dumps({key: 123}))
+        self.reject([self.pair], "123", f"--policy-config={config}")
+
     @mark.parametrize("init,visible", [
+        (EXTEND.replace("__path__ =", "__path__[:] ="), True),
+        ("from pkgutil import extend_path\n__path__ = list(__path__)", False),
         ("", False), ('"""__path__ documentation."""', False), (EXTEND, True),
         ("from pkgutil import extend_path\nif False: __path__ = "
          "extend_path(__path__, __name__)", False),
@@ -375,12 +383,17 @@ class TestResume:
          "extend_path(__path__, __name__)\n__path__ = paths()", True),
     ])
     @mark.parametrize("bytecode", [False, True])
-    def test_package(self, init: str, visible: bool, bytecode: bool) -> None:
-        for root in (self.out, self.out / "back"):
+    def test_package(
+        self, init: str, visible: bool, bytecode: bool,
+        monkeypatch: MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(cli.subprocess, "check_call", check_call)
+        roots = (self.out, self.out / "back")
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(map(str, roots)))
+        for root in roots:
             (root / "team").mkdir(parents=True)
             (root / "team/__init__.py").write_text(init)
-        (self.out / "back/team/policy.py").touch()
-        sys.path.append(str(self.out / "back"))
+        (self.out / "back/team/policy.py").write_text("raise AssertionError")
         if bytecode:
             src = self.out / "team/__init__.py"
             pyc.compile(str(src), str(src.with_suffix(".pyc")), doraise=True)
@@ -881,7 +894,12 @@ def test_cli_detects_worker_policy_edit(
         "    import local_policy\n    raise SystemExit(1)\n"
     )
     condition = {
-        "args": "'PutPotOnCooktop-v0' in sys.argv and sys.argv[-1] == 'cpu'",
+        "args": (
+            "'PutPotOnCooktop-v0' in sys.argv and sys.argv[-1] == 'cpu'"
+            " and '--asset' in sys.argv and not os.path.samefile("
+            "sys.argv[sys.argv.index('--asset') + 1].split('=', 1)[1],"
+            " 'objects/Pot/001')"
+        ),
         "safe-path": "not sys.flags.safe_path",
         "worker-script": "sys.argv[0].endswith('worker.py')",
         "device": "os.environ.get('CUDA_VISIBLE_DEVICES') == '4'",
