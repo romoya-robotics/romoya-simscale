@@ -664,6 +664,20 @@ def test_embedded_camera_cleanup(
         rows = table[REAR_KEY].to_pylist()
         frame = root / REAR_IMAGES / "frame_000001.png"
         assert rows[1]["bytes"] == original[frame]
+        if not damaged:
+            real_open = Mock(wraps=open)
+
+            def deny(path: Path, *args: object, **kwargs: object) -> object:
+                if path == frame:
+                    raise PermissionError(13, "denied", str(frame))
+                return real_open(path, *args, **kwargs)
+
+            with (
+                patch("builtins.open", deny),
+                pytest.raises(PermissionError, match=re.escape(frame.name)),
+            ):
+                recorder.encode_replay_episode_and_cleanup(0)
+            assert _png_contents(root) == original
         if damaged:
             replacement = tmp_path / "different.png"
             _write_media(replacement, 1, "size")

@@ -438,6 +438,12 @@ Before deleting source PNGs, the recorder checks that episode and frame numbers 
 
 Before deletion, the recorder checks global row indices, task indices, nulls and nonfinite values. It flushes the tables, videos, LeRobot metadata and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. Final consolidation verifies every episode, including those whose PNGs replay already removed. A failure during deletion itself can leave only some images removed. Keep other writers out of the recording until cleanup finishes.
 
+Each episode must list every task used in its table exactly once. All tasks must be in `meta/tasks.jsonl`. Each video timestamp must differ from the corresponding table timestamp by less than 0.1 ms. The recorder compares their exact stored values.
+
+If encoding or the first video and table checks fail, the recorder moves new videos from that episode’s attempt to `.resume_quarantine/`. Existing videos stay in place. If quarantine fails, move the named file outside the dataset. After fixing the cause, retry `consolidate()` on the same recorder. If a failed write damaged `meta/info.json`, restore the copy from immediately before consolidation first. After a background replay failure, stop and follow the replay recovery instructions below.
+
+After a disk flush error, stop the recorder. A second flush can succeed even if the first write lost data. The recorder tries to save the failed path in `meta/.cleanup-sync-failed`. This file blocks resume and cleanup. If storage also prevented saving the marker, use the path in the original error. Repair the storage and restore or rewrite the affected files before removing the marker and reopening the dataset. For a directory error, verify the directory and its contents against a backup.
+
 Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.resume_quarantine/` before consolidation. LeRobot counts those names across the dataset.
 
 For datasets with saved episodes, resume compares each saved Parquet table’s row count with its episode length in `meta/episodes.jsonl` before moving any files. If the row counts disagree, restore the matching table from a backup. If the final episode entry is complete but lacks a newline, the recorder adds one before appending the next entry. Resume ignores regular `.DS_Store` files under `data/`. Move other unexpected files out of `data/` before retrying.
