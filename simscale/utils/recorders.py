@@ -749,6 +749,7 @@ class LeRobotRecorderManager:
             robot_spec: Task-resolved robot spec that owns the active camera list.
             resume: Append to an existing, structurally complete LeRobot dataset.
         """
+        from datasets import Value
         if type(image_downsample_factor) is not int or image_downsample_factor <= 0:
             raise ValueError(f"image_downsample_factor must be a positive integer, got {image_downsample_factor!r}")
         recording = RecordingCfg(
@@ -802,6 +803,8 @@ class LeRobotRecorderManager:
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
 
+        self._storage_dtypes = {key: np.dtype(Value(features[key]["dtype"]).dtype)
+                                for key in ("action", "observation.state") if key in features}
         for key, feature in features.items():
             if feature["dtype"] == "video":
                 shape = feature.get("shape")
@@ -811,7 +814,6 @@ class LeRobotRecorderManager:
                 height, width, _ = shape
                 if width <= 0 or height <= 0 or width % 2 or height % 2:
                     raise ValueError(f"{key} video size {width}x{height} requires positive, even dimensions")
-
         self.features = features
 
         existing_episode_count = None
@@ -1627,13 +1629,11 @@ class LeRobotRecorderManager:
 
     def _add_checked_frame(self, frame: dict) -> None:
         buffer = self.dataset.episode_buffer
-        for key in ("action", "observation.state"):
-            if key in frame:
-                values, dtype = np.asarray(frame[key]), self.features[key]["dtype"]
+        for key, dtype in self._storage_dtypes.items():
+            if (values := frame.get(key)) is not None:
                 with np.errstate(over="ignore"):
                     if not np.isfinite(values).all() or (values.dtype != dtype and not np.isfinite(values.astype(dtype)).all()):
-                        location = f"episode {buffer['episode_index']} frame {buffer['size']}"
-                        raise ValueError(f"Nonfinite value in {key} for {location}")
+                        raise ValueError(f"Nonfinite value in {key} for episode {buffer['episode_index']} frame {buffer['size']}")
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
