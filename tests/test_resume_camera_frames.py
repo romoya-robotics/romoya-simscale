@@ -1299,6 +1299,9 @@ def test_late_video_change_preserves_entire_batch(tmp_path: Path) -> None:
         ("tasks.jsonl", b'{"task":"broken"}', r"tasks\.jsonl.*1"),
         ("info.json", b"{", r"info\.json"),
         ("info.json", b"float", r"info\.json"),
+        ("info.json", b"utf-16", r"info\.json"),
+        ("info.json", b"utf-32", r"info\.json"),
+        ("info.json", b"utf-8-sig", r"info\.json"),
         ("episodes.jsonl", b"bool", r"episodes\.jsonl"),
         ("stats.json", b"{", r"stats\.json"),
     ],
@@ -1310,7 +1313,11 @@ def test_replay_names_damaged_metadata(
     original = _png_contents(root)
     with closing(_recorder(root, resume=True)) as rec:
         path = root / "meta" / file
-        if damage == b"float":
+        if damage.startswith(b"utf-"):
+            path.write_bytes(path.read_text().encode(damage.decode()))
+            with pytest.raises(ValueError):
+                import_module("lerobot.common.datasets.utils").load_json(path)
+        elif damage == b"float":
             info = json.loads(path.read_text())
             info["total_episodes"] = 2.0
             path.write_text(json.dumps(info))
