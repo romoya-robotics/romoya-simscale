@@ -113,11 +113,10 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
         assert video.streams.video[0].frames == frames
 
 
-def _png_contents(root: Path, linked: Path | None = None) -> dict[Path, bytes]:
+def _png_contents(root: Path) -> dict[Path, bytes]:
     images: dict[Path, bytes] = {}
     for path in root.rglob("*.png"):
-        assert path == linked or path.resolve() == path, path
-        assert path.is_file(), path
+        assert path.resolve() == path and path.is_file(), path
         images[path] = path.read_bytes()
     assert images
     return images
@@ -785,19 +784,21 @@ def test_resume_rejects_linked_images_before_quarantine(
 
 def test_replay_rejects_linked_png_source(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
+    images = _png_contents(root)
     source = root / REAR_IMAGES / "frame_000001.png"
     backup = tmp_path / "backup.png"
     with closing(_recorder(root, resume=True)) as recorder:
         source.replace(backup)
         source.symlink_to(backup)
-        images = _png_contents(root, linked=source)
         with pytest.raises(ValueError, match="camera image"):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert backup.is_file()
     assert source.is_symlink()
     assert source.readlink() == backup
-    assert _png_contents(root, linked=source) == images
+    assert set(root.rglob("*.png")) == images.keys()
+    images[backup] = images.pop(source)
+    _assert_pngs_preserved(images)
     assert len(list((root / REAR_IMAGES).glob("*.png"))) == 2
 
 
