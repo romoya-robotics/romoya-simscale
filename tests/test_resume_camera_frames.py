@@ -142,7 +142,6 @@ def test_deferred_saves_do_not_recheck_earlier_media_paths(
         assert recorder.episode_count == 10
 
 
-
 def test_inline_save_uses_configured_ffmpeg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -160,43 +159,36 @@ def test_inline_save_uses_configured_ffmpeg(
         assert (root / REAR_VIDEO).is_file()
 
 
+@pytest.mark.parametrize("width,height", [(45, 34), (46, 33)])
+def test_odd_video_size(tmp_path: Path, width: int, height: int) -> None:
+    root = tmp_path / "recording"
+    with pytest.raises(ValueError, match=f"{width}x{height}"):
+        Recorder("local/test", str(root), base_width=width,
+                 base_height=height).close()
+    assert not root.exists()
+
+
 def test_video_tool_context_restores_path_after_concurrent_calls(
-    monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original_path = "/usr/bin:/bin"
+    tool_dir = find_working_video_tools()
+    original_path = "/bin"
+    monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(tool_dir))
     monkeypatch.setenv("PATH", original_path)
-    first_entered = Event()
-    second_attempted = Event()
-    second_entered = Event()
-    release_first = Event()
-    release_second = Event()
-    monkeypatch.setattr(
-        "simscale.utils.video_tools.find_working_video_tools",
-        lambda: Path("/usr/bin"),
-    )
+    expected = f"{tool_dir}{os.pathsep}{original_path}"
+    entered, release = Event(), Event()
 
-    def first() -> None:
+    def encode() -> None:
         with working_video_tools_on_path():
-            first_entered.set()
-            assert release_first.wait(5)
+            entered.set()
+            assert release.wait(5)
+            assert os.environ["PATH"] == expected
 
-    def second() -> None:
-        assert first_entered.wait(5)
-        second_attempted.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
         with working_video_tools_on_path():
-            second_entered.set()
-            assert release_second.wait(5)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first_call = pool.submit(first)
-        second_call = pool.submit(second)
-        assert first_entered.wait(5)
-        assert second_attempted.wait(5)
-        second_entered.wait(0.2)
-        release_first.set()
-        first_call.result(timeout=5)
-        assert second_entered.wait(5)
-        release_second.set()
-        second_call.result(timeout=5)
+            worker = pool.submit(encode)
+            assert entered.wait(5)
+        release.set()
+        worker.result(timeout=5)
 
     assert os.environ["PATH"] == original_path
