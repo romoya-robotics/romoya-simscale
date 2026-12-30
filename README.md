@@ -338,6 +338,8 @@ When you use `--resume`, replay checks the saved episodes against the source. If
 
 Resume can restore a missing final row or newline. Repair needs write access to `meta/` and preserves the file's permission bits when replacing an existing manifest. If repair stops midway, it can leave a `.replay_sources.jsonl.*.tmp` file. Resume ignores these files.
 
+If replay cannot set permissions on the temporary file or sync it to disk, the original manifest stays in place. If replay cannot sync the `meta/` directory after replacement, the repaired manifest is already in place. Fix the file access or storage problem and retry with `--resume`.
+
 With `--state_render_only --camera_renderer isaac_rtx --device cuda:0`, replay uses Isaac Lab’s transform conversion to keep camera views aligned with recorded poses between physics steps. Physics stays on the GPU.
 
 To watch the replay on a machine with a display, omit `--headless`. Keep `--enable_cameras` to record the camera views.

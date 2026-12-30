@@ -484,18 +484,27 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
         mode = stat.S_IMODE(manifest.stat().st_mode) if manifest.exists() else None
         stream = open(temporary, "x", encoding="utf-8",
                       opener=lambda name, flags: os.open(name, flags, 0o600 if mode is not None else 0o666))
+        target = temporary
         try:
             with stream:
-                stream.write("".join(json.dumps(row) + "\n" for row in rows))
+                stream.writelines(json.dumps(row) + "\n" for row in rows)
                 stream.flush()
                 if mode is not None:
                     os.fchmod(stream.fileno(), mode)
                 os.fsync(stream.fileno())
             temporary.replace(manifest)
-            parent = os.open(manifest.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            target = manifest.parent
+            parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 os.fsync(parent)
             finally:
                 os.close(parent)
+        except OSError as exc:
+            if exc.errno is None:
+                exc.add_note(f"Cannot repair {manifest} at {target}")
+            elif exc.filename is None:
+                exc.filename = str(target)
+            raise
         finally:
-            temporary.unlink(missing_ok=True)
+            if target == temporary:
+                temporary.unlink(missing_ok=True)
