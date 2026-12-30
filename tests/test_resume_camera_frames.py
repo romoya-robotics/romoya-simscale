@@ -1572,6 +1572,10 @@ def test_wrong_table_length_keeps_sources(
         assert str(root / relative) in str(error.value)
 
     assert _png_contents(root) == original
+    table = re.escape(str(root / relative))
+    count_error = rf"{table} has {rows} rows?, expected 2$"
+    _assert_resume_rejected_before_load(root, count_error)
+    assert _png_contents(root) == original
 
 
 def test_replay_preserves_sources_when_table_lost_before_cleanup(
