@@ -49,12 +49,15 @@ def _record_frames(
         }, row)
 
 
-@pytest.mark.parametrize("width,height", [(45, 34), (46, 33), (0, 2), (2, 0)])
-def test_invalid_video_size(tmp_path: Path, width: int, height: int) -> None:
+@pytest.mark.parametrize("w,h,factor", [
+    (45, 34, 1), (46, 33, 1), (0, 2, 1), (2, 0, 1), (2, 2, 0), (2, 2, -1),
+])
+def test_video_size(tmp_path: Path, w: int, h: int, factor: int) -> None:
     root = tmp_path / "recording"
-    with pytest.raises(ValueError, match=f"{width}x{height}"):
-        Recorder("local/test", str(root), base_width=width,
-                 base_height=height).close()
+    error = f"{w}x{h}" if factor > 0 else "image_downsample_factor"
+    with pytest.raises(ValueError, match=error):
+        Recorder("local/test", str(root), base_width=w,
+                 base_height=h, image_downsample_factor=factor).close()
     assert not root.exists()
 
 

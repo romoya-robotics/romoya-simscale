@@ -920,15 +920,11 @@ class LeRobotRecorderManager:
             additions: dict[Path, str] = {}
             owners: dict[str, Path] = {}
             for index in range(start, episode_count):
-                media = [("data_path", None, meta.get_data_file_path(index))]
-                media.extend(
-                    ("video_path", key, meta.get_video_file_path(index, key))
-                    for key in video_keys
-                )
-                for kind, camera, relative in media:
-                    owner = f"{kind} for episode {index}"
-                    if camera is not None:
-                        owner += f" camera {camera}"
+                media = [("data_path", "", meta.get_data_file_path(index))]
+                for key in video_keys:
+                    media.append(("video_path", f" camera {key}", meta.get_video_file_path(index, key)))
+                for kind, camera_label, relative in media:
+                    owner = f"{kind} for episode {index}{camera_label}"
                     if relative.is_absolute() or ".." in relative.parts:
                         raise ValueError(f"{owner} is not a canonical relative path: {relative}")
                     path = root / relative
