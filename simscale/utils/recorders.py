@@ -1646,6 +1646,7 @@ class LeRobotRecorderManager:
             self._check_write_target(path)
             if buffer["size"] == 0:
                 path.parent.mkdir(parents=True, exist_ok=True)
+                tempfile.NamedTemporaryFile(dir=path.parent).close()
         self.dataset.add_frame(frame)
 
     def _check_camera_images(self) -> None:
@@ -1737,6 +1738,7 @@ class LeRobotRecorderManager:
         """
         self.wait_for_pending_saves()
         self._raise_if_save_failed()
+        self._check_metadata_targets()
         self.wait_for_pending_replay_encodes()
 
         print(f"[LeRobotRecorder] Consolidating dataset...")

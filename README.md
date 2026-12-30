@@ -418,11 +418,13 @@ If recovery stops midway, repeat the same `--resume` command. A forced stop can 
 
 LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. Both dimensions must be positive and even after integer division by `--image_downsample_factor`. At 320 × 240, a factor of 7 gives 45 × 34 and the recorder rejects it before opening the dataset. A factor of 8 gives 40 × 30.
 
-Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
-
 LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. Camera write tests also use the `lavfi` input and the `png` encoder. CI checks additional capabilities for camera recovery tests, including MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `jpeg2000` and `libx264rgb` encoders.
 
-The recorder refuses to overwrite an existing frame, episode table or video. It also rejects symlinks along the destination path inside the dataset and hard links to metadata files. A failed save can leave PNGs behind. If a streamed replay frame is blocked, restore directory access or move the conflicting file outside the dataset before retrying on the same recorder. If you cannot tell which files belong to the failed save, preserve the dataset and start in a new folder.
+Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
+
+Episode saves reject occupied frame, table and video destinations. They also reject symlinks in those paths inside the dataset. Episode saves and consolidation reject hard links to metadata files.
+
+If streamed replay stops because a frame destination is occupied or the recorder cannot prepare the first frame’s camera folders, move the conflicting file outside the dataset or restore access. Retry on the same recorder. If the image writer has already accepted a frame and its PNG is missing or damaged, retrying the save cannot recreate it. Preserve the failed output and replay the source into a new folder.
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
 
