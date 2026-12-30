@@ -420,7 +420,9 @@ LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. Both dimensions m
 
 Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
 
-LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. For the camera tests, use a build that supports `-fps_mode passthrough`, `-enc_time_base`, the `lavfi` input, MOV and MP4 output, and the `aac`, `jpeg2000`, `libx264rgb` and `png` encoders. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
+LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. Camera write tests also use the `lavfi` input and the `png` encoder. CI checks additional capabilities for camera recovery tests, including MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `jpeg2000` and `libx264rgb` encoders.
+
+The recorder refuses to overwrite an existing frame, episode table or video. It also rejects symlinks along the destination path inside the dataset and hard links to metadata files. A failed save can leave PNGs behind. If a streamed replay frame is blocked, restore directory access or move the conflicting file outside the dataset before retrying on the same recorder. If you cannot tell which files belong to the failed save, preserve the dataset and start in a new folder.
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
 

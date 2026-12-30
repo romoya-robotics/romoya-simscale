@@ -1644,6 +1644,8 @@ class LeRobotRecorderManager:
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
+            if buffer["size"] == 0:
+                path.parent.mkdir(parents=True, exist_ok=True)
         self.dataset.add_frame(frame)
 
     def _check_camera_images(self) -> None:
