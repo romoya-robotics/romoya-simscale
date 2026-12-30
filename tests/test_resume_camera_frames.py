@@ -61,6 +61,15 @@ def test_video_size(tmp_path: Path, w: int, h: int, factor: int) -> None:
     assert not root.exists()
 
 
+@pytest.mark.parametrize("shape", [[12, 16], [12, 16, 4], [12, 16, 3, 1]])
+def test_video_shape(tmp_path: Path, shape: list[int]) -> None:
+    root = tmp_path / "recording"
+    features = {REAR_KEY: {"dtype": "video", "shape": shape}}
+    with pytest.raises(ValueError, match=r"rgb2.*height, width, 3"):
+        Recorder("local/test", str(root), features=features).close()
+    assert not root.exists()
+
+
 @pytest.mark.parametrize("batched", [False, True])
 def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
     root = tmp_path / "recording"
@@ -174,28 +183,25 @@ def test_inline_save_uses_configured_ffmpeg(
         assert (root / REAR_VIDEO).is_file()
 
 
-def test_video_tool_context_restores_path_after_concurrent_calls(
-    monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tool_dir = find_working_video_tools()
+def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    tools = find_working_video_tools()
     original_path = "/bin"
-    monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(tool_dir))
+    monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(tools))
     monkeypatch.setenv("PATH", original_path)
-    expected = f"{tool_dir}{os.pathsep}{original_path}"
     entered, release = Event(), Event()
 
     def encode() -> None:
         with working_video_tools_on_path():
             entered.set()
             assert release.wait(5)
-            assert os.environ["PATH"] == expected
+            assert os.environ["PATH"] == f"{tools}{os.pathsep}{original_path}"
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with working_video_tools_on_path():
             worker = pool.submit(encode)
             assert entered.wait(5)
         finder = "simscale.utils.video_tools.find_working_video_tools"
-        other = patch(finder, return_value=tool_dir / "other")
+        other = patch(finder, return_value=tools / "other")
         conflict = pytest.raises(RuntimeError, match="other")
         with other, conflict, working_video_tools_on_path():
             pytest.fail("conflicting tool directory accepted")
