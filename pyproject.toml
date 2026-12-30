@@ -16,6 +16,7 @@ dependencies = [
     "lerobot",
     "robomimic",
     "datasets==5.0.0",
+    "pyarrow",
     "jsonlines",
     "draccus",
     "av",
@@ -50,6 +51,7 @@ ci = [
     "joylo",
     "lerobot",
     "portal",
+    "pyarrow",
     "PyYAML",
 ]
 

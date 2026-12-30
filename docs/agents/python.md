@@ -12,6 +12,7 @@
 ## Checks
 
 From the repo root, run these checks before each commit that changes code, tests, or dependencies. CI runs the same checks.
+For camera tests, use an FFmpeg build with the capabilities listed in [Synthetic Data Generation](../../README.md#44-synthetic-data-generation).
 
 ```bash
 bash scripts/check_lockfiles.sh &&
