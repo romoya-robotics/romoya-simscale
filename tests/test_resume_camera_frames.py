@@ -25,6 +25,7 @@ INVALID_PNG_FORMATS = ("gray", "rgba", "rgb48be", "pal8")
 BAD_IMAGES = ("payload", "crc", "size", *INVALID_PNG_FORMATS)
 SOURCES = ("truncated", "gap", "extra", "none", "missing", *BAD_IMAGES)
 ENC = {"gray": "jpeg2000", "codec": "jpeg2000", "gbrp": "libx264rgb"}
+BAD_TASK_IDS = [[-1], [1], [False], [0.0], [0, 0], [0, False], [0, 0.0]]
 BAD_VIDEOS = {
     "audio": "stream counts", "multi": "stream counts",
     "truncated": "Decoded|Cannot decode|Corrupt",
@@ -43,10 +44,8 @@ class _VideoEpisodeEncoder(Protocol):
     def encode_episode_videos(self, episode_index: int) -> object: ...
 
 
-def _bind_video_encoder(
-    dataset: _VideoEpisodeEncoder,
-) -> Callable[[int], object]:
-    return dataset.encode_episode_videos
+def _bind_video_encoder(ds: _VideoEpisodeEncoder) -> Callable[[int], object]:
+    return ds.encode_episode_videos
 
 
 def _recorder(root: Path, *, resume: bool) -> Recorder:
@@ -929,11 +928,28 @@ def test_camera_name_cannot_create_cleanup_marker(
     assert not root.exists()
 
 
+@pytest.mark.parametrize("ids", BAD_TASK_IDS)
+def test_resume_invalid_task_index(tmp_path: Path, ids: list[object]) -> None:
+    root = _saved_root(tmp_path)
+    original = _png_contents(root)
+    tasks = root / "meta/tasks.jsonl"
+    task = json.loads(tasks.read_text())
+    rows = [json.dumps(task | {"task_index": index}) for index in ids]
+    tasks.write_text("\n".join(rows) + "\n")
+    orphan = root / "data/chunk-000/episode_000001.parquet"
+    orphan.write_bytes(b"partial")
+    with pytest.raises(ValueError, match=r"tasks\.jsonl.*task_index"):
+        _recorder(root, resume=True).close()
+    assert orphan.read_bytes() == b"partial"
+    assert _png_contents(root) == original
+
+
 @pytest.mark.parametrize("field, value", [
     ("chunks_size", 0), ("video_path", None), ("data_path", None),
     ("total_frames", None), ("fps", None), ("fps", 0), ("fps", "30"),
     ("robot_type", None), ("codebase_version", None),
     ("total_chunks", None), ("total_videos", None), ("total_tasks", None),
+    ("total_tasks", 0), ("total_tasks", 2),
     ("video_path", "{unknown}.mp4"), ("data_path", "data/x/{.parquet"),
 ])
 def test_resume_names_invalid_info_field(
@@ -1402,7 +1418,7 @@ def test_stats_failure_keeps_pngs(tmp_path: Path, failure: str) -> None:
     def fail_flush(descriptor: int) -> None:
         path = Path(f"/proc/self/fd/{descriptor}").readlink()
         if failure == "flush" and path == stats:
-            raise OSError("stats flush failed")
+            raise OSError(5, "Input/output error")
         real_fsync(descriptor)
         if failure == "late_change" and path == stats.parent:
             stats.write_text("{}")
@@ -1411,15 +1427,13 @@ def test_stats_failure_keeps_pngs(tmp_path: Path, failure: str) -> None:
     with (
         closing(_recorder(root, resume=True)) as recorder,
         patch("os.fsync", side_effect=fail_flush),
-        pytest.raises(error, match="stats"),
+        pytest.raises(error, match=r"stats\.json"),
     ):
         recorder.consolidate(run_compute_stats=True)
     assert _png_contents(root) == original
 
 
-def test_consolidation_checks_all_tables_before_cleanup(
-    tmp_path: Path,
-) -> None:
+def test_consolidation_checks_all_tables(tmp_path: Path) -> None:
     root = _saved_root(tmp_path, 2)
     original = _png_contents(root)
     tables = sorted((root / "data").rglob("*.parquet"))
@@ -1427,7 +1441,6 @@ def test_consolidation_checks_all_tables_before_cleanup(
         tables[1].write_bytes(tables[0].read_bytes())
         with pytest.raises(ValueError, match="episode_index"):
             recorder.consolidate(run_compute_stats=True)
-
     assert _png_contents(root) == original
 
 
@@ -1448,7 +1461,6 @@ def test_late_video_change_preserves_entire_batch(tmp_path: Path) -> None:
         pytest.raises(ValueError, match="video changed"),
     ):
         recorder.consolidate(run_compute_stats=True)
-
     assert _png_contents(root) == original
     with closing(_recorder(root, resume=True)) as resumed:
         resumed.consolidate(run_compute_stats=True)

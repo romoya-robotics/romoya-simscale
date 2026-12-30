@@ -713,12 +713,21 @@ def _metadata_record(path: Path, data: bytes, line: int = 1) -> dict:
 
 
 def _same_file_state(before: os.stat_result, current: os.stat_result) -> bool:
-    return (
-        os.path.samestat(before, current)
-        and before.st_size == current.st_size
-        and before.st_mtime_ns == current.st_mtime_ns
-        and before.st_ctime_ns == current.st_ctime_ns
-    )
+    return _file_state(before) == _file_state(current)
+
+
+def _read_task_map(path: Path, source: BinaryIO) -> dict[int, str]:
+    tasks = {}
+    for line, data in enumerate(source, 1):
+        row = _metadata_record(path, data, line)
+        index = row.get("task_index")
+        if type(index) is not int or index in tasks or not isinstance(row.get("task"), str):
+            raise ValueError(f"Invalid task in {path} at record {line}: {row}")
+        tasks[index] = row["task"]
+    for index in tasks:
+        if not 0 <= index < len(tasks):
+            raise ValueError(f"{path} has invalid task_index={index!r}")
+    return tasks
 
 
 def _sync_file(descriptor: int, path: Path) -> None:
@@ -1061,6 +1070,12 @@ class LeRobotRecorderManager:
             value = info.get(name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{path} has invalid {name}={value!r}")
+
+        tasks = path.with_name("tasks.jsonl")
+        with _open_regular_file(tasks) as source:
+            count = len(_read_task_map(tasks, source))
+        if info["total_tasks"] != count:
+            raise ValueError(f"{path} has total_tasks={info['total_tasks']!r}, expected {count}")
 
         features = info.get("features")
         if not isinstance(features, dict):
@@ -2009,8 +2024,8 @@ class LeRobotRecorderManager:
                 if image_keys and self._checked_image_tables.get(path) != _file_state(state):
                     raise ValueError(f"Embedded image table changed after validation: {path}")
                 self._check_table_schema(meta, path, table.schema_arrow)
-                batches = table.iter_batches(batch_size=16) if image_keys else table.iter_batches()
-                for batch in batches:
+                columns = [name for name in table.schema_arrow.names if name not in image_keys]
+                for batch in table.iter_batches(columns=columns):
                     for name, column in zip(batch.schema.names, batch.columns, strict=True):
                         values = column.flatten() if isinstance(column, pa.FixedSizeListArray) else column
                         if column.null_count or values.null_count:
@@ -2096,14 +2111,7 @@ class LeRobotRecorderManager:
             rows = [_metadata_record(episodes, data, i) for i, data in enumerate(files[episodes], 1)]
             if not _same_json(rows, meta.episodes):
                 raise ValueError(f"{episodes} does not match loaded episodes")
-            saved_tasks = {}
-            for i, data in enumerate(files[tasks], 1):
-                row = _metadata_record(tasks, data, i)
-                index = row.get("task_index")
-                if type(index) is not int or index in saved_tasks or not isinstance(row.get("task"), str):
-                    raise ValueError(f"Invalid task in {tasks} at record {i}: {row}")
-                saved_tasks[index] = row["task"]
-            if saved_tasks != meta.tasks:
+            if _read_task_map(tasks, files[tasks]) != meta.tasks:
                 raise ValueError(f"{tasks} does not match loaded tasks")
             if sync:
                 for path, source in files.items():
