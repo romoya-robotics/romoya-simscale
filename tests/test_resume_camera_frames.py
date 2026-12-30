@@ -1751,6 +1751,26 @@ def test_replay_rejects_fifo(tmp_path: Path, video: bool) -> None:
     assert path.is_fifo()
 
 
+@pytest.mark.parametrize("kind", ["directory", "fifo", "alias"])
+def test_replay_rechecks_other_video(tmp_path: Path, kind: str) -> None:
+    root = _saved_root(tmp_path, 2)
+    original = _png_contents(root)
+    with closing(_recorder(root, resume=True)) as rec:
+        other = root / rec.dataset.meta.get_video_file_path(1, REAR_KEY)
+        other.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "directory":
+            other.mkdir()
+        elif kind == "fifo":
+            os.mkfifo(other)
+        else:
+            front = (root / FRONT_VIDEO).with_name(other.name)
+            _write_media(front, 2)
+            other.hardlink_to(front)
+        with pytest.raises(ValueError, match=re.escape(other.name)):
+            rec.encode_replay_episode_and_cleanup(0)
+    assert _png_contents(root) == original
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_replay_rechecks_other_table(tmp_path: Path, missing: bool) -> None:
     root = _saved_root(tmp_path, 2)
