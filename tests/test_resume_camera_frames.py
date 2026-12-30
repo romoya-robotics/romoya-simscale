@@ -1069,10 +1069,15 @@ def test_consolidation_uses_only_saved_table_order(tmp_path: Path) -> None:
         _record_frames(recorder)
         df = import_module("datasets.data_files")
         lookup = df._get_origin_metadata
-        with patch.object(df, "_get_origin_metadata", wraps=lookup) as calls:
+        discover = df.get_data_patterns
+        with (
+            patch.object(df, "_get_origin_metadata", wraps=lookup) as calls,
+            patch.object(df, "get_data_patterns", wraps=discover) as scans,
+        ):
             assert recorder.save_episode()
             recorder.wait_for_pending_saves()
         calls.assert_not_called()
+        scans.assert_not_called()
         recorder.consolidate()
     assert len(list(root.rglob("*.mp4"))) == 20
     assert not list(root.rglob("*.png"))

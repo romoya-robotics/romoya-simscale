@@ -3,6 +3,7 @@ import enum
 import copy
 import json
 import os
+import re
 import stat
 import struct
 import tempfile
@@ -724,11 +725,19 @@ class _InvalidCameraVideo(RuntimeError):
     pass
 
 
-def _check_training_tables(meta: LeRobotDatasetMetadata, count: int) -> None:
+def _check_training_tables(meta: LeRobotDatasetMetadata, count: int, *, appending: bool = False) -> None:
     from lerobot.common.datasets.utils import DEFAULT_PARQUET_PATH
 
     if meta.data_path == DEFAULT_PARQUET_PATH:
         return
+
+    if appending and count > 1:
+        previous = meta.get_data_file_path(count - 2)
+        current = meta.get_data_file_path(count - 1)
+        if re.sub("[0-9]", "0", str(previous)) == re.sub("[0-9]", "0", str(current)):
+            if not (meta.root / current).is_file():
+                raise ValueError(f"Missing dataset media: {meta.root / current}")
+            return
 
     from glob import has_magic
 
@@ -757,7 +766,7 @@ def _check_training_tables(meta: LeRobotDatasetMetadata, count: int) -> None:
 class RecordingDataset(LeRobotDataset):
     def _save_episode_table(self, episode_buffer: dict, episode_index: int) -> None:
         super()._save_episode_table(episode_buffer, episode_index)
-        _check_training_tables(self.meta, episode_index + 1)
+        _check_training_tables(self.meta, episode_index + 1, appending=True)
 
     def encode_episode_videos(self, episode_index: int) -> dict[str, str]:
         """Escape literal percent signs before LeRobot appends FFmpeg's frame_%06d.png pattern."""
