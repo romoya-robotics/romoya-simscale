@@ -426,13 +426,15 @@ Overlapping encodes in one process share the same FFmpeg directory. Wait for act
 
 Episode saves reject occupied frame, table and video destinations. They also reject symlinks in those paths inside the dataset. Episode saves and consolidation reject hard links to metadata files.
 
-In Python, retry a failed streamed replay flush or save on the same recorder only if the recorder rejected the frame before calling `LeRobotDataset.add_frame`. If a file occupies the frame destination, move it outside the dataset. If the camera folder write check failed, restore access first.
+Before calling `LeRobotDataset.add_frame`, the recorder checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
+
+If an action or state fails the finite-value check, retrying sends the same invalid frame. Correct the source data and replay into a new folder.
 
 If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
 
 The replay CLI exits on these errors. After correcting the cause, rerun the command with a fresh `--output_root`.
 
-Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before and after conversion to the declared feature type.
+Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before and after conversion to the dataset’s storage type. LeRobot stores `float` as 32-bit and `double` as 64-bit.
 
 #### Recording paths
 
@@ -450,7 +452,7 @@ Resume rejects conflicting paths in `meta/info.json` before loading the dataset.
 
 #### Checks before removing source images
 
-Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
+Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. The decoded dimensions must still match after applying EXIF orientation. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
 
 Before deleting source PNGs, the recorder checks the episode and frame numbers in Parquet. It also checks that timestamps start at zero and agree with the decoded videos. Consolidation checks all episodes with source folders before deleting any PNGs. It leaves unrelated files in place. Streamed replay checks one episode at a time. If a check fails, preserve the PNGs and restore the matching table or video from the same run before retrying.
 

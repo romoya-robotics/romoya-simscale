@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import pickle
@@ -82,12 +83,13 @@ def test_camera_shape(
     assert not root.exists()
 
 
-def test_nan_boolean_action(tmp_path: Path) -> None:
-    features = {"action": {"shape": (14,), "dtype": "bool", "names": None}}
+@pytest.mark.parametrize("dtype,value", [("bool", torch.nan), ("float", 1e40)])
+def test_nonfinite_action(tmp_path: Path, dtype: str, value: float) -> None:
+    features = {"action": {"shape": (14,), "dtype": dtype, "names": None}}
     rec = Recorder("local/test", str(tmp_path / "run"), features=features)
     with closing(rec), pytest.raises(ValueError, match=r"Nonfinite.*action"):
         rec.start_recording()
-        rec.record_frame({}, torch.full((1, 14), torch.nan))
+        rec.record_frame({}, torch.full((1, 14), value, dtype=torch.float64))
         rec.save_streamed_replay_episode()
 
 
@@ -685,6 +687,7 @@ def test_image_decoder_settings(
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("damage", [
     "", "size", "null", "missing_bytes", "size_without_png", "bad_payload",
+    "rotated", "rotated_without_png",
 ])
 def test_embedded_camera_cleanup(
     tmp_path: Path, mixed: bool, damage: str
@@ -701,8 +704,9 @@ def test_embedded_camera_cleanup(
         rows = table[REAR_KEY].to_pylist()
         frame = root / REAR_IMAGES / "frame_000001.png"
         assert rows[1]["bytes"] == original[frame]
+        reason = r"rgb2.*frame_000001"
         if damage:
-            if damage != "size":
+            if damage not in ("size", "rotated"):
                 frame.unlink()
                 del original[frame]
             if damage == "null":
@@ -711,6 +715,18 @@ def test_embedded_camera_cleanup(
                 rows[1]["bytes"] = None
             elif damage == "bad_payload":
                 rows[1]["bytes"] = b"invalid image"
+            elif damage.startswith("rotated"):
+                reason += ".*12x16.*16x12"
+                source = io.BytesIO(rows[1]["bytes"])
+                with import_module("PIL.Image").open(source) as image:
+                    exif = image.getexif()
+                    exif[274] = 6
+                    output = io.BytesIO()
+                    image.save(output, format="PNG", exif=exif)
+                rows[1]["bytes"] = output.getvalue()
+                if damage == "rotated":
+                    original[frame] = output.getvalue()
+                    frame.write_bytes(original[frame])
             else:
                 replacement = tmp_path / "different.png"
                 _write_media(replacement, 1, "size")
@@ -719,7 +735,7 @@ def test_embedded_camera_cleanup(
             column = table.column_names.index(REAR_KEY)
             table = table.set_column(column, REAR_KEY, values)
             parquet.write_table(table, path)
-            with pytest.raises(ValueError, match=r"rgb2.*frame_000001"):
+            with pytest.raises(ValueError, match=reason):
                 recorder.consolidate()
             assert _png_contents(root) == original
         else:
@@ -727,7 +743,7 @@ def test_embedded_camera_cleanup(
             assert not list(root.rglob("*.png"))
             saved = parquet.read_table(path)[REAR_KEY].to_pylist()
             assert saved == rows
-    error = pytest.raises(ValueError, match=r"rgb2.*frame_000001")
+    error = pytest.raises(ValueError, match=reason)
     with error if damage else nullcontext(), closing(
         _image_recorder(root, mixed=mixed, resume=True)
     ) as resumed:

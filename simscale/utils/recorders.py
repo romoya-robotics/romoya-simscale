@@ -831,6 +831,7 @@ class LeRobotRecorderManager:
             robot_spec: Task-resolved robot spec that owns the active camera list.
             resume: Append to an existing, structurally complete LeRobot dataset.
         """
+        from datasets import Value
         if type(image_downsample_factor) is not int or image_downsample_factor <= 0:
             raise ValueError(f"image_downsample_factor must be a positive integer, got {image_downsample_factor!r}")
         recording = RecordingCfg(
@@ -889,6 +890,8 @@ class LeRobotRecorderManager:
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
 
+        self._storage_dtypes = {key: np.dtype(Value(features[key]["dtype"]).dtype)
+                                for key in ("action", "observation.state") if key in features}
         for key, feature in features.items():
             if feature["dtype"] in ("image", "video"):
                 _check_camera_key(key)
@@ -1106,8 +1109,7 @@ class LeRobotRecorderManager:
                             raise ValueError(f"{owner} breaks episode order: {path} sorts before {prior_path}")
                     if kind == "video_path" and path.is_relative_to(root / "data"):
                         raise ValueError(f"{owner} must stay outside data/: {path}")
-                    other = additions.get(path) or known.get(path)
-                    if other is not None:
+                    if (other := additions.get(path) or known.get(path)) is not None:
                         raise ValueError(f"{owner} shares destination {path} with {other}")
                     additions[path] = owner
                     owners[owner] = path
@@ -1885,6 +1887,15 @@ class LeRobotRecorderManager:
                                 raise ValueError(f"Missing embedded image bytes for {png}")
                             self._check_camera_png(data, png, height, width)
                             try:
+                                with features[key].decode_example({"bytes": data, "path": None}) as decoded:
+                                    if decoded.size != (width, height) or decoded.mode != "RGB":
+                                        raise ValueError(
+                                            f"{png} decodes to {decoded.width}x{decoded.height} {decoded.mode}, "
+                                            f"expected {width}x{height} RGB"
+                                        )
+                            except (OSError, SyntaxError) as exc:
+                                raise ValueError(f"Cannot decode embedded image {png}: {exc}") from exc
+                            try:
                                 with _open_regular_file(png) as source_png:
                                     if source_png.read() != data:
                                         raise ValueError(f"Embedded image differs from {png}")
@@ -2106,13 +2117,11 @@ class LeRobotRecorderManager:
 
     def _add_checked_frame(self, frame: dict) -> None:
         buffer = self.dataset.episode_buffer
-        for key in ("action", "observation.state"):
-            if key in frame:
-                values, dtype = np.asarray(frame[key]), self.features[key]["dtype"]
+        for key, dtype in self._storage_dtypes.items():
+            if (values := frame.get(key)) is not None:
                 with np.errstate(over="ignore"):
                     if not np.isfinite(values).all() or (values.dtype != dtype and not np.isfinite(values.astype(dtype)).all()):
-                        location = f"episode {buffer['episode_index']} frame {buffer['size']}"
-                        raise ValueError(f"Nonfinite value in {key} for {location}")
+                        raise ValueError(f"Nonfinite value in {key} for episode {buffer['episode_index']} frame {buffer['size']}")
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
