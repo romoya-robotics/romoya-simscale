@@ -1898,3 +1898,71 @@ def test_replay_preserves_source_read_error(tmp_path: Path) -> None:
         rec.encode_replay_episode_and_cleanup(0)
     assert error.value is fault
     assert _png_contents(root) == original
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_replay_reads_only_new_episode_records(
+    tmp_path: Path, append: bool,
+) -> None:
+    root = _saved_root(tmp_path, 1 if append else 3)
+    with (
+        closing(_recorder(root, resume=True)) as rec,
+        patch("simscale.utils.recorders.json", wraps=json) as reader,
+    ):
+        for index in range(3):
+            if append and index:
+                _record_frames(rec)
+                assert rec.save_episode()
+                rec.wait_for_pending_saves()
+            rec.encode_replay_episode_and_cleanup(index)
+        assert not list(root.rglob("*.png"))
+    parsed: list[int] = []
+    for call in reader.loads.call_args_list:
+        row = json.loads(*call.args, **call.kwargs)
+        if "episode_index" in row:
+            parsed.append(row["episode_index"])
+    assert parsed == [0, 1, 2]
+
+
+@pytest.mark.parametrize("damage", ["rewrite", "truncate", "append"])
+def test_replay_rejects_changed_episode_history(
+    tmp_path: Path, damage: str,
+) -> None:
+    root = _saved_root(tmp_path, 2)
+    path = root / "meta/episodes.jsonl"
+    with closing(_recorder(root, resume=True)) as rec:
+        rec.encode_replay_episode_and_cleanup(0)
+        original = _png_contents(root)
+        rows = path.read_bytes().splitlines(keepends=True)
+        saved = path.stat()
+        if damage == "rewrite":
+            path.write_bytes(rows[1] + rows[0])
+        elif damage == "truncate":
+            path.write_bytes(rows[0])
+        else:
+            path.write_bytes(b"".join(rows) + rows[1])
+        os.utime(path, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        with pytest.raises(ValueError, match=r"episodes\.jsonl"):
+            rec.encode_replay_episode_and_cleanup(1)
+        assert _png_contents(root) == original
+        path.write_bytes(b"".join(rows))
+        rec.encode_replay_episode_and_cleanup(1)
+    assert not list(root.rglob("*.png"))
+
+
+def test_replay_appends_to_history_without_final_newline(
+    tmp_path: Path,
+) -> None:
+    root = _saved_root(tmp_path)
+    path = root / "meta/episodes.jsonl"
+    path.write_bytes(path.read_bytes().rstrip(b"\n"))
+    with closing(_recorder(root, resume=True)) as rec:
+        rec.encode_replay_episode_and_cleanup(0)
+        _record_frames(rec, 3)
+        assert rec.save_episode()
+        rec.wait_for_pending_saves()
+        rec.encode_replay_episode_and_cleanup(1)
+        rec.consolidate()
+    assert not list(root.rglob("*.png"))
+    rows = path.read_bytes().splitlines()
+    assert [json.loads(row)["length"] for row in rows] == [2, 3]
