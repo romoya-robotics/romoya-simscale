@@ -113,14 +113,19 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
         assert video.streams.video[0].frames == frames
 
 
-def _png_contents(root: Path) -> dict[Path, bytes]:
-    images = {path: path.read_bytes() for path in root.rglob("*.png")}
+def _png_contents(root: Path, linked: Path | None = None) -> dict[Path, bytes]:
+    images: dict[Path, bytes] = {}
+    for path in root.rglob("*.png"):
+        assert path == linked or path.resolve() == path, path
+        assert path.is_file(), path
+        images[path] = path.read_bytes()
     assert images
     return images
 
 
 def _assert_pngs_preserved(previous: dict[Path, bytes]) -> None:
     for path, content in previous.items():
+        assert path.resolve() == path and path.is_file(), path
         assert path.read_bytes() == content, path
 
 
@@ -628,8 +633,7 @@ def test_resume_preserves_pngs_for_hardlinked_videos(
     tmp_path: Path, scope: str
 ) -> None:
     root = _saved_root(tmp_path, 2 if scope == "later_episode" else 1)
-    first = root / FRONT_VIDEO
-    other = root / REAR_VIDEO
+    first, other = root / FRONT_VIDEO, root / REAR_VIDEO
     if scope == "later_episode":
         other = first.with_name("episode_000001.mp4")
     _write_media(first, 2)
@@ -645,12 +649,9 @@ def test_resume_preserves_pngs_for_hardlinked_videos(
     assert first.read_bytes() == original_video
 
 
-def test_replay_accepts_video_hardlinked_to_external_backup(
-    tmp_path: Path,
-) -> None:
+def test_replay_accepts_external_video_hardlink(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
-    first = root / FRONT_VIDEO
-    second = root / REAR_VIDEO
+    first, second = root / FRONT_VIDEO, root / REAR_VIDEO
     _write_media(first, 2)
     _write_media(second, 2)
     backup = tmp_path / "backup.mp4"
@@ -710,8 +711,7 @@ def test_replay_rejects_late_video_symlink(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
-        front = root / FRONT_VIDEO
-        rear = root / REAR_VIDEO
+        front, rear = root / FRONT_VIDEO, root / REAR_VIDEO
         _write_media(front, 2)
         original_video = front.read_bytes()
         rear.parent.mkdir(parents=True, exist_ok=True)
@@ -790,14 +790,14 @@ def test_replay_rejects_linked_png_source(tmp_path: Path) -> None:
     with closing(_recorder(root, resume=True)) as recorder:
         source.replace(backup)
         source.symlink_to(backup)
-        images = _png_contents(root)
+        images = _png_contents(root, linked=source)
         with pytest.raises(ValueError, match="camera image"):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert backup.is_file()
     assert source.is_symlink()
     assert source.readlink() == backup
-    assert _png_contents(root) == images
+    assert _png_contents(root, linked=source) == images
     assert len(list((root / REAR_IMAGES).glob("*.png"))) == 2
 
 
@@ -883,9 +883,7 @@ def test_resume_rejects_zero_count_with_episode_entry(tmp_path: Path) -> None:
     assert (root / "meta/episodes.jsonl").is_file()
 
 
-def test_replay_rejects_late_video_parent_link_before_write(
-    tmp_path: Path,
-) -> None:
+def test_replay_rejects_late_video_parent_link(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
@@ -1029,9 +1027,8 @@ def test_replay_rejects_other_episode_media_link(
             media.parent.mkdir(parents=True, exist_ok=True)
         original_media = outside.read_bytes()
         media.symlink_to(outside)
-        reason = "media path changed through a symlink"
-        error = rf"{reason}: {re.escape(str(media))}"
-        with pytest.raises(ValueError, match=error):
+        msg = rf"media path changed through a symlink: {re.escape(str(media))}"
+        with pytest.raises(ValueError, match=msg):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
