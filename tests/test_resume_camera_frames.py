@@ -1,6 +1,8 @@
+import errno
 import json
 import os
 import re
+import struct
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -2020,3 +2022,211 @@ def test_incomplete_stats_preserve_sources(
         rec.consolidate(run_compute_stats=True)
     assert not list(root.rglob("*.png"))
     assert fields <= json.loads(path.read_text())["action"].keys()
+
+
+def test_failed_table_flush_prevents_publication(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    history = root / "meta/episodes.jsonl"
+    original = history.read_bytes()
+    sync = os.fsync
+
+    def reject_table(fd: int) -> None:
+        path = Path(f"/proc/self/fd/{fd}").readlink()
+        if path.suffix == ".parquet":
+            raise OSError(5, "table flush failed")
+        sync(fd)
+
+    with closing(_recorder(root, resume=True)) as rec:
+        _record_frames(rec)
+        with patch("os.fsync", reject_table):
+            assert rec.save_episode()
+            with pytest.raises(OSError, match=r"episode_000001\.parquet"):
+                rec.wait_for_pending_saves()
+        assert history.read_bytes() == original
+        assert rec.dataset.meta.total_episodes == 1
+    assert len(_png_contents(root)) == 8
+
+
+def test_consolidation_keeps_late_info_change(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    info = root / "meta/info.json"
+    original = _png_contents(root)
+    sync = os.fsync
+
+    def change_info(fd: int) -> None:
+        path = Path(f"/proc/self/fd/{fd}").readlink()
+        sync(fd)
+        if path.name == "info.json" and path != info:
+            info.write_text("{}")
+
+    with (
+        closing(_recorder(root, resume=True)) as rec,
+        patch("os.fsync", change_info),
+        pytest.raises(ValueError, match=r"info\.json"),
+    ):
+        rec.consolidate()
+    assert info.read_text() == "{}"
+    assert _png_contents(root) == original
+
+
+def test_empty_flush_marker_names_unknown_path(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    marker = root / "meta/.cleanup-sync-failed"
+    marker.touch()
+    with pytest.raises(ValueError, match="unknown") as error:
+        _recorder(root, resume=True).close()
+    assert str(marker) in str(error.value)
+    assert marker.exists()
+
+
+def test_staged_flush_failure_identifies_temporary_file(
+    tmp_path: Path,
+) -> None:
+    root = _saved_root(tmp_path)
+    original = _png_contents(root)
+    info = root / "meta/info.json"
+    before = info.read_bytes()
+    sync = os.fsync
+    failed: list[Path] = []
+
+    def fail_staged(fd: int) -> None:
+        path = Path(f"/proc/self/fd/{fd}").readlink()
+        if path.name == "info.json" and path != info:
+            failed.append(path)
+            raise OSError(5, "Input/output error")
+        sync(fd)
+
+    with (
+        closing(_recorder(root, resume=True)) as rec,
+        patch("os.fsync", fail_staged),
+        pytest.raises(OSError) as error,
+    ):
+        rec.consolidate()
+    assert info.read_bytes() == before
+    assert _png_contents(root) == original
+    staged, = failed
+    assert error.value.filename == str(staged)
+    assert (root / "meta/.cleanup-sync-failed").read_text() == str(staged)
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o2640])
+def test_consolidation_preserves_info_permissions(
+    tmp_path: Path, mode: int,
+) -> None:
+    root = _saved_root(tmp_path)
+    info = root / "meta/info.json"
+    info.chmod(mode)
+    with closing(_recorder(root, resume=True)) as rec:
+        rec.consolidate()
+    assert info.stat().st_mode & 0o7777 == mode
+    assert not list(root.rglob("*.png"))
+
+
+@pytest.mark.parametrize("width", [0, 1, 13])
+def test_invalid_action_stats_width(tmp_path: Path, width: int) -> None:
+    root = _saved_root(tmp_path)
+    original = _png_contents(root)
+    fields = ("mean", "std", "min", "max")
+    stats = {"action": {key: [0.0] * width for key in fields}}
+    (root / "meta/stats.json").write_text(json.dumps(stats))
+    with closing(_recorder(root, resume=True)) as rec:
+        with pytest.raises(ValueError, match=r"stats\.json.*action"):
+            rec.encode_replay_episode_and_cleanup(0)
+        assert _png_contents(root) == original
+
+
+def test_consolidation_preserves_info_acl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _saved_root(tmp_path)
+    info = root / "meta/info.json"
+    name = "system.posix_acl_access"
+    entries = [(1, 6, -1), (2, 4, 65534), (4, 0, -1), (16, 4, -1), (32, 0, -1)]
+    acl = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHi", *entry) for entry in entries
+    )
+    try:
+        os.setxattr(info, name, acl)
+    except OSError as exc:
+        if exc.errno != errno.ENOTSUP:
+            raise
+        attributes = {(info.stat().st_ino, name): acl}
+
+        def read_acl(
+            file: Path | int, key: str, *, follow_symlinks: bool = True,
+        ) -> bytes:
+            state = (
+                os.fstat(file) if isinstance(file, int)
+                else file.stat(follow_symlinks=follow_symlinks)
+            )
+            try:
+                return attributes[state.st_ino, key]
+            except KeyError:
+                raise OSError(errno.ENODATA, "No access list") from None
+
+        def write_acl(file: int, key: str, value: bytes) -> None:
+            attributes[os.fstat(file).st_ino, key] = value
+
+        monkeypatch.setattr(os, "getxattr", read_acl)
+        monkeypatch.setattr(os, "setxattr", write_acl)
+    with closing(_recorder(root, resume=True)) as rec:
+        rec.consolidate()
+    assert os.getxattr(info, name) == acl
+    assert not list(root.rglob("*.png"))
+
+
+def test_consolidation_rejects_silent_mode_change(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    original = _png_contents(root)
+    info = root / "meta/info.json"
+    before = info.read_bytes()
+    info.chmod(0o2640)
+    assert info.stat().st_mode & 0o7777 == 0o2640
+    chmod = os.fchmod
+
+    def drop_group_id(fd: int, mode: int) -> None:
+        chmod(fd, mode & ~0o2000)
+
+    with (
+        closing(_recorder(root, resume=True)) as rec,
+        patch("os.fchmod", drop_group_id),
+        pytest.raises(OSError, match=r"info\.json"),
+    ):
+        rec.consolidate()
+    assert info.read_bytes() == before
+    assert info.stat().st_mode & 0o7777 == 0o2640
+    assert _png_contents(root) == original
+
+
+def test_consolidation_without_acl_support(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    info = root / "meta/info.json"
+    info.chmod(0o600)
+    unsupported = OSError(errno.ENOTSUP, "Operation not supported")
+    with (
+        closing(_recorder(root, resume=True)) as rec,
+        patch("os.listxattr", side_effect=unsupported),
+        patch("os.getxattr", side_effect=unsupported),
+    ):
+        rec.consolidate()
+    assert info.stat().st_mode & 0o7777 == 0o600
+    assert not list(root.rglob("*.png"))
+
+
+def test_consolidation_interrupted_after_replace(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    info = root / "meta/info.json"
+    original = _png_contents(root)
+    replace = os.replace
+
+    def interrupt(source: Path, target: Path) -> None:
+        replace(source, target)
+        if target == info:
+            raise KeyboardInterrupt
+
+    with closing(_recorder(root, resume=True)) as rec:
+        with patch("os.replace", interrupt), pytest.raises(KeyboardInterrupt):
+            rec.consolidate()
+        assert _png_contents(root) == original
+        rec.consolidate()
+    assert not list(root.rglob("*.png"))
