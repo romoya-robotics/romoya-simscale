@@ -72,12 +72,13 @@ def test_video_shape(tmp_path: Path, shape: list[float]) -> None:
     assert not root.exists()
 
 
-def test_nan_boolean_action(tmp_path: Path) -> None:
-    features = {"action": {"shape": (14,), "dtype": "bool", "names": None}}
+@pytest.mark.parametrize("dtype,value", [("bool", torch.nan), ("float", 1e40)])
+def test_nonfinite_action(tmp_path: Path, dtype: str, value: float) -> None:
+    features = {"action": {"shape": (14,), "dtype": dtype, "names": None}}
     rec = Recorder("local/test", str(tmp_path / "run"), features=features)
     with closing(rec), pytest.raises(ValueError, match=r"Nonfinite.*action"):
         rec.start_recording()
-        rec.record_frame({}, torch.full((1, 14), torch.nan))
+        rec.record_frame({}, torch.full((1, 14), value, dtype=torch.float64))
         rec.save_streamed_replay_episode()
 
 

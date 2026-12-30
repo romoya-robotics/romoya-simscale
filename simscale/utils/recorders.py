@@ -950,8 +950,7 @@ class LeRobotRecorderManager:
                             raise ValueError(f"{owner} breaks episode order: {path} sorts before {prior_path}")
                     if kind == "video_path" and path.is_relative_to(root / "data"):
                         raise ValueError(f"{owner} must stay outside data/: {path}")
-                    other = additions.get(path) or known.get(path)
-                    if other is not None:
+                    if (other := additions.get(path) or known.get(path)) is not None:
                         raise ValueError(f"{owner} shares destination {path} with {other}")
                     additions[path] = owner
                     owners[owner] = path
