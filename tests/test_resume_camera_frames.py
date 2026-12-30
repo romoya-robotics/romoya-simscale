@@ -13,10 +13,8 @@ import pytest
 import torch
 
 from simscale.utils.recorders import LeRobotRecorderManager as Recorder
-from simscale.utils.video_tools import (
-    find_working_video_tools,
-    working_video_tools_on_path,
-)
+from simscale.utils.video_tools import find_working_video_tools
+from simscale.utils.video_tools import working_video_tools_on_path as on_path
 
 REAR_KEY = "observation.images.rgb2"
 REAR_VIDEO = f"videos/chunk-000/{REAR_KEY}/episode_000000.mp4"
@@ -204,19 +202,19 @@ def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     entered, release = Event(), Event()
 
     def encode() -> None:
-        with working_video_tools_on_path():
+        with on_path():
             entered.set()
             assert release.wait(5)
             assert os.environ["PATH"] == f"{tools}{os.pathsep}{original_path}"
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with working_video_tools_on_path():
+        with on_path():
             worker = pool.submit(encode)
             assert entered.wait(5)
         finder = "simscale.utils.video_tools.find_working_video_tools"
         other = patch(finder, return_value=tools / "other")
         conflict = pytest.raises(RuntimeError, match="other")
-        with other, conflict, working_video_tools_on_path():
+        with other, conflict, on_path():
             pytest.fail("conflicting tool directory accepted")
         release.set()
         worker.result(timeout=5)

@@ -700,10 +700,11 @@ class LeRobotRecorderManager:
     saves sequentially.
 
     Usage:
-        1. Initialize with features, fps, and output path.
+        1. Initialize the recorder and call start_recording().
         2. Call record_frame() each step with observation data.
         3. Call save_episode() when episode completes.
-        4. Call consolidate() at the end to encode videos and compute stats.
+        4. Call consolidate() to encode videos or consolidate(run_compute_stats=True) to also compute statistics.
+        5. Call close() when finished.
     """
 
     def __init__(
@@ -1467,7 +1468,9 @@ class LeRobotRecorderManager:
         self._pending_replay_encodes.append(future)
 
     def _check_camera_sequence(self, episode_index: int, key: str, expected_frames: int) -> None:
-        height, width = self.dataset.meta.features[key]["shape"][:2]
+        feature = self.dataset.meta.features[key]
+        names = feature.get("names") if feature["dtype"] == "image" else None
+        height, width = feature["shape"][1:] if names and names[0] in ("channel", "channels") else feature["shape"][:2]
         image_dir = self.dataset._get_image_file_path(episode_index, key, 0).parent
         self._require_unlinked_path(image_dir)
         image_count = sum(1 for _ in image_dir.glob("frame_*.png"))
