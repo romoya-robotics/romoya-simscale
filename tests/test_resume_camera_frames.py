@@ -115,6 +115,11 @@ def _png_contents(root: Path) -> dict[Path, bytes]:
     return images
 
 
+def _assert_pngs_preserved(previous: dict[Path, bytes]) -> None:
+    for path, content in previous.items():
+        assert path.read_bytes() == content, path
+
+
 def _saved_root(tmp_path: Path, count: int = 1) -> Path:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
@@ -873,6 +878,7 @@ def test_replay_rejects_late_video_parent_link_before_write(
 
 def test_save_rejects_late_table_link_before_write(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
+    previous = _png_contents(root)
     outside = tmp_path / "outside.parquet"
     outside.write_bytes(b"keep")
 
@@ -885,6 +891,7 @@ def test_save_rejects_late_table_link_before_write(tmp_path: Path) -> None:
             assert recorder.save_episode()
             recorder.wait_for_pending_saves()
 
+    _assert_pngs_preserved(previous)
     assert table.readlink() == outside
     assert outside.read_bytes() == b"keep"
 
@@ -1030,6 +1037,7 @@ def test_new_frame_link_cannot_redirect_image_write(
     tmp_path: Path, mode: str
 ) -> None:
     root = _saved_root(tmp_path)
+    previous = _png_contents(root)
     outside = tmp_path / "outside.png"
     outside.write_bytes(b"preserve this file")
     with closing(_recorder(root, resume=True)) as recorder:
@@ -1046,6 +1054,7 @@ def test_new_frame_link_cannot_redirect_image_write(
                 assert recorder.save_episode()
                 recorder.wait_for_pending_saves()
 
+    _assert_pngs_preserved(previous)
     assert frame.readlink() == outside
     assert outside.read_bytes() == b"preserve this file"
 
@@ -1071,6 +1080,7 @@ def test_linked_info_cannot_redirect_metadata_write(
     tmp_path: Path, timing: str
 ) -> None:
     root = _saved_root(tmp_path)
+    previous = _png_contents(root)
     info = root / "meta/info.json"
     outside = tmp_path / "outside-info.json"
     original = info.read_bytes()
@@ -1088,6 +1098,7 @@ def test_linked_info_cannot_redirect_metadata_write(
                 assert recorder.save_episode()
                 recorder.wait_for_pending_saves()
 
+    _assert_pngs_preserved(previous)
     assert info.readlink() == outside
     assert outside.read_bytes() == original
 
@@ -1097,6 +1108,7 @@ def test_new_episode_does_not_overwrite_existing_media(
     tmp_path: Path, kind: str
 ) -> None:
     root = _saved_root(tmp_path)
+    previous = _png_contents(root)
     first = root / "data/chunk-000/episode_000000.parquet"
     original = first.read_bytes()
     if kind == "image":
@@ -1117,6 +1129,7 @@ def test_new_episode_does_not_overwrite_existing_media(
             assert recorder.save_episode()
             recorder.wait_for_pending_saves()
 
+    _assert_pngs_preserved(previous)
     assert first.read_bytes() == original
     if kind == "hardlink":
         assert os.path.samestat(first.lstat(), target.lstat())
