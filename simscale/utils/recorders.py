@@ -15,11 +15,12 @@ from pathlib import Path
 from threading import Lock
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import TYPE_CHECKING, BinaryIO, Mapping, Sequence
+from typing import BinaryIO, Mapping, Sequence
 
 import numpy as np
 import torch
 import cv2
+from PIL import Image
 
 from isaaclab.utils import configclass
 from isaaclab.utils.datasets import HDF5DatasetFileHandler, EpisodeData
@@ -32,9 +33,6 @@ from simscale.datasets.metadata import is_finalized_success
 from simscale.robot.spec import get_robot
 from simscale.utils.video_tools import find_working_video_tools, working_video_tools_on_path
 from simscale.utils.frame_buffer import DiskFrameBuffer
-
-if TYPE_CHECKING:
-    from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 
 
 class StreamWriteMode(enum.Enum):
@@ -750,7 +748,6 @@ class LeRobotRecorderManager:
             robot_spec: Task-resolved robot spec that owns the active camera list.
             resume: Append to an existing, structurally complete LeRobot dataset.
         """
-        from datasets import Value
         if type(image_downsample_factor) is not int or image_downsample_factor <= 0:
             raise ValueError(f"image_downsample_factor must be a positive integer, got {image_downsample_factor!r}")
         recording = RecordingCfg(
@@ -879,8 +876,8 @@ class LeRobotRecorderManager:
                 image_writer_threads=image_writer_threads,
             )
 
-        self._storage_dtypes = {key: np.dtype(Value(feature["dtype"]).dtype)
-                                for key, feature in self.dataset.features.items() if key in ("action", "observation.state")}
+        self._storage_dtypes = {key: np.dtype(getattr(column, "feature", column).dtype)
+                                for key, column in self.dataset.hf_features.items() if key in ("action", "observation.state")}
         print(f"[LeRobotRecorder] Initialized with {len(features)} features")
 
     def _validate_resume_compatibility(self, features: dict, robot_type: str) -> None:
@@ -919,7 +916,8 @@ class LeRobotRecorderManager:
                 f"Existing={sorted(existing_tasks)!r}, requested={self.task_name!r}"
             )
 
-    def _validate_media_paths(self, meta: "LeRobotDatasetMetadata", episode_count: int) -> None:
+    def _validate_media_paths(self, episode_count: int) -> None:
+        meta = self.dataset.meta
         root = self.root.resolve()
         video_keys = tuple(meta.video_keys)
         for key in video_keys:
@@ -935,8 +933,7 @@ class LeRobotRecorderManager:
             owners: dict[str, Path] = {}
             for index in range(start, episode_count):
                 media = [("data_path", "", meta.get_data_file_path(index))]
-                for key in video_keys:
-                    media.append(("video_path", f" camera {key}", meta.get_video_file_path(index, key)))
+                media.extend(("video_path", f" camera {key}", meta.get_video_file_path(index, key)) for key in video_keys)
                 for kind, camera_label, relative in media:
                     owner = f"{kind} for episode {index}{camera_label}"
                     if relative.is_absolute() or ".." in relative.parts:
@@ -1285,7 +1282,7 @@ class LeRobotRecorderManager:
 
         Returns:
             A dict of LeRobot feature keys for this environment: ``action`` (14,),
-            ``observation.state`` (14,) float32, and each configured
+            ``observation.state`` (14,) at input precision, and each configured
             ``observation.images.*`` as an ``(H, W, 3)`` uint8 array.
         """
         frame = {"action": actions_np[env_id].copy()}
@@ -1315,7 +1312,7 @@ class LeRobotRecorderManager:
             else:
                 state = np.concatenate([left_joint_pos, right_joint_pos])
             if len(state) == 14:
-                frame["observation.state"] = state.astype(np.float32)
+                frame["observation.state"] = state
 
         # Map each camera's policy RGB obs (<name>_camera_rgb) to its LeRobot key
         # (observation.images.<lerobot_key>), both from the robot config.
@@ -1635,13 +1632,18 @@ class LeRobotRecorderManager:
         buffer = self.dataset.episode_buffer
         for key, dtype in self._storage_dtypes.items():
             if (values := frame.get(key)) is not None:
-                finite = np.isfinite(values)
-                if values.dtype != dtype and finite.all():
-                    with np.errstate(over="ignore"):
-                        finite = np.isfinite(values.astype(dtype))
-                if not finite.all():
-                    i = finite.argmin()
-                    raise ValueError(f"Nonfinite value in {key} for episode {buffer['episode_index']} frame {buffer['size']}: "
+                valid = np.isfinite(values)
+                if values.dtype != dtype and valid.all():
+                    if dtype.kind in "iu":
+                        limits = np.iinfo(dtype)
+                        valid = np.array([limits.min <= v <= limits.max and v == int(v) for v in values.tolist()])
+                    else:
+                        with np.errstate(over="ignore"):
+                            valid = np.isfinite(values.astype(dtype))
+                if not valid.all():
+                    i = valid.argmin()
+                    reason = "Invalid integer" if dtype.kind in "iu" and np.isfinite(values[i]) else "Nonfinite"
+                    raise ValueError(f"{reason} value in {key} for episode {buffer['episode_index']} frame {buffer['size']}: "
                                      f"{key}[{i}]={values[i]} as {dtype}")
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
@@ -1649,6 +1651,8 @@ class LeRobotRecorderManager:
             if buffer["size"] == 0:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tempfile.NamedTemporaryFile(dir=path.parent).close()
+            if (image := frame.get(key)) is not None and image.shape[0] in (1, 3):
+                frame = {**frame, key: Image.fromarray(image)}
         self.dataset.add_frame(frame)
 
     def _check_camera_images(self) -> None:
@@ -1665,21 +1669,18 @@ class LeRobotRecorderManager:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(check, keys))
 
-    def _check_new_video_targets(self, episode_index: int) -> None:
-        root = self.root.resolve()
-        with self._media_paths_lock:
-            for key in self.dataset.meta.video_keys:
-                path = self._validated_media_owners[f"video_path for episode {episode_index} camera {key}"]
-                self._check_write_target(self.root / path.relative_to(root))
-
     def _save_checked_episode(self, episode_index: int, *, encode_videos: bool) -> None:
         meta = self.dataset.meta
-        self._validate_media_paths(meta, episode_index + 1)
+        self._validate_media_paths(episode_index + 1)
         tools = working_video_tools_on_path() if encode_videos and meta.video_keys else nullcontext()
         with tools, self._metadata_write_lock:
             self._check_metadata_targets()
             self._check_write_target(self.root / meta.get_data_file_path(episode_index))
-            self._check_new_video_targets(episode_index)
+            with self._media_paths_lock:
+                root = self.root.resolve()
+                for key in meta.video_keys:
+                    path = self._validated_media_owners[f"video_path for episode {episode_index} camera {key}"]
+                    self._check_write_target(self.root / path.relative_to(root))
             self.dataset.save_episode(task=self.task_name, encode_videos=encode_videos)
 
     def _do_save_episode_sync(self, frames: list | DiskFrameBuffer, encode_videos: bool) -> None:

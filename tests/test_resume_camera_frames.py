@@ -1,8 +1,7 @@
 import json
 import os
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import closing
 from importlib import import_module
 from pathlib import Path
 from threading import Event
@@ -11,14 +10,15 @@ from unittest.mock import Mock, patch
 import av
 import pytest
 import torch
+from PIL import Image
 
 from simscale.utils.recorders import LeRobotRecorderManager as Recorder
-from simscale.utils.video_tools import find_working_video_tools
+from simscale.utils.video_tools import find_working_video_tools as find_tools
 from simscale.utils.video_tools import working_video_tools_on_path as on_path
 
 REAR_KEY = "observation.images.rgb2"
 REAR_VIDEO = f"videos/chunk-000/{REAR_KEY}/episode_000000.mp4"
-REAR_IMAGES = f"images/{REAR_KEY}/episode_000000"
+REAR_FRAME = f"images/{REAR_KEY}/episode_000000/frame_000001.png"
 FRONT_VIDEO = "videos/chunk-000/observation.images.rgb1/episode_000000.mp4"
 
 
@@ -71,11 +71,14 @@ def test_camera_shape(tmp_path: Path, shape: list[float]) -> None:
         assert not root.exists()
 
 
-@pytest.mark.parametrize("dtype,value", [("bool", torch.nan), ("float", 1e40)])
-def test_nonfinite_action(tmp_path: Path, dtype: str, value: float) -> None:
+@pytest.mark.parametrize("dtype,value", [
+    ("bool", torch.nan), ("float", 1e40), ("int32", 3e9),
+    ("uint8", -1), ("int64", 1.5)])
+def test_invalid_action(tmp_path: Path, dtype: str, value: float) -> None:
     features = {"action": {"shape": (14,), "dtype": dtype, "names": None}}
     rec = Recorder("local/test", str(tmp_path / "run"), features=features)
-    with closing(rec), pytest.raises(ValueError, match=r"Nonfinite.*action"):
+    reason = "Invalid integer" if "int" in dtype else "Nonfinite"
+    with closing(rec), pytest.raises(ValueError, match=rf"{reason}.*action"):
         rec.start_recording()
         rec.record_frame({}, torch.full((1, 14), value, dtype=torch.float64))
         rec.save_streamed_replay_episode()
@@ -90,7 +93,7 @@ def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
             denied = patch(target, side_effect=PermissionError)
             with denied, pytest.raises(PermissionError):
                 recorder.save_streamed_replay_episode()
-        blocked = root / REAR_IMAGES / "frame_000001.png"
+        blocked = root / REAR_FRAME
         blocked.parent.mkdir(parents=True, exist_ok=True)
         blocked.write_bytes(b"occupied")
         with pytest.raises(ValueError, match=r"frame_000001\.png"):
@@ -113,31 +116,21 @@ def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
             assert means == pytest.approx(rgb, abs=4)
 
 
-def _write_media(path: Path, frames: int, damage: str = "none") -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg = find_working_video_tools() / "ffmpeg"
-    args = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"]
-    args += ["color=s=16x12:r=30", "-frames:v", str(frames), "-threads", "1"]
-    subprocess.run([ffmpeg, *args, path], check=True)
-    if damage == "payload":
-        data = bytearray(path.read_bytes())
-        pos = data.index(b"IDAT")
-        data[pos + 4] ^= 255
-        path.write_bytes(data)
-
-
 @pytest.mark.parametrize("mode", ["deferred", "replay", "inline"])
 @pytest.mark.parametrize("damage", ["size", "payload"])
 def test_bad_png_on_save(tmp_path: Path, mode: str, damage: str) -> None:
     root = tmp_path / "recording"
+    original = Image.Image.save
 
-    def save(path: str) -> None:
-        bad = Path(path) == root / REAR_IMAGES / "frame_000001.png"
-        _write_media(Path(path), 1, "payload" if bad else "none")
+    def save(image: Image.Image, path: Path) -> None:
+        original(image, path)
+        if damage == "payload" and path == root / REAR_FRAME:
+            data = bytearray(path.read_bytes())
+            data[data.index(b"IDAT") + 4] ^= 255
+            path.write_bytes(data)
 
-    writer = patch("PIL.Image.Image.save", side_effect=save)
     with (
-        writer if damage == "payload" else nullcontext(),
+        patch.object(Image.Image, "save", save),
         pytest.raises(OSError, match=r"rgb2/episode_000000/frame_000001\.png"),
         closing(_recorder(root, resume=False)) as recorder,
     ):
@@ -163,8 +156,7 @@ def test_deferred_path_checks_are_linear(tmp_path: Path) -> None:
                 _record_frames(recorder)
                 assert recorder.save_episode()
             recorder.wait_for_pending_saves()
-        assert data.call_count <= 30
-        assert video.call_count <= 30
+        assert max(data.call_count, video.call_count) <= 30
         assert recorder.episode_count == 10
 
         info = root / "meta/info.json"
@@ -180,8 +172,7 @@ def test_save_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
         _record_frames(recorder)
-        tools = find_working_video_tools()
-        monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(tools))
+        monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(find_tools()))
         monkeypatch.setenv("PATH", "")
         assert recorder.save_episode(encode_videos=True)
         recorder.wait_for_pending_saves()
@@ -190,7 +181,7 @@ def test_save_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    tools = find_working_video_tools()
+    tools = find_tools()
     original_path = "/bin"
     monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(tools))
     monkeypatch.setenv("PATH", original_path)
@@ -208,10 +199,8 @@ def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
             assert entered.wait(5)
         finder = "simscale.utils.video_tools.find_working_video_tools"
         other = patch(finder, return_value=tools / "other")
-        conflict = pytest.raises(RuntimeError, match="other")
-        with other, conflict, on_path():
+        with other, pytest.raises(RuntimeError, match="other"), on_path():
             pytest.fail("conflicting tool directory accepted")
         release.set()
         worker.result(timeout=5)
-
     assert os.environ["PATH"] == original_path

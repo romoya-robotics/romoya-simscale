@@ -422,7 +422,7 @@ For custom video features, specify the final RGB shape as a list or tuple of Pyt
 
 For embedded RGB images, use positive dimensions in the same order. If the first axis is named `channel` or `channels`, declare `(3, height, width)`. The input pixels still use height, width, channel order. Only video dimensions must be even.
 
-LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. Camera write tests also use the `lavfi` input and the `png` encoder. The CI probe also checks MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `jpeg2000` and `libx264rgb` encoders.
+LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. The CI probe also checks the `lavfi` input, MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `png`, `jpeg2000` and `libx264rgb` encoders.
 
 Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
 
@@ -430,7 +430,7 @@ Episode saves reject occupied frame, table and video destinations and symlinks i
 
 Before calling `LeRobotDataset.add_frame`, the recorder checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
 
-The recorder checks every action and state column in the opened dataset, even when the resume request lists only a subset. A finite value can overflow the storage type. The error identifies the element, source value and storage type. Retrying sends the same invalid frame. Correct the source data and replay into a new folder.
+The recorder checks every action and state column against the table schema, even when the resume request lists only a subset. A finite value can overflow the storage type. Integer columns also reject fractional values. The error identifies the element, source value and storage type. Retrying sends the same invalid frame. Correct the source data and replay into a new folder.
 
 If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
 
