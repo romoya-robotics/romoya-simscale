@@ -417,14 +417,15 @@ def test_resume_rejects_zero_count_with_episode_entry(tmp_path: Path) -> None:
     assert (root / "meta/episodes.jsonl").is_file()
 
 
-def test_resume_rejects_wrong_total_frames(tmp_path: Path) -> None:
+@pytest.mark.parametrize("field", ["total_frames", "total_videos"])
+def test_resume_rejects_wrong_total(tmp_path: Path, field: str) -> None:
     root = _saved_root(tmp_path)
     info_path = root / "meta/info.json"
     info = json.loads(info_path.read_text())
-    info["total_frames"] = 1
+    info[field] = 1
     info_path.write_text(json.dumps(info))
 
-    with pytest.raises(ValueError, match="total_frames"):
+    with pytest.raises(ValueError, match=field):
         _recorder(root, resume=True).close()
     assert len(list(root.rglob("*.png"))) == 4
 
@@ -602,9 +603,9 @@ def test_quarantine_cannot_create_cleanup_marker(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-@pytest.mark.parametrize("damaged", [False, True])
+@pytest.mark.parametrize("damage", ["", "size", "null", "missing_bytes"])
 def test_embedded_camera_cleanup(
-    tmp_path: Path, mixed: bool, damaged: bool
+    tmp_path: Path, mixed: bool, damage: str
 ) -> None:
     root = tmp_path / "recording"
     robot = Mock(camera_names=["rgb1", "rgb2"], camera_lerobot_key=str)
@@ -630,10 +631,18 @@ def test_embedded_camera_cleanup(
         rows = table[REAR_KEY].to_pylist()
         frame = root / REAR_IMAGES / "frame_000001.png"
         assert rows[1]["bytes"] == original[frame]
-        if damaged:
-            replacement = tmp_path / "different.png"
-            _write_media(replacement, 1, "size")
-            rows[1]["bytes"] = replacement.read_bytes()
+        if damage:
+            if damage == "size":
+                replacement = tmp_path / "different.png"
+                _write_media(replacement, 1, "size")
+                rows[1]["bytes"] = replacement.read_bytes()
+            else:
+                frame.unlink()
+                del original[frame]
+                if damage == "null":
+                    rows[1] = None
+                else:
+                    rows[1]["bytes"] = None
             values = import_module("pyarrow").array(rows, table[REAR_KEY].type)
             column = table.column_names.index(REAR_KEY)
             table = table.set_column(column, REAR_KEY, values)
@@ -785,8 +794,9 @@ def test_resume_names_invalid_info_field(
 
 
 @pytest.mark.parametrize("damage", ["shift", "size"])
-def test_consolidation_rechecks_rebuild_sources(
-    tmp_path: Path, damage: str,
+@pytest.mark.parametrize("replay", [False, True])
+def test_recheck_rebuild_sources(
+    tmp_path: Path, damage: str, replay: bool,
 ) -> None:
     root = _saved_root(tmp_path)
     with closing(_recorder(root, resume=True)) as recorder:
@@ -797,7 +807,10 @@ def test_consolidation_rechecks_rebuild_sources(
             _write_media(folder / "frame_000001.png", 1, "size")
         before = _png_contents(root)
         with pytest.raises(OSError, match=r"rgb2/episode_000000"):
-            recorder.consolidate()
+            if replay:
+                recorder.encode_replay_episode_and_cleanup(0)
+            else:
+                recorder.consolidate()
     assert _png_contents(root) == before
     assert not list(root.rglob("*.mp4"))
 
@@ -1059,3 +1072,26 @@ def test_resume_requires_training_tables(tmp_path: Path, folder: str) -> None:
     with pytest.raises(ValueError, match=folder):
         _recorder(root, resume=True).close()
     assert orphan.read_bytes() == b"partial"
+
+
+@pytest.mark.parametrize("mode", ["inline", "consolidate", "replay"])
+def test_literal_percent_in_recording_path(tmp_path: Path, mode: str) -> None:
+    other = _saved_root(tmp_path).rename(tmp_path / "100%")
+    folder = other / REAR_IMAGES
+    first, second = sorted(folder.glob("*.png"))
+    first.write_bytes(second.read_bytes())
+    original = _png_contents(other)
+    root = tmp_path / "100%%"
+    with closing(_recorder(root, resume=False)) as recorder:
+        _record_frames(recorder)
+        assert recorder.save_episode(encode_videos=mode == "inline")
+    if mode != "inline":
+        with closing(_recorder(root, resume=True)) as resumed:
+            if mode == "replay":
+                resumed.encode_replay_episode_and_cleanup(0)
+            else:
+                resumed.consolidate()
+    with av.open(str(root / REAR_VIDEO)) as video:
+        levels = [bytes(frame.planes[0])[0] for frame in video.decode(video=0)]
+    assert len(levels) == 2 and levels[0] < levels[1]
+    assert _png_contents(other) == original
