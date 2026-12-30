@@ -805,8 +805,9 @@ class LeRobotRecorderManager:
         for key, feature in features.items():
             if feature["dtype"] == "video":
                 shape = feature.get("shape")
-                if not isinstance(shape, (list, tuple)) or len(shape) != 3 or shape[2] != 3:
-                    raise ValueError(f"{key} video shape must be (height, width, 3), got {shape!r}")
+                if (not isinstance(shape, (list, tuple)) or len(shape) != 3
+                        or any(type(size) is not int for size in shape) or shape[2] != 3):
+                    raise ValueError(f"{key} video shape must be (height, width, 3) with integer dimensions, got {shape!r}")
                 height, width, _ = shape
                 if width <= 0 or height <= 0 or width % 2 or height % 2:
                     raise ValueError(f"{key} video size {width}x{height} requires positive, even dimensions")
