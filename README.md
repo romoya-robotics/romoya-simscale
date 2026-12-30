@@ -420,7 +420,9 @@ LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. The recorded widt
 
 For custom video features, specify the final RGB shape as a list or tuple of Python integers in the order `(height, width, 3)`. The recorder downsamples the input image and checks it against that shape. For a 92 × 68 input and a factor of 2, declare `(34, 46, 3)`.
 
-LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. Camera write tests also use the `lavfi` input and the `png` encoder. CI checks additional capabilities for camera recovery tests, including MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `jpeg2000` and `libx264rgb` encoders.
+For embedded RGB images, use positive dimensions in the same order. If the first axis is named `channel` or `channels`, declare `(3, height, width)`. The input pixels still use height, width, channel order. Only video dimensions must be even.
+
+LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. Camera write tests also use the `lavfi` input and the `png` encoder. The CI probe also checks MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `jpeg2000` and `libx264rgb` encoders.
 
 Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
 
@@ -428,7 +430,7 @@ Episode saves reject occupied frame, table and video destinations and symlinks i
 
 Before calling `LeRobotDataset.add_frame`, the recorder checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
 
-If an action or state fails the finite-value check, retrying sends the same invalid frame. Correct the source data and replay into a new folder.
+The recorder checks every action and state column in the opened dataset, even when the resume request lists only a subset. A finite value can overflow the storage type. The error identifies the element, source value and storage type. Retrying sends the same invalid frame. Correct the source data and replay into a new folder.
 
 If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
 

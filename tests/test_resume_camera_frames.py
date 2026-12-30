@@ -62,12 +62,13 @@ def test_video_size(tmp_path: Path, w: int, h: int, factor: int) -> None:
 
 @pytest.mark.parametrize("shape", [[12, 16], [12, 16, 4], [12, 16, 3, 1],
                                    [2.0, 2, 3], [2, 2.0, 3], [2, 2, 3.0]])
-def test_video_shape(tmp_path: Path, shape: list[float]) -> None:
+def test_camera_shape(tmp_path: Path, shape: list[float]) -> None:
     root = tmp_path / "recording"
-    features = {REAR_KEY: {"dtype": "video", "shape": shape}}
-    with pytest.raises(ValueError, match=r"rgb2.*height, width, 3"):
-        Recorder("local/test", str(root), features=features).close()
-    assert not root.exists()
+    for dtype in ("image", "video"):
+        features = {REAR_KEY: {"dtype": dtype, "shape": shape}}
+        with pytest.raises(ValueError, match=r"rgb2.*height, width, 3"):
+            Recorder("local/test", str(root), features=features).close()
+        assert not root.exists()
 
 
 @pytest.mark.parametrize("dtype,value", [("bool", torch.nan), ("float", 1e40)])
@@ -116,8 +117,7 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = find_working_video_tools() / "ffmpeg"
     args = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"]
-    args += ["color=s=16x12:r=30"]
-    args += ["-frames:v", str(frames), "-threads", "1"]
+    args += ["color=s=16x12:r=30", "-frames:v", str(frames), "-threads", "1"]
     subprocess.run([ffmpeg, *args, path], check=True)
     if damage == "payload":
         data = bytearray(path.read_bytes())
@@ -151,9 +151,7 @@ def test_bad_png_on_save(tmp_path: Path, mode: str, damage: str) -> None:
     assert len(list(root.rglob("*.png"))) == 4
 
 
-def test_deferred_saves_do_not_recheck_earlier_media_paths(
-    tmp_path: Path,
-) -> None:
+def test_deferred_path_checks_are_linear(tmp_path: Path) -> None:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
         meta = recorder.dataset.meta
@@ -178,10 +176,7 @@ def test_deferred_saves_do_not_recheck_earlier_media_paths(
         assert len(list(root.rglob("*.png"))) == 40
 
 
-
-def test_inline_save_uses_configured_ffmpeg(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_save_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
         _record_frames(recorder)

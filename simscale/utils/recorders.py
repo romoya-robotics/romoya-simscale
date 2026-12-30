@@ -804,17 +804,20 @@ class LeRobotRecorderManager:
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
 
-        self._storage_dtypes = {key: np.dtype(Value(features[key]["dtype"]).dtype)
-                                for key in ("action", "observation.state") if key in features}
+        self._camera_sizes = {}
         for key, feature in features.items():
-            if feature["dtype"] == "video":
+            if (dtype := feature["dtype"]) in ("video", "image"):
                 shape = feature.get("shape")
+                names = feature.get("names") if dtype == "image" else None
+                first = isinstance(names, (list, tuple)) and len(names) > 0 and names[0] in ("channel", "channels")
                 if (not isinstance(shape, (list, tuple)) or len(shape) != 3
-                        or any(type(size) is not int for size in shape) or shape[2] != 3):
-                    raise ValueError(f"{key} video shape must be (height, width, 3) with integer dimensions, got {shape!r}")
-                height, width, _ = shape
-                if width <= 0 or height <= 0 or width % 2 or height % 2:
-                    raise ValueError(f"{key} video size {width}x{height} requires positive, even dimensions")
+                        or any(type(size) is not int for size in shape) or shape[0 if first else 2] != 3):
+                    expected = "(3, height, width)" if first else "(height, width, 3)"
+                    raise ValueError(f"{key} {dtype} shape must be {expected} with integer dimensions, got {shape!r}")
+                height, width = shape[1:] if first else shape[:2]
+                if width <= 0 or height <= 0 or (dtype == "video" and (width % 2 or height % 2)):
+                    raise ValueError(f"Invalid {dtype} size {width}x{height} for {key}. Dimensions must be positive and video dimensions must also be even.")
+                self._camera_sizes[key] = height, width
         self.features = features
 
         existing_episode_count = None
@@ -876,6 +879,8 @@ class LeRobotRecorderManager:
                 image_writer_threads=image_writer_threads,
             )
 
+        self._storage_dtypes = {key: np.dtype(Value(feature["dtype"]).dtype)
+                                for key, feature in self.dataset.features.items() if key in ("action", "observation.state")}
         print(f"[LeRobotRecorder] Initialized with {len(features)} features")
 
     def _validate_resume_compatibility(self, features: dict, robot_type: str) -> None:
@@ -1048,10 +1053,8 @@ class LeRobotRecorderManager:
             raise ValueError(f"Dataset write target must be a regular file without links: {path}")
 
     def _check_metadata_targets(self) -> None:
-        for name in (
-            "info.json", "episodes.jsonl", "tasks.jsonl", "stats.json",
-            "embodiment.json", "modality.json", "metadata.json",
-        ):
+        for name in ("info.json", "episodes.jsonl", "tasks.jsonl", "stats.json",
+                     "embodiment.json", "modality.json", "metadata.json"):
             self._check_write_target(self.root / "meta" / name, allow_existing=True)
 
     def _quarantine_artifact(self, path: Path) -> Path:
@@ -1468,9 +1471,7 @@ class LeRobotRecorderManager:
         self._pending_replay_encodes.append(future)
 
     def _check_camera_sequence(self, episode_index: int, key: str, expected_frames: int) -> None:
-        feature = self.dataset.meta.features[key]
-        names = feature.get("names") if feature["dtype"] == "image" else None
-        height, width = feature["shape"][1:] if names and names[0] in ("channel", "channels") else feature["shape"][:2]
+        height, width = self._camera_sizes[key]
         image_dir = self.dataset._get_image_file_path(episode_index, key, 0).parent
         self._require_unlinked_path(image_dir)
         image_count = sum(1 for _ in image_dir.glob("frame_*.png"))
@@ -1634,9 +1635,14 @@ class LeRobotRecorderManager:
         buffer = self.dataset.episode_buffer
         for key, dtype in self._storage_dtypes.items():
             if (values := frame.get(key)) is not None:
-                with np.errstate(over="ignore"):
-                    if not np.isfinite(values).all() or (values.dtype != dtype and not np.isfinite(values.astype(dtype)).all()):
-                        raise ValueError(f"Nonfinite value in {key} for episode {buffer['episode_index']} frame {buffer['size']}")
+                finite = np.isfinite(values)
+                if values.dtype != dtype and finite.all():
+                    with np.errstate(over="ignore"):
+                        finite = np.isfinite(values.astype(dtype))
+                if not finite.all():
+                    i = finite.argmin()
+                    raise ValueError(f"Nonfinite value in {key} for episode {buffer['episode_index']} frame {buffer['size']}: "
+                                     f"{key}[{i}]={values[i]} as {dtype}")
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
