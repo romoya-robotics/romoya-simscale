@@ -1945,10 +1945,23 @@ def test_retry_rejected_encoder_output(
 @pytest.mark.parametrize(
     ("column", "value", "message"),
     [
-        ("action", None, "Null value"),
-        ("observation.state", float("inf"), "Nonfinite"),
+        ("action", None, "row 1: Null value in action for episode 1"),
+        (
+            "observation.state", float("inf"),
+            "row 1: Nonfinite value inf in observation.state for episode 1",
+        ),
+        (
+            "timestamp", float("nan"),
+            "row 1: Nonfinite value nan in timestamp for episode 1",
+        ),
+        ("task_index", None, "row 1: Null value in task_index for episode 1"),
+        (
+            "task_index", 99,
+            r"row 1: 99, expected one of \[0\]\."
+            " Wrong task_index for episode 1",
+        ),
         ("frame_index", 0, "Wrong frame_index"),
-        ("index", 1, "Wrong index"),
+        ("index", 1, r"row 1: 1, expected 3\. Wrong index for episode 1"),
         ("timestamp", None, "Wrong timestamp spacing"),
     ],
 )
@@ -1962,8 +1975,8 @@ def test_invalid_last_batch_preserves_all_sources(
     table = parquet.read_table(path)
     values = table[column].to_pylist()
     if column in ("action", "observation.state"):
-        values[1][0] = value
-    elif column == "timestamp":
+        values[1][-1] = value
+    elif column == "timestamp" and value is None:
         values[0] -= 0.00008
         values[1] += 0.00008
     else:
