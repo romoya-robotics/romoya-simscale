@@ -1,0 +1,163 @@
+import os
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+from pathlib import Path
+from threading import Event
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+from simscale.utils.recorders import LeRobotRecorderManager as Recorder
+from simscale.utils.video_tools import (
+    find_working_video_tools,
+    working_video_tools_on_path,
+)
+
+REAR_KEY = "observation.images.rgb2"
+REAR_VIDEO = f"videos/chunk-000/{REAR_KEY}/episode_000000.mp4"
+REAR_IMAGES = f"images/{REAR_KEY}/episode_000000"
+FRONT_VIDEO = "videos/chunk-000/observation.images.rgb1/episode_000000.mp4"
+
+
+def _recorder(root: Path, *, resume: bool) -> Recorder:
+    robot = Mock(camera_names=["rgb1", "rgb2"], camera_lerobot_key=str)
+    return Recorder("local/test", str(root), robot_spec=robot, resume=resume,
+                    base_width=16, base_height=12)
+
+
+def _record_frames(rec: Recorder, n: int = 2, *, resize: bool = False) -> None:
+    rec.start_recording()
+    row = torch.arange(14, dtype=torch.float32).unsqueeze(0)
+    pixels = torch.zeros((1, 12, 16, 3), dtype=torch.uint8)
+    obs = {
+        "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": pixels,
+        "left_arm_joint_pos": row[:, :7], "right_arm_joint_pos": row[:, 7:],
+    }
+    for index in range(n):
+        if resize and index == 1:
+            obs["rgb2_camera_rgb"] = pixels.repeat(1, 2, 2, 1)
+        rec.record_frame(obs, row)
+
+
+def _write_media(path: Path, frames: int, damage: str = "none") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = find_working_video_tools() / "ffmpeg"
+    args = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"]
+    args += ["color=s=16x12:r=30"]
+    args += ["-frames:v", str(frames), "-threads", "1"]
+    subprocess.run([ffmpeg, *args, path], check=True)
+    if damage == "payload":
+        data = bytearray(path.read_bytes())
+        pos = data.index(b"IDAT")
+        data[pos + 4] ^= 255
+        path.write_bytes(data)
+
+
+@pytest.mark.parametrize("mode", ["deferred", "replay", "inline"])
+@pytest.mark.parametrize("damage", ["size", "payload"])
+def test_bad_png_on_save(tmp_path: Path, mode: str, damage: str) -> None:
+    root = tmp_path / "recording"
+
+    def save(path: str) -> None:
+        bad = Path(path) == root / REAR_IMAGES / "frame_000001.png"
+        _write_media(Path(path), 1, "payload" if bad else "none")
+
+    writer = patch("PIL.Image.Image.save", side_effect=save)
+    with (
+        writer if damage == "payload" else nullcontext(),
+        pytest.raises(OSError, match=r"rgb2/episode_000000/frame_000001\.png"),
+        closing(_recorder(root, resume=False)) as recorder,
+    ):
+        _record_frames(recorder, resize=damage == "size")
+        if mode == "replay":
+            recorder.save_streamed_replay_episode()
+        else:
+            recorder.save_episode(encode_videos=mode == "inline")
+    assert not (root / "meta/episodes.jsonl").exists()
+    assert not list(root.rglob("*.parquet"))
+    assert len(list(root.rglob("*.png"))) == 4
+
+
+def test_deferred_saves_do_not_recheck_earlier_media_paths(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "recording"
+    with closing(_recorder(root, resume=False)) as recorder:
+        meta = recorder.dataset.meta
+        with (
+            patch.object(
+                meta, "get_data_file_path", wraps=meta.get_data_file_path
+            ) as data,
+            patch.object(
+                meta, "get_video_file_path", wraps=meta.get_video_file_path
+            ) as video,
+        ):
+            for _ in range(10):
+                _record_frames(recorder)
+                assert recorder.save_episode()
+            recorder.wait_for_pending_saves()
+        assert data.call_count <= 30
+        assert video.call_count <= 30
+        assert recorder.episode_count == 10
+
+
+
+def test_inline_save_uses_configured_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "recording"
+    tool_dir = find_working_video_tools()
+    with closing(_recorder(root, resume=False)) as recorder:
+        _record_frames(recorder)
+        with monkeypatch.context() as patch:
+            patch.setenv("PATH", "")
+            patch.setenv("SIMSCALE_FFMPEG_DIR", str(tool_dir))
+            assert recorder.save_episode(encode_videos=True)
+            recorder.wait_for_pending_saves()
+            assert os.environ["PATH"] == ""
+        assert (root / FRONT_VIDEO).is_file()
+        assert (root / REAR_VIDEO).is_file()
+
+
+def test_video_tool_context_restores_path_after_concurrent_calls(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_path = "/usr/bin:/bin"
+    monkeypatch.setenv("PATH", original_path)
+    first_entered = Event()
+    second_attempted = Event()
+    second_entered = Event()
+    release_first = Event()
+    release_second = Event()
+    monkeypatch.setattr(
+        "simscale.utils.video_tools.find_working_video_tools",
+        lambda: Path("/usr/bin"),
+    )
+
+    def first() -> None:
+        with working_video_tools_on_path():
+            first_entered.set()
+            assert release_first.wait(5)
+
+    def second() -> None:
+        assert first_entered.wait(5)
+        second_attempted.set()
+        with working_video_tools_on_path():
+            second_entered.set()
+            assert release_second.wait(5)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_call = pool.submit(first)
+        second_call = pool.submit(second)
+        assert first_entered.wait(5)
+        assert second_attempted.wait(5)
+        second_entered.wait(0.2)
+        release_first.set()
+        first_call.result(timeout=5)
+        assert second_entered.wait(5)
+        release_second.set()
+        second_call.result(timeout=5)
+
+    assert os.environ["PATH"] == original_path

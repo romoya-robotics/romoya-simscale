@@ -14,6 +14,7 @@ from typing import Iterator
 _FFMPEG_DIR_ENV = "SIMSCALE_FFMPEG_DIR"
 _VERIFIED_TOOLS: set[tuple] = set()
 _VERIFY_LOCK = threading.Lock()
+_PATH_LOCK = threading.RLock()
 
 
 def _run_tool(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -120,18 +121,19 @@ def find_working_video_tools() -> Path:
 @contextmanager
 def working_video_tools_on_path() -> Iterator[Path]:
     """Temporarily put a verified FFmpeg tool pair first on ``PATH``."""
-    tool_dir = find_working_video_tools()
-    original_path = os.environ.get("PATH")
+    with _PATH_LOCK:
+        tool_dir = find_working_video_tools()
+        original_path = os.environ.get("PATH")
 
-    os.environ["PATH"] = (
-        str(tool_dir)
-        if not original_path
-        else f"{tool_dir}{os.pathsep}{original_path}"
-    )
-    try:
-        yield tool_dir
-    finally:
-        if original_path is None:
-            os.environ.pop("PATH", None)
-        else:
-            os.environ["PATH"] = original_path
+        os.environ["PATH"] = (
+            str(tool_dir)
+            if not original_path
+            else f"{tool_dir}{os.pathsep}{original_path}"
+        )
+        try:
+            yield tool_dir
+        finally:
+            if original_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = original_path

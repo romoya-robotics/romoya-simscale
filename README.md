@@ -416,7 +416,9 @@ To quarantine episodes or repair the sample count, resume edits a temporary copy
 
 If recovery stops midway, repeat the same `--resume` command. A forced stop can leave a hidden file named `.simscale-resume-<random>.tmp`. Resume ignores these copies. Remove them only after the writer has stopped. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata.
+LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. For the camera tests, use a build that supports `-fps_mode passthrough`, `-enc_time_base`, the `lavfi` input, MOV and MP4 output, and the `aac`, `jpeg2000`, `libx264rgb` and `png` encoders. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
+
+Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
