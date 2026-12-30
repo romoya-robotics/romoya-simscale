@@ -1,12 +1,13 @@
 """Replay recorded states and actions, export observations and resume saved episodes."""
 
+import errno
 import json
 import logging
 import os
 import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 from uuid import uuid4
 
 import torch
@@ -287,36 +288,29 @@ def stack_replay_states(states: Sequence[dict], device: str) -> dict:
     return combine(states, "state")
 
 
-def _require_private_manifest(path: Path) -> None:
+def _access_acl(path: Path | int) -> bytes | None:
+    try:
+        return os.getxattr(path, "system.posix_acl_access")
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+        return None
+
+
+def _require_private_manifest(path: Path) -> os.stat_result | None:
     if path.parent.is_symlink() or path.is_symlink():
         raise ValueError(f"Replay source manifest is linked: {path}")
     try:
         saved = path.lstat()
     except FileNotFoundError:
-        return
+        return None
     _check_manifest_file(path, saved)
+    return saved
 
 
 def _check_manifest_file(path: Path, saved: os.stat_result) -> None:
     if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
         raise ValueError(f"Replay source manifest must be a private regular file: {path}")
-
-
-def _open_replay_manifest(path: Path, *, append: bool) -> TextIO:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _require_private_manifest(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
-    if append:
-        flags |= os.O_APPEND
-    descriptor = os.open(path, flags, 0o666)
-    try:
-        _check_manifest_file(path, os.fstat(descriptor))
-        if not append:
-            os.ftruncate(descriptor, 0)
-        return os.fdopen(descriptor, "a" if append else "w", encoding="utf-8")
-    except BaseException:
-        os.close(descriptor)
-        raise
 
 
 def replay_state_batches(
@@ -359,13 +353,20 @@ def replay_state_batches(
         int: Number of saved episodes.
     """
     recorder = env.lerobot_recorder
-    if recorder.episode_count and len(episode_ids) == 0:
-        _require_private_manifest(manifest_path)
+    _require_private_manifest(manifest_path)
+    append = bool(recorder.episode_count)
+    if append and len(episode_ids) == 0:
         return 0
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     saved = 0
-    with torch.inference_mode(), _open_replay_manifest(
-        manifest_path, append=bool(recorder.episode_count)
+    extra_flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    with torch.inference_mode(), open(
+        manifest_path, "a" if append else "w", encoding="utf-8",
+        opener=lambda name, flags: os.open(name, (flags & ~os.O_TRUNC) | extra_flags, 0o666),
     ) as manifest:
+        _check_manifest_file(manifest_path, os.fstat(manifest.fileno()))
+        if not append:
+            os.ftruncate(manifest.fileno(), 0)
         for begin in range(0, len(episode_ids), env.num_envs):
             selected = list(episode_ids[begin:begin + env.num_envs])
             episodes = [dataset.load_episode(episode_names[index], "cpu") for index in selected]
@@ -441,8 +442,8 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
     if count > len(ids):
         raise ValueError("Existing replay has more episodes than the requested source selection")
     manifest = root / "meta/replay_sources.jsonl"
-    _require_private_manifest(manifest)
-    contents = manifest.read_bytes() if manifest.exists() else b""
+    original = _require_private_manifest(manifest)
+    contents = manifest.read_bytes() if original is not None else b""
     rows = [json.loads(line.decode("utf-8")) for line in contents.splitlines()]
     needs_repair = len(rows) < count or not contents.endswith(b"\n")
     if len(rows) not in (count, max(0, count - 1)):
@@ -481,17 +482,27 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
                              retained_frames=len(expected), recovered_after_save=True))
     if rows and needs_repair:
         temporary = manifest.with_name(f".{manifest.name}.{uuid4().hex}.tmp")
-        mode = stat.S_IMODE(manifest.stat().st_mode) if manifest.exists() else None
+        mode = 0o600 if original is not None else 0o666
         stream = open(temporary, "x", encoding="utf-8",
-                      opener=lambda name, flags: os.open(name, flags, 0o600 if mode is not None else 0o666))
+                      opener=lambda name, flags: os.open(name, flags, mode))
         target = temporary
         try:
             with stream:
                 stream.writelines(json.dumps(row) + "\n" for row in rows)
                 stream.flush()
-                if mode is not None:
-                    os.fchmod(stream.fileno(), mode)
-                os.fsync(stream.fileno())
+                fd = stream.fileno()
+                if original is not None:
+                    os.fchown(fd, original.st_uid, original.st_gid)
+                    acl = "system.posix_acl_access"
+                    access = _access_acl(manifest)
+                    if access is not None:
+                        os.setxattr(fd, acl, access)
+                    elif _access_acl(fd) is not None:
+                        os.removexattr(fd, acl)
+                    os.fchmod(fd, stat.S_IMODE(original.st_mode))
+                    if os.fstat(fd).st_mode != original.st_mode:
+                        raise PermissionError(errno.EPERM, "Cannot preserve permissions", manifest)
+                os.fsync(fd)
             temporary.replace(manifest)
             target = manifest.parent
             parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
