@@ -30,42 +30,36 @@ def _recorder(root: Path, *, resume: bool) -> Recorder:
                     base_width=16, base_height=12)
 
 
-def _record_frames(rec: Recorder, n: int = 2, *, resize: bool = False) -> None:
-    rec.start_recording()
-    row = torch.arange(14, dtype=torch.float32).unsqueeze(0)
-    pixels = torch.zeros((1, 12, 16, 3), dtype=torch.uint8)
-    obs = {
-        "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": pixels,
-        "left_arm_joint_pos": row[:, :7], "right_arm_joint_pos": row[:, 7:],
-    }
+def _record_frames(
+    rec: Recorder, n: int = 2, *, resize: bool = False, batched: bool = False
+) -> None:
+    if batched:
+        rec.start_streamed_replay_batch([0])
+    else:
+        rec.start_recording()
     for index in range(n):
-        if resize and index == 1:
-            obs["rgb2_camera_rgb"] = pixels.repeat(1, 2, 2, 1)
-        rec.record_frame(obs, row)
+        value = 10 * (index + 1)
+        row = torch.full((1, 14), float(value))
+        pixels = torch.full((1, 12, 16, 3), value, dtype=torch.uint8)
+        rear = pixels.repeat(1, 2, 2, 1) if resize and index == 1 else pixels
+        rec.record_frame({
+            "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": rear,
+            "left_arm_joint_pos": row[:, :7],
+            "right_arm_joint_pos": row[:, 7:],
+        }, row)
 
 
 @pytest.mark.parametrize("batched", [False, True])
 def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
-        if batched:
-            recorder.start_streamed_replay_batch([0])
-        else:
-            recorder.start_recording()
-        for value in (10, 20):
-            row = torch.full((1, 14), float(value))
-            pixels = torch.full((1, 12, 16, 3), value, dtype=torch.uint8)
-            recorder.record_frame({
-                "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": pixels,
-                "left_arm_joint_pos": row[:, :7],
-                "right_arm_joint_pos": row[:, 7:],
-            }, row)
-
-        denied = patch.object(Path, "mkdir", side_effect=PermissionError)
-        with denied, pytest.raises(PermissionError):
-            recorder.save_streamed_replay_episode()
+        _record_frames(recorder, batched=batched)
+        for target in ("pathlib.Path.mkdir", "tempfile.NamedTemporaryFile"):
+            denied = patch(target, side_effect=PermissionError)
+            with denied, pytest.raises(PermissionError):
+                recorder.save_streamed_replay_episode()
         blocked = root / REAR_IMAGES / "frame_000001.png"
-        blocked.parent.mkdir(parents=True)
+        blocked.parent.mkdir(parents=True, exist_ok=True)
         blocked.write_bytes(b"occupied")
         with pytest.raises(ValueError, match=r"frame_000001\.png"):
             recorder.save_streamed_replay_episode()
@@ -128,13 +122,10 @@ def test_deferred_saves_do_not_recheck_earlier_media_paths(
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
         meta = recorder.dataset.meta
-        with (
-            patch.object(
-                meta, "get_data_file_path", wraps=meta.get_data_file_path
-            ) as data,
-            patch.object(
-                meta, "get_video_file_path", wraps=meta.get_video_file_path
-            ) as video,
+        data = Mock(wraps=meta.get_data_file_path)
+        video = Mock(wraps=meta.get_video_file_path)
+        with patch.multiple(
+            meta, get_data_file_path=data, get_video_file_path=video
         ):
             for _ in range(10):
                 _record_frames(recorder)
@@ -143,6 +134,14 @@ def test_deferred_saves_do_not_recheck_earlier_media_paths(
         assert data.call_count <= 30
         assert video.call_count <= 30
         assert recorder.episode_count == 10
+
+        info = root / "meta/info.json"
+        original = info.read_bytes()
+        os.link(info, tmp_path / "backup")
+        with pytest.raises(ValueError, match="without links"):
+            recorder.consolidate()
+        assert (tmp_path / "backup").read_bytes() == original
+        assert len(list(root.rglob("*.png"))) == 40
 
 
 
@@ -172,9 +171,7 @@ def test_invalid_video_size(tmp_path: Path, width: int, height: int) -> None:
     assert not root.exists()
 
 
-def test_video_tool_context_restores_path_after_concurrent_calls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     tool_dir = find_working_video_tools()
     original_path = "/bin"
     monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(tool_dir))
