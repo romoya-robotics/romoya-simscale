@@ -2,13 +2,13 @@
 
 ## Required guides
 
-Before each task, read the full guide for every matching row. Repeat this whenever the task changes.
+Before every task, whenever the task changes, and before each review fix, reread this file and the [review guide](docs/agents/review.md) in full.
+Read the full guide for each matching row below.
 If you cannot read a required guide, stop the affected work. Name the guide and explain why.
 
 | Work | Guide |
 | --- | --- |
 | Planning or making changes, writing PRDs or designs, committing, or preparing PRs | [Workflow](docs/agents/workflow.md) |
-| Requesting, performing, or addressing any review | [Review](docs/agents/review.md) |
 | Using pstack skills or playbooks | [pstack](docs/agents/pstack.md) |
 | Sending automated requests to websites | [Websites](docs/agents/websites.md) |
 | Assets, tasks, robots, settings, teleoperation, replay, annotation, generation, evaluation, or datasets | [Pipeline](docs/agents/pipeline.md) |
