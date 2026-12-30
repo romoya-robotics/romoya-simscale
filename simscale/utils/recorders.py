@@ -10,6 +10,7 @@ import h5py
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from threading import Lock
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -840,6 +841,8 @@ class LeRobotRecorderManager:
         self._sync_marker = self.root / "meta/.cleanup-sync-failed"
         self._sync_failed = False
         self._last_replay_media: dict[Path, os.stat_result] = {}
+        self._verified_episode_history: tuple[bytes, int] = (b"", 0)
+        self._replay_frame_offsets: list[int] = [0]
         self.fps = fps
         self.task_name = task_name
         self.use_videos = use_videos
@@ -1971,7 +1974,7 @@ class LeRobotRecorderManager:
         return state
 
     def _check_saved_metadata(
-        self, meta: "LeRobotDatasetMetadata", *, sync: bool = False
+        self, meta: "LeRobotDatasetMetadata", *, sync: bool = False, replay: bool = False
     ) -> dict[Path, os.stat_result]:
         from lerobot.common.datasets.utils import flatten_dict
 
@@ -2004,8 +2007,15 @@ class LeRobotRecorderManager:
                         raise ValueError(f"Statistic {key} in {stats} does not match loaded statistics")
             if not _same_json(_metadata_record(info, files[info].read()), meta.info):
                 raise ValueError(f"{info} does not match loaded metadata")
-            rows = [_metadata_record(episodes, data, i) for i, data in enumerate(files[episodes], 1)]
-            if not _same_json(rows, meta.episodes):
+            history = files[episodes].read()
+            prefix, count = self._verified_episode_history if replay else (b"", 0)
+            if prefix and not prefix.endswith(b"\n") and history != prefix:
+                prefix += b"\n"
+            if not history.startswith(prefix):
+                prefix, count = b"", 0
+            records = BytesIO(history[len(prefix):])
+            rows = [_metadata_record(episodes, data, i) for i, data in enumerate(records, count + 1)]
+            if count + len(rows) != len(meta.episodes) or not _same_json(rows, meta.episodes[count:]):
                 raise ValueError(f"{episodes} does not match loaded episodes")
             saved_tasks = {}
             for i, data in enumerate(files[tasks], 1):
@@ -2019,6 +2029,8 @@ class LeRobotRecorderManager:
             if sync:
                 for path, source in files.items():
                     self._sync_file(source.fileno(), path)
+        if replay:
+            self._verified_episode_history = history, len(meta.episodes)
         return states
 
     def _episode_sources(self, index: int) -> dict[Path, tuple[int, str, os.stat_result]]:
@@ -2061,7 +2073,7 @@ class LeRobotRecorderManager:
                 directories.add(parent)
                 parent = parent.parent
         with self._metadata_write_lock:
-            metadata = self._check_saved_metadata(meta, sync=True)
+            metadata = self._check_saved_metadata(meta, sync=True, replay=replay)
             for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
                 descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
@@ -2105,14 +2117,35 @@ class LeRobotRecorderManager:
     def _check_replay_media(self) -> None:
         meta = self.dataset.meta
         videos: dict[tuple[int, int], Path] = {}
-        for index in range(meta.total_episodes):
-            table = self._require_episode_table(meta, index)
-            if table.resolve() != self._validated_media_owners[f"data_path for episode {index}"]:
-                raise ValueError(f"Episode media path changed: {table}")
-            for video in self._video_targets(index):
-                saved = self._video_file_state(video)
-                if saved is not None and saved.st_nlink > 1:
-                    _register_video(videos, video, saved)
+        parents: set[Path] = set()
+        keys = tuple(meta.video_keys)
+        signature = (self.root.resolve(), meta.data_path, meta.video_path, keys, meta.chunks_size)
+        with self._media_paths_lock:
+            if signature != self._media_path_signature:
+                raise ValueError(f"Episode media paths changed in {self.root}")
+            cameras = (None, *keys)
+            for index in range(meta.total_episodes):
+                for key in cameras:
+                    if key is None:
+                        owner = f"data_path for episode {index}"
+                    else:
+                        owner = f"video_path for episode {index} camera {key}"
+                    path = self._validated_media_owners[owner]
+                    parent = path.parent
+                    if parent not in parents:
+                        if parent.resolve() != parent:
+                            raise ValueError(f"Dataset path goes through a symlink: {path}")
+                        parents.add(parent)
+                    try:
+                        saved = path.lstat()
+                    except FileNotFoundError:
+                        if key is None:
+                            raise ValueError(f"Missing dataset media: {path}") from None
+                        continue
+                    if not stat.S_ISREG(saved.st_mode):
+                        raise ValueError(f"Dataset media must be a regular file: {path}")
+                    if key is not None and saved.st_nlink > 1:
+                        _register_video(videos, path, saved)
         self._check_write_target(self.root / meta.get_data_file_path(meta.total_episodes))
 
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
@@ -2137,7 +2170,11 @@ class LeRobotRecorderManager:
         if sources or table not in media or any(
             not _same_file_state(before, path.lstat()) for path, before in media.items()
         ):
-            first = sum(ep["length"] for ep in meta.episodes[:episode_index])
+            with self._metadata_write_lock:
+                offsets = self._replay_frame_offsets
+                for prior in meta.episodes[len(offsets) - 1:episode_index]:
+                    offsets.append(offsets[-1] + prior["length"])
+                first = offsets[episode_index]
             with working_video_tools_on_path(), self._encoding_targets(episode_index):
                 self.dataset.encode_episode_videos(episode_index)
                 media = self._check_episode_for_cleanup(episode_index, first)
