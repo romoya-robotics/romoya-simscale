@@ -9,13 +9,13 @@ import subprocess
 import struct
 import tempfile
 import h5py
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from threading import Lock
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager, nullcontext
-from typing import BinaryIO, Mapping, Sequence
+from contextlib import ExitStack, nullcontext
+from typing import Mapping, Sequence
 
 import numpy as np
 import torch
@@ -678,15 +678,9 @@ class ManualControlRecorderManager(StreamingRecorderManager):
             super().export_episodes(env_ids, from_step)
 
 
-@contextmanager
-def _open_regular_file(path: Path) -> Iterator[BinaryIO]:
-    def opener(name: str, flags: int) -> int:
-        return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
-
-    with open(path, "rb", opener=opener) as source:
-        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-            raise OSError(f"Expected a regular file: {path}")
-        yield source
+def _channels_first(feature: dict) -> bool:
+    names = feature.get("names")
+    return isinstance(names, (list, tuple)) and bool(names) and names[0] in ("channel", "channels")
 
 
 class LeRobotRecorderManager:
@@ -805,8 +799,9 @@ class LeRobotRecorderManager:
         for key, feature in features.items():
             if (dtype := feature["dtype"]) in ("video", "image"):
                 shape = feature.get("shape")
-                names = feature.get("names") if dtype == "image" else None
-                first = isinstance(names, (list, tuple)) and len(names) > 0 and names[0] in ("channel", "channels")
+                first = _channels_first(feature)
+                if dtype == "video" and first:
+                    raise ValueError(f"{key} video must have channels last, got {feature['names']!r}")
                 if (not isinstance(shape, (list, tuple)) or len(shape) != 3
                         or any(type(size) is not int for size in shape) or shape[0 if first else 2] != 3):
                     expected = "(3, height, width)" if first else "(height, width, 3)"
@@ -908,6 +903,8 @@ class LeRobotRecorderManager:
                     f"dtype/shape={existing.get('dtype')}/{existing.get('shape')}, requested "
                     f"{requested.get('dtype')}/{requested.get('shape')}"
                 )
+            if key in self._camera_sizes and _channels_first(existing) != _channels_first(requested):
+                raise ValueError(f"Cannot resume {key} with different channel order: {requested.get('names')!r}")
 
         existing_tasks = set(self.dataset.meta.tasks.values())
         if self.dataset.meta.total_episodes and self.task_name not in existing_tasks:
@@ -1282,7 +1279,7 @@ class LeRobotRecorderManager:
 
         Returns:
             A dict of LeRobot feature keys for this environment: ``action`` (14,),
-            ``observation.state`` (14,) at input precision, and each configured
+            ``observation.state`` (14,) when complete, and each available
             ``observation.images.*`` as an ``(H, W, 3)`` uint8 array.
         """
         frame = {"action": actions_np[env_id].copy()}
@@ -1468,6 +1465,9 @@ class LeRobotRecorderManager:
         self._pending_replay_encodes.append(future)
 
     def _check_camera_sequence(self, episode_index: int, key: str, expected_frames: int) -> None:
+        def opener(name: str, flags: int) -> int:
+            return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
         height, width = self._camera_sizes[key]
         image_dir = self.dataset._get_image_file_path(episode_index, key, 0).parent
         self._require_unlinked_path(image_dir)
@@ -1478,7 +1478,9 @@ class LeRobotRecorderManager:
             if path.is_symlink():
                 raise OSError(f"Unsafe camera image symlink: {path}")
             try:
-                with _open_regular_file(path) as image:
+                with open(path, "rb", opener=opener) as image:
+                    if not stat.S_ISREG(os.fstat(image.fileno()).st_mode):
+                        raise OSError(f"Expected a regular file: {path}")
                     data = image.read()
                 if len(data) < 26 or not data.startswith(header):
                     raise OSError(f"Invalid PNG header in {path}: {data[:26]!r}")
@@ -1633,16 +1635,17 @@ class LeRobotRecorderManager:
         for key, dtype in self._storage_dtypes.items():
             if (values := frame.get(key)) is not None:
                 valid = np.isfinite(values)
+                reason = "Nonfinite"
+                if dtype.kind in "biu" and values.dtype != dtype and valid.all():
+                    low, high = (0, 1) if dtype.kind == "b" else (np.iinfo(dtype).min, np.iinfo(dtype).max)
+                    valid = np.array([low <= v <= high and v == int(v) for v in values.tolist()])
+                    reason = "Invalid boolean" if dtype.kind == "b" else "Invalid integer"
                 if values.dtype != dtype and valid.all():
-                    if dtype.kind in "iu":
-                        limits = np.iinfo(dtype)
-                        valid = np.array([limits.min <= v <= limits.max and v == int(v) for v in values.tolist()])
-                    else:
-                        with np.errstate(over="ignore"):
-                            valid = np.isfinite(values.astype(dtype))
+                    with np.errstate(over="ignore"):
+                        frame = {**frame, key: values.astype(dtype)}
+                    valid = np.isfinite(frame[key])
                 if not valid.all():
                     i = valid.argmin()
-                    reason = "Invalid integer" if dtype.kind in "iu" and np.isfinite(values[i]) else "Nonfinite"
                     raise ValueError(f"{reason} value in {key} for episode {buffer['episode_index']} frame {buffer['size']}: "
                                      f"{key}[{i}]={values[i]} as {dtype}")
         for key in self.dataset.meta.camera_keys:

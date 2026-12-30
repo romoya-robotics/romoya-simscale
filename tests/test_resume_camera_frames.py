@@ -71,13 +71,14 @@ def test_camera_shape(tmp_path: Path, shape: list[float]) -> None:
         assert not root.exists()
 
 
-@pytest.mark.parametrize("dtype,value", [
-    ("bool", torch.nan), ("float", 1e40), ("int32", 3e9),
-    ("uint8", -1), ("int64", 1.5)])
-def test_invalid_action(tmp_path: Path, dtype: str, value: float) -> None:
+@pytest.mark.parametrize("dtype,value,reason", [
+    ("bool", torch.nan, "Nonfinite"), ("float", 1e40, "Nonfinite"),
+    ("int32", 3e9, "Invalid integer"), ("uint8", -1, "Invalid integer"),
+    ("int64", 1.5, "Invalid integer"), ("bool", 0.5, "Invalid boolean")])
+def test_bad_action(
+    tmp_path: Path, dtype: str, value: float, reason: str) -> None:
     features = {"action": {"shape": (14,), "dtype": dtype, "names": None}}
     rec = Recorder("local/test", str(tmp_path / "run"), features=features)
-    reason = "Invalid integer" if "int" in dtype else "Nonfinite"
     with closing(rec), pytest.raises(ValueError, match=rf"{reason}.*action"):
         rec.start_recording()
         rec.record_frame({}, torch.full((1, 14), value, dtype=torch.float64))
