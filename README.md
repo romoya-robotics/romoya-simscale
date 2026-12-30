@@ -426,19 +426,21 @@ Overlapping encodes in one process share the same FFmpeg directory. Wait for act
 
 Episode saves reject occupied frame, table and video destinations. They also reject symlinks in those paths inside the dataset. Episode saves and consolidation reject hard links to metadata files.
 
-If a Python caller catches a streamed replay error because a frame destination is occupied or the recorder cannot prepare the first frame’s camera folders, move the conflicting file outside the dataset or restore access. Retry the failed flush or save on the same recorder.
+In Python, retry a failed streamed replay flush or save on the same recorder only if the recorder rejected the frame before calling `LeRobotDataset.add_frame`. If a file occupies the frame destination, move it outside the dataset. If the camera folder write check failed, restore access first.
 
-The replay CLI exits on these errors. Preserve the failed output, correct the cause, and rerun the command with a fresh `--output_root`. If the image writer already accepted a frame and its PNG is missing or damaged, even the same recorder cannot recreate it. Replay the source into a new folder.
+If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
 
-Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
+The replay CLI exits on these errors. After correcting the cause, rerun the command with a fresh `--output_root`.
+
+Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before and after conversion to the declared feature type.
 
 #### Recording paths
 
-Choose a recording folder whose full path contains none of `::`, `*`, `?` or `[`. Hugging Face Datasets can interpret these as a different location or a pattern that matches other recordings. Keep `::` out of camera keys and custom Parquet paths too.
+Choose a recording folder whose full path contains none of `::`, `$`, `*`, `?` or `[`. Hugging Face Datasets can interpret these as a different location or a pattern that matches other recordings. Avoid `::` in camera keys. Custom Parquet paths must also avoid `::` and `$`. Datasets can expand environment variables in these paths.
 
 Use the actual folder name, including any `%` characters. The recorder escapes them for FFmpeg when it builds the input pattern. Do not double them yourself.
 
-LeRobot reads episode data from `data/<folder>/<file>.parquet`. Every table must appear exactly once in the Hugging Face Datasets `train` split. A name such as `train-training-000000.parquet` can match twice. Use ordinary names such as `data/custom/row_000000.parquet`. Avoid hidden paths, folders starting with `__`, and split names such as `test` or `validation` in folders and filenames. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
+LeRobot reads episode data from `data/<folder>/<file>.parquet`. Every table must appear exactly once in the Hugging Face Datasets `train` split. A name such as `train-training-000000.parquet` can match twice. Use ordinary names such as `data/custom/row_000000.parquet`. Avoid hidden paths, folders starting with `__`, and split names such as `test` or `validation` in folders and filenames. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record. After writing a custom table, the recorder checks the training split again before publishing the episode. If that fails, stop the recorder. Back up the unpublished table and PNGs. Check that the template matches the saved tables and move the unpublished files outside the dataset before restarting with a corrected template. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
 
 Declare image and video shapes as `(height, width, 3)` with positive integer dimensions. Video height and width must be even.
 
@@ -448,7 +450,7 @@ Resume rejects conflicting paths in `meta/info.json` before loading the dataset.
 
 #### Checks before removing source images
 
-Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
+Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
 
 Before deleting source PNGs, the recorder checks the episode and frame numbers in Parquet. It also checks that timestamps start at zero and agree with the decoded videos. Consolidation checks all episodes with source folders before deleting any PNGs. It leaves unrelated files in place. Streamed replay checks one episode at a time. If a check fails, preserve the PNGs and restore the matching table or video from the same run before retrying.
 

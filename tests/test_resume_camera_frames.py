@@ -82,6 +82,15 @@ def test_camera_shape(
     assert not root.exists()
 
 
+def test_nan_boolean_action(tmp_path: Path) -> None:
+    features = {"action": {"shape": (14,), "dtype": "bool", "names": None}}
+    rec = Recorder("local/test", str(tmp_path / "run"), features=features)
+    with closing(rec), pytest.raises(ValueError, match=r"Nonfinite.*action"):
+        rec.start_recording()
+        rec.record_frame({}, torch.full((1, 14), torch.nan))
+        rec.save_streamed_replay_episode()
+
+
 @pytest.mark.parametrize("batched", [False, True])
 def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
     root = tmp_path / "recording"
@@ -539,6 +548,17 @@ def test_resume_ignores_only_finder_metadata(tmp_path: Path) -> None:
         _recorder(root, resume=True).close()
 
 
+def test_long_interrupted_root(tmp_path: Path) -> None:
+    root = tmp_path / ("é" * 125)
+    _recorder(root, resume=False).close()
+    (root / "marker").write_bytes(b"original")
+    with closing(_recorder(root, resume=True)) as resumed:
+        assert resumed.episode_count == 0
+        assert not (root / "marker").exists()
+    saved, = tmp_path.glob("*/dataset/marker")
+    assert saved.read_bytes() == b"original"
+
+
 def test_long_quarantine_names_survive_retries(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     info = root / "meta/info.json"
@@ -613,14 +633,9 @@ def test_quarantine_cannot_create_cleanup_marker(tmp_path: Path) -> None:
     assert saved.read_bytes() == b"interrupted"
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-@pytest.mark.parametrize("damage", [
-    "", "size", "null", "missing_bytes", "size_without_png", "bad_payload",
-])
-def test_embedded_camera_cleanup(
-    tmp_path: Path, mixed: bool, damage: str
-) -> None:
-    root = tmp_path / "recording"
+def _image_recorder(
+    root: Path, *, mixed: bool, resume: bool = False,
+) -> Recorder:
     robot = Mock(camera_names=["rgb1", "rgb2"], camera_lerobot_key=str)
     features = {
         "action": {"dtype": "float32", "shape": (14,)},
@@ -630,10 +645,52 @@ def test_embedded_camera_cleanup(
             "dtype": "video" if mixed else "image", "shape": (12, 16, 3),
         },
     }
-    with closing(Recorder(
+    return Recorder(
         "local/test", str(root), robot_spec=robot, features=features,
-        use_videos=mixed,
-    )) as recorder:
+        use_videos=mixed, resume=resume,
+    )
+
+
+@pytest.mark.parametrize("mode, decode", [("L", True), ("RGB", False),
+                                          ("RGB", True)])
+def test_image_decoder_settings(
+    tmp_path: Path, mode: str, decode: bool,
+) -> None:
+    root = tmp_path / "recording"
+    with closing(_image_recorder(root, mixed=False)) as recorder:
+        _record_frames(recorder)
+        assert recorder.save_episode()
+        recorder.wait_for_pending_saves()
+        images = _png_contents(root)
+        path = next(root.rglob("*.parquet"))
+        parquet = import_module("pyarrow.parquet")
+        table = parquet.read_table(path)
+        metadata = table.schema.metadata
+        cfg = json.loads(metadata[b"huggingface"])
+        feature = cfg["info"]["features"][REAR_KEY]
+        feature.update(mode=mode, decode=decode)
+        metadata[b"huggingface"] = json.dumps(cfg).encode()
+        parquet.write_table(table.replace_schema_metadata(metadata), path)
+        if mode == "RGB" and decode:
+            recorder.consolidate()
+            assert not list(root.rglob("*.png"))
+            return
+        with pytest.raises(ValueError, match=r"rgb2.*RGB"):
+            recorder.consolidate()
+    with pytest.raises(ValueError, match=r"rgb2.*RGB"):
+        _image_recorder(root, mixed=False, resume=True).close()
+    assert _png_contents(root) == images
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("damage", [
+    "", "size", "null", "missing_bytes", "size_without_png", "bad_payload",
+])
+def test_embedded_camera_cleanup(
+    tmp_path: Path, mixed: bool, damage: str
+) -> None:
+    root = tmp_path / "recording"
+    with closing(_image_recorder(root, mixed=mixed)) as recorder:
         _record_frames(recorder)
         assert recorder.save_episode()
         recorder.wait_for_pending_saves()
@@ -671,11 +728,21 @@ def test_embedded_camera_cleanup(
             saved = parquet.read_table(path)[REAR_KEY].to_pylist()
             assert saved == rows
     error = pytest.raises(ValueError, match=r"rgb2.*frame_000001")
-    with error if damage else nullcontext(), closing(Recorder(
-        "local/test", str(root), robot_spec=robot, features=features,
-        use_videos=mixed, resume=True,
-    )) as resumed:
+    with error if damage else nullcontext(), closing(
+        _image_recorder(root, mixed=mixed, resume=True)
+    ) as resumed:
         assert resumed.episode_count == 1
+        cv = import_module("cv2")
+        with patch.object(cv, "imdecode", wraps=cv.imdecode) as decode:
+            resumed.encode_replay_episode_and_cleanup(0)
+            resumed.consolidate()
+        decode.assert_not_called()
+        rows[1]["bytes"] = None
+        values = import_module("pyarrow").array(rows, table[REAR_KEY].type)
+        column = table.column_names.index(REAR_KEY)
+        parquet.write_table(table.set_column(column, REAR_KEY, values), path)
+        with pytest.raises(ValueError, match=r"rgb2.*frame_000001"):
+            resumed.consolidate()
     if damage:
         assert _png_contents(root) == original
     else:
@@ -685,10 +752,7 @@ def test_embedded_camera_cleanup(
         info.write_text(json.dumps(config))
         reason = r"info\.json.*rgb2.*height, width, 3"
         with pytest.raises(ValueError, match=reason):
-            Recorder(
-                "local/test", str(root), robot_spec=robot, features=features,
-                use_videos=mixed, resume=True,
-            ).close()
+            _image_recorder(root, mixed=mixed, resume=True).close()
 
 
 @pytest.mark.parametrize("damage", ["packet", "pts", "size"])
@@ -954,6 +1018,27 @@ def test_append_after_complete_record_without_newline(tmp_path: Path) -> None:
         assert resumed.episode_count == 2
 
 
+def test_append_checks_custom_training_split(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path, 10)
+    info = root / "meta/info.json"
+    config = json.loads(info.read_text())
+    config["data_path"] = "data/custom/train{episode_index:x}.parquet"
+    info.write_text(json.dumps(config))
+    folder = root / "data/custom"
+    folder.mkdir()
+    for index, path in enumerate(sorted(root.rglob("*.parquet"))):
+        path.rename(folder / f"train{index}.parquet")
+    episodes = root / "meta/episodes.jsonl"
+    original = episodes.read_bytes()
+    with closing(_recorder(root, resume=True)) as recorder:
+        _record_frames(recorder)
+        with pytest.raises(ValueError, match=r"traina\.parquet"):
+            recorder.save_streamed_replay_episode()
+    assert episodes.read_bytes() == original
+    assert json.loads(info.read_text())["total_episodes"] == 10
+    assert len(_png_contents(root)) == 44
+
+
 def test_consolidation_uses_only_saved_table_order(tmp_path: Path) -> None:
     root = _saved_root(tmp_path, 9)
     info = root / "meta/info.json"
@@ -966,7 +1051,12 @@ def test_consolidation_uses_only_saved_table_order(tmp_path: Path) -> None:
         path.rename(folder / f"row_{index}.parquet")
     with closing(_recorder(root, resume=True)) as recorder:
         _record_frames(recorder)
-        assert recorder.save_episode()
+        df = import_module("datasets.data_files")
+        lookup = df._get_origin_metadata
+        with patch.object(df, "_get_origin_metadata", wraps=lookup) as calls:
+            assert recorder.save_episode()
+            recorder.wait_for_pending_saves()
+        calls.assert_not_called()
         recorder.consolidate()
     assert len(list(root.rglob("*.mp4"))) == 20
     assert not list(root.rglob("*.png"))
@@ -1092,7 +1182,9 @@ def test_resume_rejects_linked_replay_manifest(
     assert video.read_bytes() == original
 
 
-@pytest.mark.parametrize("name", ["run::backup", "run[1]", "run*", "run?"])
+@pytest.mark.parametrize(
+    "name", ["run::backup", "run[1]", "run*", "run?", "run-$TRIAL"],
+)
 @pytest.mark.parametrize("resume", [False, True])
 def test_rejects_ambiguous_recording_root(
     tmp_path: Path, name: str, resume: bool,
@@ -1124,7 +1216,7 @@ def test_relative_file_prefix_is_literal(
 
 
 @pytest.mark.parametrize(
-    "folder", ["test", "dev", ".hidden", "__tmp", "run::backup",
+    "folder", ["test", "dev", ".hidden", "__tmp", "run::backup", "run-$TRIAL",
                "train-training-duplicate"],
 )
 def test_resume_requires_training_tables(tmp_path: Path, folder: str) -> None:
@@ -1138,8 +1230,9 @@ def test_resume_requires_training_tables(tmp_path: Path, folder: str) -> None:
     next(root.rglob("*.parquet")).rename(table)
     orphan = table.with_name("row_000001.parquet")
     orphan.write_bytes(b"partial")
-    with pytest.raises(ValueError, match=folder):
+    with pytest.raises(ValueError) as caught:
         _recorder(root, resume=True).close()
+    assert folder in str(caught.value)
     assert orphan.read_bytes() == b"partial"
 
 
