@@ -4,12 +4,13 @@ import re
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from importlib import import_module
 from pathlib import Path
 from threading import Event
-from typing import Protocol
+from typing import Any, Protocol
 from unittest.mock import Mock, patch
 
 import av
@@ -108,6 +109,20 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
     path.write_bytes(path.read_bytes()[:last.pos] + tail)
     with av.open(str(path)) as video:
         assert video.streams.video[0].frames == frames
+
+
+@contextmanager
+def _edit_episode_table(root: Path) -> Generator[dict[str, list[Any]]]:
+    arrow = import_module("pyarrow")
+    parquet = import_module("pyarrow.parquet")
+    path = root / "data/chunk-000/episode_000000.parquet"
+    with parquet.ParquetFile(path) as source:
+        table = source.read()
+    columns = table.to_pydict()
+    yield columns
+    schema = table.select(list(columns)).schema
+    edited = arrow.Table.from_pydict(columns, schema=schema)
+    parquet.write_table(edited, path)
 
 
 def _png_contents(root: Path) -> dict[Path, bytes]:
@@ -454,38 +469,73 @@ with closing(LeRobotRecorderManager(
     assert not list(root.rglob("*.mp4"))
 
 
-@pytest.mark.parametrize("damage", ["missing", "truncated", "page", "length"])
-def test_replay_preserves_sources_when_table_invalid(
-    tmp_path: Path, damage: str
-) -> None:
+def test_missing_table_stops_replay_before_encoding(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     table = root / "data/chunk-000/episode_000000.parquet"
     original = _png_contents(root)
     assert len(original) == 4
 
     with closing(_recorder(root, resume=True)) as recorder:
-        if damage == "missing":
-            table.unlink()
-        elif damage == "truncated":
-            table.write_bytes(table.read_bytes()[:12])
-        elif damage == "page":
-            data = bytearray(table.read_bytes())
-            data[4:24] = bytes(20)
-            table.write_bytes(data)
-        else:
-            other = tmp_path / "three_frames"
-            with closing(_recorder(other, resume=False)) as second:
-                _record_frames(second, 3)
-                assert second.save_episode()
-            source = other / "data/chunk-000/episode_000000.parquet"
-            table.write_bytes(source.read_bytes())
-
-        with pytest.raises(ValueError, match=r"episode_000000\.parquet"):
+        table.unlink()
+        missing = re.escape(f"Missing dataset media: {table}")
+        with pytest.raises(ValueError, match=rf"^{missing}$"):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
-    if damage == "missing":
-        assert not list(root.rglob("*.mp4"))
+    assert not list(root.rglob("*.mp4"))
+
+
+@pytest.mark.parametrize("damage", ["truncated", "corrupt_page"])
+def test_unreadable_table_keeps_sources(tmp_path: Path, damage: str) -> None:
+    root = _saved_root(tmp_path)
+    table = root / "data/chunk-000/episode_000000.parquet"
+    original = _png_contents(root)
+    assert len(original) == 4
+
+    with closing(_recorder(root, resume=True)) as recorder:
+        data = bytearray(table.read_bytes())
+        if damage == "truncated":
+            del data[12:]
+            cause = import_module("pyarrow").ArrowInvalid
+        else:
+            data[4:24] = bytes(20)
+            cause = OSError
+        table.write_bytes(data)
+        unreadable = re.escape(f"Cannot read dataset media {table}:")
+        with pytest.raises(ValueError, match=rf"^{unreadable}") as error:
+            recorder.encode_replay_episode_and_cleanup(0)
+        assert isinstance(error.value.__cause__, cause)
+
+    assert _png_contents(root) == original
+
+
+@pytest.mark.parametrize(
+    "rows,reason",
+    [
+        (1, r"has 1 rows, expected 2$"),
+        (3, r"Video timestamp mismatch for episode 0 camera .*\.rgb[12]$"),
+    ],
+    ids=["short", "long"],
+)
+def test_wrong_table_length_keeps_sources(
+    tmp_path: Path, rows: int, reason: str
+) -> None:
+    root = _saved_root(tmp_path)
+    relative = Path("data/chunk-000/episode_000000.parquet")
+    original = _png_contents(root)
+    assert len(original) == 4
+    other = tmp_path / "other"
+    with closing(_recorder(other, resume=False)) as second:
+        _record_frames(second, rows)
+        assert second.save_episode()
+
+    with closing(_recorder(root, resume=True)) as recorder:
+        (root / relative).write_bytes((other / relative).read_bytes())
+        with pytest.raises(ValueError, match=reason) as error:
+            recorder.encode_replay_episode_and_cleanup(0)
+        assert str(root / relative) in str(error.value)
+
+    assert _png_contents(root) == original
 
 
 def test_replay_preserves_sources_when_table_lost_before_cleanup(
@@ -502,13 +552,14 @@ def test_replay_preserves_sources_when_table_lost_before_cleanup(
         def lose_table(_index: int) -> None:
             table.unlink()
 
+        missing = re.escape(f"Missing dataset media: {table}")
         with (
             patch.object(
                 recorder.dataset,
                 "encode_episode_videos",
                 side_effect=lose_table,
             ),
-            pytest.raises(ValueError, match=r"episode_000000\.parquet"),
+            pytest.raises(ValueError, match=rf"{missing}$"),
         ):
             recorder.encode_replay_episode_and_cleanup(0)
 
@@ -546,6 +597,15 @@ def test_rejects_extra_live_media(
         assert not (root / REAR_VIDEO).exists()
 
 
+def _assert_resume_rejected_before_load(root: Path, match: str) -> None:
+    with ExitStack() as cleanup, patch(
+        "lerobot.common.datasets.lerobot_dataset.LeRobotDataset"
+    ) as loader:
+        with pytest.raises(ValueError, match=match):
+            cleanup.callback(_recorder(root, resume=True).close)
+        loader.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "template,episodes",
     [
@@ -556,12 +616,13 @@ def test_rejects_extra_live_media(
             "{video_key}/episode_{episode_index:06d}.mp4",
             1,
         ),
+        ("videos/tmp/../{video_key}/episode_{episode_index:06d}.mp4", 1),
         ("videos/episode_{episode_index:06d}.mp4", 1),
         ("videos/{video_key}.mp4", 2),
         ("data/cameras/{video_key}/episode_{episode_index:06d}.mp4", 1),
     ],
 )
-def test_replay_rejects_unsafe_video_destinations(
+def test_resume_rejects_unsafe_video_destinations(
     tmp_path: Path, template: str, episodes: int
 ) -> None:
     root = _saved_root(tmp_path, episodes)
@@ -571,38 +632,33 @@ def test_replay_rejects_unsafe_video_destinations(
     info_path.write_text(json.dumps(info))
     original = _png_contents(root)
 
-    with (
-        pytest.raises(ValueError, match="video_path"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
-        recorder.encode_replay_episode_and_cleanup(0)
+    _assert_resume_rejected_before_load(root, "video_path")
 
     assert _png_contents(root) == original
     assert not list(root.rglob("*.mp4"))
 
 
-def test_replay_rejects_table_inside_cleanup_directory(tmp_path: Path) -> None:
+def test_resume_rejects_table_inside_cleanup_directory(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     info_path = root / "meta/info.json"
     info = json.loads(info_path.read_text())
     info["data_path"] = (
-        "images/observation.images.rgb1/episode_{episode_index:06d}/episode.parquet"
+        "images/observation.images.rgb1/"
+        "episode_{episode_index:06d}/episode.parquet"
     )
     info_path.write_text(json.dumps(info))
     table = root / "data/chunk-000/episode_000000.parquet"
     moved = root / "images/observation.images.rgb1/episode_000000"
     moved /= "episode.parquet"
     table.rename(moved)
+    original_table = moved.read_bytes()
     original = _png_contents(root)
 
-    with (
-        pytest.raises(ValueError, match="data_path"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
-        recorder.encode_replay_episode_and_cleanup(0)
+    _assert_resume_rejected_before_load(root, "data_path")
 
     assert _png_contents(root) == original
     assert moved.is_file()
+    assert moved.read_bytes() == original_table
     assert not list(root.rglob("*.mp4"))
 
 
@@ -618,10 +674,15 @@ def test_replay_accepts_distinct_custom_video_destinations(
     with closing(_recorder(root, resume=True)) as recorder:
         recorder.encode_replay_episode_and_cleanup(0)
 
-    assert set(root.rglob("*.mp4")) == {
-        root / "custom" / key / "episode_000000.mp4"
-        for key in ("observation.images.rgb1", REAR_KEY)
-    }
+    front = root / "custom/observation.images.rgb1/episode_000000.mp4"
+    rear = root / "custom" / REAR_KEY / "episode_000000.mp4"
+    assert set(root.rglob("*.mp4")) == {front, rear}
+    assert not front.samefile(rear)
+    for path in (front, rear):
+        assert path.resolve() == root.resolve() / path.relative_to(root)
+        with av.open(str(path)) as video:
+            sizes = [(f.width, f.height) for f in video.decode(video=0)]
+            assert sizes == [(16, 12), (16, 12)]
     assert not list(root.rglob("*.png"))
 
 
@@ -731,7 +792,7 @@ with closing(_recorder(Path(sys.argv[2]), resume=True)) as recorder:
 
 
 @pytest.mark.parametrize("scope", ["same_episode", "later_episode"])
-def test_replay_preserves_pngs_for_hardlinked_videos(
+def test_resume_preserves_pngs_for_hardlinked_videos(
     tmp_path: Path, scope: str
 ) -> None:
     root = _saved_root(tmp_path, 2 if scope == "later_episode" else 1)
@@ -742,16 +803,14 @@ def test_replay_preserves_pngs_for_hardlinked_videos(
     _write_media(first, 2)
     other.parent.mkdir(parents=True, exist_ok=True)
     os.link(first, other)
+    original_video = first.read_bytes()
     original = _png_contents(root)
 
-    with (
-        pytest.raises(ValueError, match="shares a file"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
-        recorder.encode_replay_episode_and_cleanup(0)
+    _assert_resume_rejected_before_load(root, "shares a file")
 
     assert _png_contents(root) == original
-    assert first.samefile(other)
+    assert os.path.samestat(first.lstat(), other.lstat())
+    assert first.read_bytes() == original_video
 
 
 def test_replay_accepts_integral_float_fps(tmp_path: Path) -> None:
@@ -770,7 +829,6 @@ def test_replay_accepts_integral_float_fps(tmp_path: Path) -> None:
     assert len(list(root.rglob("*.mp4"))) == 2
 
 
-
 def test_replay_accepts_video_hardlinked_to_external_backup(
     tmp_path: Path,
 ) -> None:
@@ -782,16 +840,19 @@ def test_replay_accepts_video_hardlinked_to_external_backup(
     backup = tmp_path / "backup.mp4"
     os.link(first, backup)
     original = backup.read_bytes()
+    original_rear = second.read_bytes()
 
     with closing(_recorder(root, resume=True)) as recorder:
         recorder.encode_replay_episode_and_cleanup(0)
 
-    assert first.samefile(backup)
+    assert os.path.samestat(first.lstat(), backup.lstat())
     assert backup.read_bytes() == original
+    assert second.read_bytes() == original_rear
+    assert not first.samefile(second)
     assert not list(root.rglob("*.png"))
 
 
-def test_replay_rejects_unsafe_camera_key(tmp_path: Path) -> None:
+def test_resume_rejects_unsafe_camera_key(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     info_path = root / "meta/info.json"
     info = json.loads(info_path.read_text())
@@ -805,11 +866,7 @@ def test_replay_rejects_unsafe_camera_key(tmp_path: Path) -> None:
         (extra / frame.name).write_bytes(frame.read_bytes())
     original = _png_contents(root)
 
-    with (
-        pytest.raises(ValueError, match="camera key"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
-        recorder.encode_replay_episode_and_cleanup(0)
+    _assert_resume_rejected_before_load(root, "camera key")
 
     assert _png_contents(root) == original
     assert not list(root.rglob("*.mp4"))
@@ -822,11 +879,14 @@ def test_replay_rejects_late_table_symlink_into_images(tmp_path: Path) -> None:
     with closing(_recorder(root, resume=True)) as recorder:
         moved = root / REAR_IMAGES / "episode.parquet"
         table.replace(moved)
+        original_table = moved.read_bytes()
         table.symlink_to(moved)
         with pytest.raises(ValueError, match="media path changed"):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert moved.is_file()
+    assert table.readlink() == moved
+    assert moved.read_bytes() == original_table
     assert _png_contents(root) == original
 
 
@@ -837,15 +897,18 @@ def test_replay_rejects_late_video_symlink(tmp_path: Path) -> None:
         front = root / FRONT_VIDEO
         rear = root / REAR_VIDEO
         _write_media(front, 2)
+        original_video = front.read_bytes()
         rear.parent.mkdir(parents=True, exist_ok=True)
         rear.symlink_to(front)
         with pytest.raises(ValueError, match="symlink"):
             recorder.encode_replay_episode_and_cleanup(0)
 
+    assert rear.readlink() == front
+    assert front.read_bytes() == original_video
     assert _png_contents(root) == original
 
 
-def test_replay_rejects_video_path_via_images_link(tmp_path: Path) -> None:
+def test_resume_rejects_video_path_via_images_link(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     info_path = root / "meta/info.json"
     info = json.loads(info_path.read_text())
@@ -862,11 +925,7 @@ def test_replay_rejects_video_path_via_images_link(tmp_path: Path) -> None:
             destination, target_is_directory=True
         )
 
-    with (
-        pytest.raises(ValueError, match="reserved folder"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
-        recorder.encode_replay_episode_and_cleanup(0)
+    _assert_resume_rejected_before_load(root, "reserved folder")
 
     assert _png_contents(root) == original
 
@@ -912,6 +971,7 @@ def test_replay_rejects_linked_png_source(tmp_path: Path) -> None:
 
     assert backup.is_file()
     assert source.is_symlink()
+    assert source.readlink() == backup
     assert _png_contents(root) == images
     assert len(list((root / REAR_IMAGES).glob("*.png"))) == 2
 
@@ -925,7 +985,7 @@ def test_replay_rejects_wrong_episode_table(tmp_path: Path) -> None:
 
     with (
         closing(_recorder(root, resume=True)) as recorder,
-        pytest.raises(ValueError, match="Wrong episode_index"),
+        pytest.raises(ValueError, match=r"Wrong episode_index for episode 0$"),
     ):
         recorder.encode_replay_episode_and_cleanup(0)
 
@@ -945,31 +1005,17 @@ def test_replay_allows_in_progress_next_table(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("column", ["frame_index", "index"])
-def test_replay_rejects_bad_table_indices(tmp_path: Path, column: str) -> None:
+def test_replay_rejects_indices_changed_before_resume(
+    tmp_path: Path, column: str
+) -> None:
     root = _saved_root(tmp_path)
-    table_path = root / "data/chunk-000/episode_000000.parquet"
-    child = """
-from pathlib import Path
-import sys
-import pyarrow as pa
-import pyarrow.parquet as pq
-path = Path(sys.argv[1])
-column = sys.argv[2]
-table = pq.read_table(path)
-values = [0, 0] if column == "frame_index" else [2, 3]
-position = table.column_names.index(column)
-pq.write_table(table.set_column(position, column, pa.array(values)), path)
-"""
-    subprocess.run(
-        [sys.executable, "-c", child, str(table_path), column],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True, text=True, timeout=30, check=True,
-    )
+    with _edit_episode_table(root) as columns:
+        columns[column] = [0, 0] if column == "frame_index" else [2, 3]
     original = _png_contents(root)
 
     with (
         closing(_recorder(root, resume=True)) as recorder,
-        pytest.raises(ValueError, match=column),
+        pytest.raises(ValueError, match=rf"Wrong {column} for episode 0$"),
     ):
         recorder.encode_replay_episode_and_cleanup(0)
 
@@ -1151,9 +1197,11 @@ def test_replay_rejects_late_video_parent_link_before_write(
         parent = (root / FRONT_VIDEO).parent
         parent.parent.mkdir(parents=True, exist_ok=True)
         parent.symlink_to(outside, target_is_directory=True)
-        with pytest.raises(ValueError, match=r"video path changed|symlink"):
+        error = rf"symlink: {re.escape(str(root / FRONT_VIDEO))}"
+        with pytest.raises(ValueError, match=error):
             recorder.encode_replay_episode_and_cleanup(0)
 
+    assert parent.readlink() == outside
     assert not list(outside.iterdir())
     assert _png_contents(root) == original
 
@@ -1163,16 +1211,16 @@ def test_save_rejects_late_table_link_before_write(tmp_path: Path) -> None:
     outside = tmp_path / "outside.parquet"
     outside.write_bytes(b"keep")
 
-    with (
-        pytest.raises(ValueError, match="symlink"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
+    with closing(_recorder(root, resume=True)) as recorder:
         table = root / "data/chunk-000/episode_000001.parquet"
         table.symlink_to(outside)
         _record_frames(recorder)
-        assert recorder.save_episode()
-        recorder.wait_for_pending_saves()
+        error = rf"symlink: {re.escape(str(table))}"
+        with pytest.raises(ValueError, match=error):
+            assert recorder.save_episode()
+            recorder.wait_for_pending_saves()
 
+    assert table.readlink() == outside
     assert outside.read_bytes() == b"keep"
 
 
@@ -1219,23 +1267,30 @@ def test_replay_detects_alias_added_after_video_index(tmp_path: Path) -> None:
     root = _saved_root(tmp_path, count=2)
     front0 = root / FRONT_VIDEO
     rear1 = (root / REAR_VIDEO).with_name("episode_000001.mp4")
+    videos: dict[Path, bytes] = {}
     for key in ("observation.images.rgb1", REAR_KEY):
         for index in (0, 1):
             path = root / "videos/chunk-000" / key / f"episode_{index:06d}.mp4"
             _write_media(path, 2)
+            videos[path] = path.read_bytes()
+    original = {
+        path: path.read_bytes()
+        for path in (root / "images").rglob("episode_000000/*.png")
+    }
+    assert len(original) == 4
     with closing(_recorder(root, resume=True)) as recorder:
         recorder.encode_replay_episode_and_cleanup(1)
+        assert _png_contents(root) == original
+        assert {p: p.read_bytes() for p in videos} == videos
         rear1.unlink()
         os.link(front0, rear1)
-        original = {
-            path: path.read_bytes()
-            for path in (root / "images").rglob("episode_000000/*.png")
-        }
+        videos[rear1] = videos[front0]
         with pytest.raises(ValueError, match="shares a file"):
             recorder.encode_replay_episode_and_cleanup(0)
 
-    remaining = {path: path.read_bytes() for path in original}
-    assert remaining == original
+    assert _png_contents(root) == original
+    assert os.path.samestat(rear1.lstat(), front0.lstat())
+    assert {p: p.read_bytes() for p in videos} == videos
 
 
 @pytest.mark.parametrize("directory", [False, True])
@@ -1276,10 +1331,8 @@ def test_replay_rejects_other_episode_media_link(
     tmp_path: Path, kind: str
 ) -> None:
     root = _saved_root(tmp_path, count=2)
-    original = {
-        path: path.read_bytes()
-        for path in (root / "images").rglob("episode_000000/*.png")
-    }
+    original = _png_contents(root)
+    assert len(original) == 8
     with closing(_recorder(root, resume=True)) as recorder:
         if kind == "table":
             media = root / "data/chunk-000/episode_000001.parquet"
@@ -1290,13 +1343,17 @@ def test_replay_rejects_other_episode_media_link(
             outside = tmp_path / "outside.mp4"
             _write_media(outside, 2)
             media.parent.mkdir(parents=True, exist_ok=True)
+        original_media = outside.read_bytes()
         media.symlink_to(outside)
-        with pytest.raises(ValueError, match=r"media path changed|symlink"):
+        reason = "media path changed through a symlink"
+        error = rf"{reason}: {re.escape(str(media))}"
+        with pytest.raises(ValueError, match=error):
             recorder.encode_replay_episode_and_cleanup(0)
 
-    remaining = {path: path.read_bytes() for path in original}
-    assert remaining == original
+    assert _png_contents(root) == original
     assert outside.is_file()
+    assert media.readlink() == outside
+    assert outside.read_bytes() == original_media
 
 
 @pytest.mark.parametrize(
@@ -1309,15 +1366,18 @@ def test_consolidation_keeps_video_and_sources_when_metadata_is_linked(
     root = _saved_root(tmp_path)
     original_pngs = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
-        for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
+        videos = (root / FRONT_VIDEO, root / REAR_VIDEO)
+        for video in videos:
             _write_media(video, 2)
-        front = root / FRONT_VIDEO
-        original_video = front.read_bytes()
-        (root / "meta" / metadata_name).symlink_to(front)
-        with pytest.raises(ValueError, match="symlink"):
+        originals = {path: path.read_bytes() for path in videos}
+        metadata = root / "meta" / metadata_name
+        metadata.symlink_to(root / FRONT_VIDEO)
+        error = rf"symlink: {re.escape(str(metadata))}"
+        with pytest.raises(ValueError, match=error):
             recorder.consolidate(run_compute_stats=True)
 
-    assert front.read_bytes() == original_video
+    assert metadata.readlink() == root / FRONT_VIDEO
+    assert {path: path.read_bytes() for path in videos} == originals
     assert _png_contents(root) == original_pngs
 
 
@@ -1328,80 +1388,47 @@ def test_new_frame_link_cannot_redirect_image_write(
     root = _saved_root(tmp_path)
     outside = tmp_path / "outside.png"
     outside.write_bytes(b"preserve this file")
-    with (
-        pytest.raises(ValueError, match="symlink"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
+    with closing(_recorder(root, resume=True)) as recorder:
         frame = root / REAR_IMAGES.replace("episode_000000", "episode_000001")
-        frame.mkdir(parents=True)
-        (frame / "frame_000000.png").symlink_to(outside)
+        frame /= "frame_000000.png"
+        frame.parent.mkdir(parents=True)
+        frame.symlink_to(outside)
         _record_frames(recorder)
-        if mode == "replay":
-            recorder.save_streamed_replay_episode()
-        else:
-            assert recorder.save_episode()
-            recorder.wait_for_pending_saves()
+        error = rf"symlink: {re.escape(str(frame))}"
+        with pytest.raises(ValueError, match=error):
+            if mode == "replay":
+                recorder.save_streamed_replay_episode()
+            else:
+                assert recorder.save_episode()
+                recorder.wait_for_pending_saves()
 
+    assert frame.readlink() == outside
     assert outside.read_bytes() == b"preserve this file"
 
 
-def test_new_table_hardlink_cannot_overwrite_old_episode(
-    tmp_path: Path
-) -> None:
-    root = _saved_root(tmp_path)
-    first = root / "data/chunk-000/episode_000000.parquet"
-    original = first.read_bytes()
-    with (
-        pytest.raises(ValueError, match="already exists"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
-        os.link(first, first.with_name("episode_000001.parquet"))
-        _record_frames(recorder)
-        assert recorder.save_episode()
-        recorder.wait_for_pending_saves()
-
-    assert first.read_bytes() == original
-
-
 @pytest.mark.parametrize("column", ["timestamp", "task_index"])
-def test_replay_keeps_sources_for_invalid_table_values(
+def test_replay_rejects_values_changed_after_resume(
     tmp_path: Path, column: str
 ) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
-    child = """
-from pathlib import Path
-import sys
-import pyarrow as pa
-import pyarrow.parquet as pq
-path = Path(sys.argv[1])
-column = sys.argv[2]
-table = pq.read_table(path)
-if column == 'timestamp':
-    values = [float(value) + 1 for value in table[column].to_pylist()]
-else:
-    values = [999] * table.num_rows
-position = table.column_names.index(column)
-array = pa.array(values, type=table.schema.field(column).type)
-table = table.set_column(position, column, array)
-pq.write_table(table, path)
-"""
     with closing(_recorder(root, resume=True)) as recorder:
-        subprocess.run(
-            [sys.executable, "-c", child,
-             str(root / "data/chunk-000/episode_000000.parquet"), column],
-            cwd=Path(__file__).resolve().parents[1],
-            capture_output=True, text=True, timeout=30, check=True,
-        )
+        with _edit_episode_table(root) as columns:
+            if column == "timestamp":
+                columns[column] = [time_s + 1 for time_s in columns[column]]
+            else:
+                columns[column] = [999] * len(columns[column])
         for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
             _write_media(video, 2)
-        with pytest.raises(ValueError, match=column):
+        with pytest.raises(
+            ValueError, match=rf"Wrong {column} for episode 0$"
+        ):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
 
 
-def test_replay_keeps_sources_when_task_mapping_disappears(
+def test_replay_keeps_sources_when_task_mapping_is_empty(
     tmp_path: Path
 ) -> None:
     root = _saved_root(tmp_path)
@@ -1410,7 +1437,9 @@ def test_replay_keeps_sources_when_task_mapping_disappears(
         (root / "meta/tasks.jsonl").write_bytes(b"")
         for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
             _write_media(video, 2)
-        with pytest.raises(ValueError, match=r"tasks.jsonl"):
+        with pytest.raises(
+            ValueError, match=r"tasks\.jsonl does not match loaded tasks$"
+        ):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
@@ -1440,22 +1469,21 @@ def test_linked_info_cannot_redirect_metadata_write(
     info = root / "meta/info.json"
     outside = tmp_path / "outside-info.json"
     original = info.read_bytes()
+    error = rf"symlink: {re.escape(str(info))}"
     if timing == "resume":
         info.replace(outside)
         info.symlink_to(outside)
-        with pytest.raises(ValueError, match=r"info.json|symlink|linked"):
-            _recorder(root, resume=True).close()
+        _assert_resume_rejected_before_load(root, error)
     else:
-        with (
-            pytest.raises(ValueError, match=r"info.json|symlink|linked"),
-            closing(_recorder(root, resume=True)) as recorder,
-        ):
+        with closing(_recorder(root, resume=True)) as recorder:
             info.replace(outside)
             info.symlink_to(outside)
             _record_frames(recorder)
-            assert recorder.save_episode()
-            recorder.wait_for_pending_saves()
+            with pytest.raises(ValueError, match=error):
+                assert recorder.save_episode()
+                recorder.wait_for_pending_saves()
 
+    assert info.readlink() == outside
     assert outside.read_bytes() == original
 
 
@@ -1487,28 +1515,36 @@ def test_consolidation_keeps_sources_if_video_changes_after_validation(
     assert _png_contents(root) == original
 
 
-@pytest.mark.parametrize("kind", ["image", "table"])
+@pytest.mark.parametrize("kind", ["image", "table", "hardlink"])
 def test_new_episode_does_not_overwrite_existing_media(
     tmp_path: Path, kind: str
 ) -> None:
     root = _saved_root(tmp_path)
+    first = root / "data/chunk-000/episode_000000.parquet"
+    original = first.read_bytes()
     if kind == "image":
         target = root / REAR_IMAGES.replace(
             "episode_000000", "episode_000001"
         ) / "frame_000000.png"
     else:
-        target = root / "data/chunk-000/episode_000001.parquet"
-    with (
-        pytest.raises(ValueError, match=r"exists|occupied|write target"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
+        target = first.with_name("episode_000001.parquet")
+    with closing(_recorder(root, resume=True)) as recorder:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"unpublished data")
+        if kind == "hardlink":
+            os.link(first, target)
+        else:
+            target.write_bytes(b"unpublished data")
         _record_frames(recorder)
-        assert recorder.save_episode()
-        recorder.wait_for_pending_saves()
+        error = rf"already exists: {re.escape(str(target))}"
+        with pytest.raises(ValueError, match=error):
+            assert recorder.save_episode()
+            recorder.wait_for_pending_saves()
 
-    assert target.read_bytes() == b"unpublished data"
+    assert first.read_bytes() == original
+    if kind == "hardlink":
+        assert os.path.samestat(first.lstat(), target.lstat())
+    else:
+        assert target.read_bytes() == b"unpublished data"
 
 
 @pytest.mark.parametrize("column", ["action", "observation.state"])
@@ -1518,104 +1554,71 @@ def test_missing_declared_table_column_keeps_sources(
 ) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
-    table = root / "data/chunk-000/episode_000000.parquet"
-    child = """
-from pathlib import Path
-import sys
-import pyarrow.parquet as pq
-path = Path(sys.argv[1])
-table = pq.read_table(path)
-pq.write_table(table.drop([sys.argv[2]]), path)
-"""
 
     def drop_column() -> None:
-        subprocess.run(
-            [sys.executable, "-c", child, str(table), column],
-            cwd=Path(__file__).resolve().parents[1],
-            capture_output=True, text=True, timeout=30, check=True,
-        )
+        with _edit_episode_table(root) as columns:
+            del columns[column]
 
+    schema_error = rf"Invalid schema .*expected column {re.escape(column)}\b"
     if timing == "resume":
         drop_column()
-        with pytest.raises(ValueError, match="Invalid schema"):
+        with pytest.raises(ValueError, match=schema_error):
             _recorder(root, resume=True).close()
     else:
         with closing(_recorder(root, resume=True)) as recorder:
             drop_column()
             for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
                 _write_media(video, 2)
-            with pytest.raises(
-                ValueError, match="Invalid schema"
-            ):
+            with pytest.raises(ValueError, match=schema_error):
                 recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
 
 
-def test_timestamp_spacing_keeps_sources(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
-    original = _png_contents(root)
-    table = root / "data/chunk-000/episode_000000.parquet"
-    child = """
-from pathlib import Path
-import sys
-import pyarrow as pa
-import pyarrow.parquet as pq
-path = Path(sys.argv[1])
-table = pq.read_table(path)
-column = 'timestamp'
-position = table.column_names.index(column)
-tolerance_s = 0.0001
-offset_s = 0.75 * tolerance_s
-values = [offset_s, 1 / 30 - offset_s]
-array = pa.array(values, type=table.schema.field(column).type)
-pq.write_table(table.set_column(position, column, array), path)
-"""
-    with closing(_recorder(root, resume=True)) as recorder:
-        subprocess.run(
-            [sys.executable, "-c", child, str(table)],
-            cwd=Path(__file__).resolve().parents[1],
-            capture_output=True, text=True, timeout=30, check=True,
-        )
-        for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
-            _write_media(video, 2)
-        with pytest.raises(ValueError, match="Wrong timestamp spacing"):
-            recorder.encode_replay_episode_and_cleanup(0)
-
-    assert _png_contents(root) == original
-
-
-def test_video_timestamp_must_match_table(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "offsets_us,front,rear,error",
+    [
+        ((51, -50), "none", "none", "Wrong timestamp spacing for episode 0"),
+        ((50, 101, 50), "rounded", "rounded", "Wrong timestamp for episode 0"),
+        ((-84,) * 3, "rounded", "none", r"Video timestamp mismatch .*\.rgb1"),
+        ((-84,) * 3, "none", "rounded", r"Video timestamp mismatch .*\.rgb2"),
+        (
+            (-84,) * 3, "rounded", "rounded",
+            r"Video timestamp mismatch .*\.rgb[12]",
+        ),
+        ((-99, 0, -99), "none", "none", None),
+    ],
+    ids=["spacing", "absolute", "front", "rear", "both", "valid"],
+)
+def test_replay_cleanup_requires_valid_timing(
+    tmp_path: Path,
+    offsets_us: tuple[int, ...],
+    front: str,
+    rear: str,
+    error: str | None,
+) -> None:
     root = tmp_path / "recording"
+    frames = len(offsets_us)
     with closing(_recorder(root, resume=False)) as recorder:
-        _record_frames(recorder, 3)
+        _record_frames(recorder, frames)
         assert recorder.save_episode()
     original = _png_contents(root)
-    table = root / "data/chunk-000/episode_000000.parquet"
-    child = """
-from pathlib import Path
-import sys
-import pyarrow as pa
-import pyarrow.parquet as pq
-path = Path(sys.argv[1])
-table = pq.read_table(path)
-column = 'timestamp'
-position = table.column_names.index(column)
-tolerance_s = 0.0001
-offset_s = 0.95 * tolerance_s
-values = [float(value) - offset_s for value in table[column].to_pylist()]
-array = pa.array(values, type=table.schema.field(column).type)
-pq.write_table(table.set_column(position, column, array), path)
-"""
+    assert len(original) == 2 * frames
     with closing(_recorder(root, resume=True)) as recorder:
-        subprocess.run(
-            [sys.executable, "-c", child, str(table)],
-            cwd=Path(__file__).resolve().parents[1],
-            capture_output=True, text=True, timeout=30, check=True,
-        )
-        for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
-            _write_media(video, 3, "rounded")
-        with pytest.raises(ValueError, match="Video timestamp mismatch"):
+        with _edit_episode_table(root) as columns:
+            times_s = columns["timestamp"]
+            columns["timestamp"] = [
+                time_s + offset_us / 1_000_000
+                for time_s, offset_us in zip(times_s, offsets_us, strict=True)
+            ]
+        _write_media(root / FRONT_VIDEO, frames, front)
+        _write_media(root / REAR_VIDEO, frames, rear)
+        if error is None:
+            recorder.encode_replay_episode_and_cleanup(0)
+            assert not list(root.rglob("*.png"))
+            return
+
+        with pytest.raises(ValueError, match=rf"{error}$"):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
@@ -1639,13 +1642,14 @@ def test_resume_rejects_table_layout_stats_cannot_read(
     moved = root / template.format(episode_index=0)
     moved.parent.mkdir(parents=True, exist_ok=True)
     table.rename(moved)
+    original_table = moved.read_bytes()
     original = _png_contents(root)
 
-    with pytest.raises(ValueError, match="data_path"):
-        _recorder(root, resume=True).close()
+    _assert_resume_rejected_before_load(root, "data_path")
 
     assert _png_contents(root) == original
     assert moved.is_file()
+    assert moved.read_bytes() == original_table
 
 
 @pytest.mark.parametrize("encode_videos", [False, True])
@@ -1655,25 +1659,41 @@ def test_unsaved_episode_rejects_existing_video(
     root = _saved_root(tmp_path)
     future = (root / REAR_VIDEO).with_name("episode_000001.mp4")
     previous = _png_contents(root)
-    original = b""
-    with (
-        pytest.raises(ValueError, match="already exists"),
-        closing(_recorder(root, resume=True)) as recorder,
-    ):
+    expected: dict[Path, tuple[int, int, int]] = {}
+    with closing(_recorder(root, resume=True)) as recorder:
         _write_media(future, 2)
         original = future.read_bytes()
-        _record_frames(recorder)
-        assert recorder.save_episode(encode_videos=encode_videos)
-        recorder.wait_for_pending_saves()
+        recorder.start_recording()
+        row = torch.arange(14, dtype=torch.float32).unsqueeze(0)
+        for index in range(2):
+            obs = {
+                "left_arm_joint_pos": row[:, :7],
+                "right_arm_joint_pos": row[:, 7:],
+            }
+            for camera in (1, 2):
+                color = (camera * 60, 20 + index * 40, 180)
+                pixel = torch.tensor(color, dtype=torch.uint8)
+                obs[f"rgb{camera}_camera_rgb"] = pixel.expand(1, 12, 16, 3)
+                folder = root / "images" / f"observation.images.rgb{camera}"
+                path = folder / "episode_000001" / f"frame_{index:06d}.png"
+                expected[path] = color
+            recorder.record_frame(obs, row)
+        error = rf"already exists: {re.escape(str(future))}"
+        with pytest.raises(ValueError, match=error):
+            assert recorder.save_episode(encode_videos=encode_videos)
+            recorder.wait_for_pending_saves()
 
     assert future.read_bytes() == original
     images = _png_contents(root)
     assert previous.items() <= images.items()
-    assert images.keys() - previous.keys() == {
-        root / "images" / key / "episode_000001" / f"frame_{i:06d}.png"
-        for key in ("observation.images.rgb1", REAR_KEY)
-        for i in range(2)
-    }
+    assert images.keys() - previous.keys() == expected.keys()
+    for path, color in expected.items():
+        assert images[path].startswith(b"\x89PNG\r\n\x1a\n")
+        with av.open(str(path)) as image:
+            (frame,) = image.decode(video=0)
+            assert frame.format.name == "rgb24"
+            assert (frame.width, frame.height) == (16, 12)
+            assert frame.to_ndarray().tobytes() == bytes(color) * (16 * 12)
 
 
 def test_deferred_episode_rejects_video_added_after_save(
@@ -1755,33 +1775,35 @@ def test_replay_manifest_write_rejects_linked_video(
 
 
 @pytest.mark.parametrize("column", ["action", "observation.state"])
-def test_null_vector_child_keeps_camera_sources(
-    tmp_path: Path, column: str
+@pytest.mark.parametrize(
+    "bad,reason",
+    [
+        (None, "Null"),
+        (float("nan"), "Nonfinite"),
+        (float("inf"), "Nonfinite"),
+        (float("-inf"), "Nonfinite"),
+    ],
+)
+def test_invalid_saved_vector_keeps_camera_sources(
+    tmp_path: Path, column: str, bad: float | None, reason: str
 ) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
-    table = root / "data/chunk-000/episode_000000.parquet"
-    mutate = """
-import sys
-import pyarrow as pa
-import pyarrow.parquet as pq
-path, name = sys.argv[1:]
-table = pq.read_table(path)
-position = table.schema.get_field_index(name)
-values = table[name].to_pylist()
-values[0][0] = None
-column = pa.array(values, type=table.schema.field(position).type)
-assert column.null_count == 0
-pq.write_table(table.set_column(position, name, column), path)
-"""
     with closing(_recorder(root, resume=True)) as recorder:
-        subprocess.run(
-            [sys.executable, "-c", mutate, str(table), column],
-            capture_output=True, text=True, timeout=30, check=True,
-        )
+        with _edit_episode_table(root) as columns:
+            columns[column][0][0] = bad
+        if bad is None:
+            parquet = import_module("pyarrow.parquet")
+            path = root / "data/chunk-000/episode_000000.parquet"
+            with parquet.ParquetFile(path) as source:
+                vector = source.read(columns=[column])[column].combine_chunks()
+            assert vector.null_count == 0
+            assert vector.values.null_count == 1
         for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
             _write_media(video, 2)
-        with pytest.raises(ValueError, match="Null value"):
+        with pytest.raises(
+            ValueError, match=rf"{reason} value in {re.escape(column)}\b"
+        ):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
@@ -1914,7 +1936,7 @@ def _record_nonfinite_vector(recorder: Recorder, key: str, bad: float) -> None:
     observation = {
         "rgb1_camera_rgb": pixels,
         "rgb2_camera_rgb": pixels,
-        "left_arm_joint_pos": row[:, :7].clone(),
+        "left_arm_joint_pos": row[:, :7],
         "right_arm_joint_pos": row[:, 7:],
     }
     action = row.clone()
@@ -1932,52 +1954,19 @@ def test_nonfinite_vector_is_not_published(
     tmp_path: Path, mode: str, key: str, bad: float
 ) -> None:
     root = tmp_path / "recording"
-    with (
-        pytest.raises(ValueError, match="Nonfinite"),
-        closing(_recorder(root, resume=False)) as recorder,
-    ):
+    with closing(_recorder(root, resume=False)) as recorder:
         _record_nonfinite_vector(recorder, key, bad)
-        if mode == "replay":
-            recorder.save_streamed_replay_episode()
-        else:
-            assert recorder.save_episode()
-            recorder.wait_for_pending_saves()
+        with pytest.raises(
+            ValueError, match=rf"Nonfinite value in {re.escape(key)}\b"
+        ):
+            if mode == "replay":
+                recorder.save_streamed_replay_episode()
+            else:
+                assert recorder.save_episode()
+                recorder.wait_for_pending_saves()
 
     assert not (root / "meta/episodes.jsonl").exists()
     assert not list(root.rglob("*.parquet"))
-
-
-@pytest.mark.parametrize("key", ["action", "observation.state"])
-@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
-def test_nonfinite_saved_table_keeps_camera_sources(
-    tmp_path: Path, key: str, bad: str
-) -> None:
-    root = _saved_root(tmp_path)
-    original = _png_contents(root)
-    table = root / "data/chunk-000/episode_000000.parquet"
-    mutate = """
-import sys
-import pyarrow as pa
-import pyarrow.parquet as pq
-path, name, bad = sys.argv[1:]
-table = pq.read_table(path)
-position = table.schema.get_field_index(name)
-values = table[name].to_pylist()
-values[0][0] = float(bad)
-column = pa.array(values, type=table.schema.field(position).type)
-pq.write_table(table.set_column(position, name, column), path)
-"""
-    with closing(_recorder(root, resume=True)) as recorder:
-        subprocess.run(
-            [sys.executable, "-c", mutate, str(table), key, bad],
-            capture_output=True, text=True, timeout=30, check=True,
-        )
-        for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
-            _write_media(video, 2)
-        with pytest.raises(ValueError, match="Nonfinite"):
-            recorder.encode_replay_episode_and_cleanup(0)
-
-    assert _png_contents(root) == original
 
 
 @pytest.mark.parametrize("change", ["truncate", "replace"])
@@ -2000,15 +1989,18 @@ def test_table_changed_during_sync_keeps_camera_sources(
             if not changed and opened == table:
                 changed = True
                 if change == "truncate":
-                    table.write_bytes(b"bad parquet")
+                    table.write_bytes(table.read_bytes()[:12])
                 else:
                     replacement = table.with_name("replacement.tmp")
                     replacement.write_bytes(table.read_bytes())
                     replacement.replace(table)
 
+        changed_table = re.escape(
+            f"Episode table changed after validation: {table}"
+        )
         with (
             patch("os.fsync", side_effect=alter_after_table_sync),
-            pytest.raises(ValueError, match=r"table changed|media changed"),
+            pytest.raises(ValueError, match=rf"{changed_table}$"),
         ):
             recorder.encode_replay_episode_and_cleanup(0)
         assert changed
