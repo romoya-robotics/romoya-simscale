@@ -8,7 +8,6 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from importlib import import_module
-from multiprocessing import get_context
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Protocol
@@ -28,7 +27,7 @@ from simscale.utils.video_tools import (
 INVALID_PNG_FORMATS = ("gray", "rgba", "rgb48be", "pal8")
 BAD_IMAGES = ("payload", "crc", "size", *INVALID_PNG_FORMATS)
 DATASET_CLASS = "lerobot.common.datasets.lerobot_dataset.LeRobotDataset"
-LONG_EXTRA = "a" * 236 + ".mp4"
+LONG_MP4 = "a" * 236 + ".mp4"
 SOURCES = ("truncated", "gap", "extra", "none", "missing", *BAD_IMAGES)
 ENC = {"gray": "jpeg2000", "codec": "jpeg2000", "gbrp": "libx264rgb"}
 BAD_VIDEOS = {
@@ -43,6 +42,8 @@ REAR_KEY = "observation.images.rgb2"
 REAR_VIDEO = f"videos/chunk-000/{REAR_KEY}/episode_000000.mp4"
 REAR_IMAGES = f"images/{REAR_KEY}/episode_000000"
 FRONT_VIDEO = "videos/chunk-000/observation.images.rgb1/episode_000000.mp4"
+TABLE_LAYOUT_ERROR = re.escape("must match data/*/*.parquet")
+EXTRA_DIRS = (REAR_IMAGES, "images/other", "images/other/episode_000001")
 
 
 class _VideoEpisodeEncoder(Protocol):
@@ -435,12 +436,11 @@ def test_resume_preserves_pngs_for_hardlinked_videos(
     assert _regular_bytes(first) == original_video
 
 
-def test_replay_accepts_external_video_hardlink(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_replay_accepts_external_video_hardlink(root: Path) -> None:
     first, second = root / FRONT_VIDEO, root / REAR_VIDEO
     _write_media(first, 2)
     _write_media(second, 2)
-    backup = tmp_path / "backup.mp4"
+    backup = root.parent / "backup.mp4"
     os.link(first, backup)
     original = backup.read_bytes()
     original_rear = second.read_bytes()
@@ -456,8 +456,7 @@ def test_replay_accepts_external_video_hardlink(tmp_path: Path) -> None:
     assert not list(root.rglob("*.png"))
 
 
-def test_resume_rejects_unsafe_camera_key(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_resume_rejects_unsafe_camera_key(root: Path) -> None:
     info_path = root / "meta/info.json"
     info = json.loads(info_path.read_text())
     info["features"][".."] = dict(info["features"]["observation.images.rgb1"])
@@ -476,8 +475,7 @@ def test_resume_rejects_unsafe_camera_key(tmp_path: Path) -> None:
     assert not list(root.rglob("*.mp4"))
 
 
-def test_replay_rejects_late_table_symlink_into_images(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_replay_rejects_late_table_symlink_into_images(root: Path) -> None:
     original = _png_contents(root)
     table = root / "data/chunk-000/episode_000000.parquet"
     with closing(_recorder(root, resume=True)) as recorder:
@@ -493,8 +491,7 @@ def test_replay_rejects_late_table_symlink_into_images(tmp_path: Path) -> None:
     assert _png_contents(root) == original
 
 
-def test_replay_rejects_late_video_symlink(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_replay_rejects_late_video_symlink(root: Path) -> None:
     original = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
         front, rear = root / FRONT_VIDEO, root / REAR_VIDEO
@@ -516,9 +513,8 @@ def test_replay_rejects_late_video_symlink(tmp_path: Path) -> None:
     ("custom", True, "symlink"),
 ])
 def test_resume_rejects_unsafe_video_parent(
-    tmp_path: Path, folder: str, linked: bool, reason: str
+    root: Path, folder: str, linked: bool, reason: str
 ) -> None:
-    root = _saved_root(tmp_path)
     original = _png_contents(root)
     template = (
         folder + "/{video_key}/episode_000000/output/"
@@ -624,11 +620,10 @@ def test_resume_rejects_zero_count_with_episode_entry(tmp_path: Path) -> None:
     assert (root / "meta/episodes.jsonl").is_file()
 
 
-def test_replay_rejects_late_video_parent_link(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_replay_rejects_late_video_parent_link(root: Path) -> None:
     original = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
-        outside = tmp_path / "outside-videos"
+        outside = root.parent / "outside-videos"
         outside.mkdir()
         parent = (root / FRONT_VIDEO).parent
         parent.parent.mkdir(parents=True, exist_ok=True)
@@ -642,10 +637,9 @@ def test_replay_rejects_late_video_parent_link(tmp_path: Path) -> None:
     assert _png_contents(root) == original
 
 
-def test_save_rejects_late_table_link_before_write(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_save_rejects_late_table_link_before_write(root: Path) -> None:
     previous = _png_contents(root)
-    outside = tmp_path / "outside.parquet"
+    outside = root.parent / "outside.parquet"
     outside.write_bytes(b"keep")
 
     with closing(_recorder(root, resume=True)) as recorder:
@@ -709,9 +703,8 @@ def test_rescan_rejects_other_episode_link(tmp_path: Path, kind: str) -> None:
     "stats.json", "embodiment.json", "modality.json", "metadata.json",
 ])
 def test_consolidation_keeps_video_and_sources_when_metadata_is_linked(
-    tmp_path: Path, metadata_name: str
+    root: Path, metadata_name: str
 ) -> None:
-    root = _saved_root(tmp_path)
     original_pngs = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
         videos = (root / FRONT_VIDEO, root / REAR_VIDEO)
@@ -730,11 +723,10 @@ def test_consolidation_keeps_video_and_sources_when_metadata_is_linked(
 
 @pytest.mark.parametrize("mode", ["generation", "replay"])
 def test_new_frame_link_cannot_redirect_image_write(
-    tmp_path: Path, mode: str
+    root: Path, mode: str
 ) -> None:
-    root = _saved_root(tmp_path)
     previous = _png_contents(root)
-    outside = tmp_path / "outside.png"
+    outside = root.parent / "outside.png"
     outside.write_bytes(b"preserve this file")
     with closing(_recorder(root, resume=True)) as recorder:
         frame = root / "images" / REAR_KEY / "episode_000001/frame_000000.png"
@@ -2031,8 +2023,7 @@ def _assert_camera_videos(
             assert video.metadata["major_brand"] in {"isom", "mp41", "mp42"}
             assert not video.streams.audio
             (stream,) = video.streams.video
-            assert stream.frames == 2
-            assert stream.average_rate == 30
+            assert (stream.frames, stream.average_rate) == (2, 30)
             assert stream.codec_context is not None
             assert stream.codec_context.name == "h264"
             frames = list(video.decode(stream))
@@ -2048,14 +2039,17 @@ def _assert_camera_videos(
                 assert level - 8 <= rgb.min() <= rgb.max() <= level + 8
 
 
-def test_resume_preserves_unreadable_video_on_retry(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+@pytest.fixture(name="root")
+def saved_recording(tmp_path: Path) -> Path:
+    return _saved_root(tmp_path)
+
+
+def test_resume_preserves_unreadable_video_on_retry(root: Path) -> None:
     rear = root / REAR_VIDEO
     _write_media(rear, 2, "header")
     original = rear.read_bytes()
     images = _png_contents(root)
     archive = root / ".resume_quarantine" / (REAR_VIDEO + ".interrupted")
-
     denied = AVPermissionError(errno.EACCES, "access denied")
     for failure in (denied, PermissionError("access denied"), None):
         error = "access denied" if failure else "No decoder available"
@@ -2090,11 +2084,10 @@ def test_resume_preserves_unreadable_video_on_retry(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("damage", ["header", *BAD_VIDEOS])
 @pytest.mark.parametrize("cleaned_front", [False, True])
-@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("mode", ["batch", "replay", "note"])
 def test_resume_rebuilds_invalid_video(
-    tmp_path: Path, damage: str, cleaned_front: bool, replay: bool
+    root: Path, tmp_path: Path, damage: str, cleaned_front: bool, mode: str
 ) -> None:
-    root = _saved_root(tmp_path)
     rear = root / REAR_VIDEO
     _write_media(rear, 2, damage)
     original = rear.read_bytes()
@@ -2109,16 +2102,22 @@ def test_resume_rebuilds_invalid_video(
         images = _png_contents(root)
         assert len(images) == 2
     original_front = front.read_bytes() if cleaned_front else None
+    names = ("frame_preview.png", "frame_000002.png", "frame_0000001.png")
+    extras = {root / REAR_IMAGES / n for n in names if mode == "note"}
     with closing(_recorder(root, resume=True)) as resumed:
         assert resumed.episode_count == 1
         assert not rear.exists()
         assert archived.read_bytes() == original
         assert _png_contents(root) == images
-        if replay:
+        if mode != "batch":
+            note = root / REAR_IMAGES / "notes.txt"
+            if mode == "note":
+                note.write_bytes(b"keep")
             resumed.encode_replay_episode_and_cleanup(0)
-            assert rear.is_file()
-            assert front.is_file()
+            assert rear.is_file() and front.is_file()
             assert not list(root.rglob("*.png"))
+            for path in extras:
+                path.write_bytes(b"unrelated")
             with (
                 patch("av.open", side_effect=AssertionError) as opened,
                 patch.object(resumed.dataset, "encode_episode_videos") as enc,
@@ -2126,47 +2125,41 @@ def test_resume_rebuilds_invalid_video(
                 resumed.encode_replay_episode_and_cleanup(0)
             opened.assert_not_called()
             enc.assert_not_called()
+            if mode == "note":
+                assert note.read_bytes() == b"keep"
+                assert all(p.read_bytes() == b"unrelated" for p in extras)
         resumed.consolidate(run_compute_stats=True)
     assert archived.read_bytes() == original
     if cleaned_front:
         assert front.read_bytes() == original_front
-    assert not list(root.rglob("*.png"))
+    assert set(root.rglob("*.png")) == extras
     assert set(root.rglob("*.mp4")) == {front, rear}
     _assert_camera_videos(front, rear, reused_front=cleaned_front)
 
 
-@pytest.mark.parametrize(
-    "extra_name", ["preview.mp4", "sidecar.parquet", LONG_EXTRA]
-)
-@pytest.mark.parametrize("extra_kind", ["file", "directory"])
-@pytest.mark.parametrize(
-    "extra_dir", [REAR_IMAGES, "images/other", "images/other/episode_000001"]
-)
+@pytest.mark.parametrize("name", ["preview.mp4", "sidecar.parquet", LONG_MP4])
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize("extra_dir", EXTRA_DIRS)
 def test_cleanup_extra_camera_files(
-    tmp_path: Path, extra_name: str, extra_dir: str, extra_kind: str
+    root: Path, tmp_path: Path, name: str, extra_dir: str, directory: bool
 ) -> None:
-    root = _saved_root(tmp_path)
-    relative = Path(extra_name)
-    if extra_kind == "directory":
-        relative /= "sentinel"
+    relative = Path(name) / ("sentinel" if directory else "")
     folder = root / extra_dir
     (folder / relative).parent.mkdir(parents=True, exist_ok=True)
     (folder / relative).write_bytes(b"extra")
-
     with closing(_recorder(root, resume=True)) as recorder:
         if extra_dir.endswith("episode_000001"):
             assert not folder.exists()
             folder = root / ".resume_quarantine/images/other"
             folder /= "episode_000001.interrupted"
         images = _png_contents(root)
-        with pytest.raises(ValueError, match=re.escape(extra_name)):
+        with pytest.raises(ValueError, match=re.escape(name)):
             recorder.consolidate(run_compute_stats=True)
         assert (folder / relative).read_bytes() == b"extra"
         assert _png_contents(root) == images
         assert not list((root / "videos").rglob("*.mp4"))
-        (folder / extra_name).rename(tmp_path / "moved")
+        (folder / name).rename(tmp_path / "moved")
         recorder.consolidate(run_compute_stats=True)
-
     assert not list(root.rglob("*.png"))
     _assert_camera_videos(root / FRONT_VIDEO, root / REAR_VIDEO)
 
@@ -2175,63 +2168,31 @@ def test_cleanup_extra_camera_files(
     "data/chunk-000/preview.parquet",
     "data/chunk-000/train.parquet.bak",
     "videos/chunk-000/other/preview.mp4",
+    *(
+        f"{REAR_IMAGES}/{name}{suffix}"
+        for name in ("a.mp4.pending-cleanup", "preview.mp_", "sidecar.parque_")
+        for suffix in ("", "/sentinel")
+    ),
 ])
-def test_extra_media_blocks_load(tmp_path: Path, relative: str) -> None:
-    root = _saved_root(tmp_path)
+def test_extra_media_blocks_load(root: Path, relative: str) -> None:
     extra = root / relative
     extra.parent.mkdir(parents=True, exist_ok=True)
     source = root / "data/chunk-000/episode_000000.parquet"
     table = source.read_bytes()
-    payload = b"extra" if extra.suffix == ".mp4" else table
+    payload = table if relative.startswith("data/") else b"extra"
     extra.write_bytes(payload)
     images = _png_contents(root)
     assert len(images) == 4
-
-    with patch(DATASET_CLASS) as loader:
-        error = rf"Unexpected dataset media: .*{re.escape(extra.name)}"
-        with pytest.raises(ValueError, match=error):
-            _recorder(root, resume=True).close()
-        loader.assert_not_called()
-
+    marker = relative.startswith("images/")
+    reason = "Interrupted cleanup" if marker else "Unexpected dataset"
+    name = extra.parent.name if extra.name == "sentinel" else extra.name
+    error = rf"{reason} media: .*{re.escape(name)}"
+    with patch(DATASET_CLASS) as load, pytest.raises(ValueError, match=error):
+        _recorder(root, resume=True).close()
+    load.assert_not_called()
     assert extra.read_bytes() == payload
     assert source.read_bytes() == table
     assert _png_contents(root) == images
-
-
-def test_missing_episode_table_stops_optimized_cleanup(tmp_path: Path) -> None:
-    root = tmp_path / "recording"
-    with closing(_recorder(root, resume=False)) as recorder:
-        for length in (2, 3):
-            _record_frames(recorder, length)
-            assert recorder.save_episode()
-    originals = _png_contents(root)
-    assert len(originals) == 10
-
-    child = """
-from contextlib import closing
-from pathlib import Path
-from runpy import run_path
-import sys
-import pytest
-
-root = Path(sys.argv[1])
-recorder_for = run_path(sys.argv[2])["_recorder"]
-with closing(recorder_for(root, resume=True)) as recorder:
-    (root / "data/chunk-000/episode_000000.parquet").unlink()
-    error = "Missing dataset media: .*episode_000000[.]parquet"
-    with pytest.raises(ValueError, match=error):
-        recorder.consolidate(run_compute_stats=False)
-print("Missing table rejected")
-"""
-    result = subprocess.run(
-        [sys.executable, "-O", "-c", child, str(root), __file__],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True, text=True, timeout=30, check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Missing table rejected" in result.stdout
-    assert _png_contents(root) == originals
-    assert not list(root.rglob("*.mp4"))
 
 
 def _set_video_path(root: Path, template: str) -> None:
@@ -2274,8 +2235,7 @@ def test_resume_rejects_unsafe_video_destinations(
     assert not list(root.rglob("*.mp4"))
 
 
-def test_replay_accepts_custom_video_paths(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_replay_accepts_custom_video_paths(root: Path) -> None:
     _set_video_path(root, "custom/{video_key}/episode_{episode_index:06d}.mp4")
 
     with closing(_recorder(root, resume=True)) as recorder:
@@ -2286,64 +2246,29 @@ def test_replay_accepts_custom_video_paths(tmp_path: Path) -> None:
     assert set(root.rglob("*.mp4")) == {front, rear}
     assert not front.samefile(rear)
     for path in (front, rear):
-        assert path.resolve() == root.resolve() / path.relative_to(root)
+        assert path.resolve() == path
     _assert_camera_videos(front, rear)
     assert not list(root.rglob("*.png"))
 
 
-@pytest.mark.parametrize(
-    "name", ["preview.mp4.pending-cleanup", "preview.mp_", "sidecar.parque_"]
-)
-@pytest.mark.parametrize("kind", ["file", "directory"])
-def test_resume_preserves_interrupted_cleanup_media(
-    tmp_path: Path, name: str, kind: str
-) -> None:
-    root = _saved_root(tmp_path)
-    artifact = root / REAR_IMAGES / name
-    saved = artifact / "sentinel" if kind == "directory" else artifact
-    saved.parent.mkdir(exist_ok=True)
-    saved.write_bytes(b"recover me")
-    original = _png_contents(root)
-
-    with patch(DATASET_CLASS) as loader:
-        with pytest.raises(ValueError, match=re.escape(name)):
-            _recorder(root, resume=True).close()
-        loader.assert_not_called()
-
-    assert saved.read_bytes() == b"recover me"
-    assert _png_contents(root) == original
-
-
-@pytest.mark.parametrize("location", ["root", "camera"])
-def test_resume_rejects_linked_images_before_quarantine(
-    tmp_path: Path, location: str
-) -> None:
-    root = _saved_root(tmp_path)
-    other_parent = tmp_path / "other"
-    other_parent.mkdir()
-    other = _saved_root(other_parent, count=2)
+@pytest.mark.parametrize("location", ["images", f"images/{REAR_KEY}"])
+def test_linked_images_block_resume(root: Path, location: str) -> None:
+    other = _saved_root(root.parent / "other", count=2)
     original = _png_contents(other)
     assert len(original) == 8
-    linked = root / "images"
-    other_linked = other / "images"
-    if location == "camera":
-        linked /= REAR_KEY
-        other_linked /= REAR_KEY
-    linked.rename(tmp_path / "saved_images")
-    linked.symlink_to(other_linked, target_is_directory=True)
-
+    linked = root / location
+    linked.rename(root.parent / "saved_images")
+    linked.symlink_to(other / location, target_is_directory=True)
     with pytest.raises(ValueError, match="symlink"):
         _recorder(root, resume=True).close()
-
     assert _png_contents(other) == original
     assert not (root / ".resume_quarantine").exists()
 
 
-def test_replay_rejects_linked_png_source(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_replay_rejects_linked_png_source(root: Path) -> None:
     images = _png_contents(root)
     source = root / REAR_IMAGES / "frame_000001.png"
-    backup = tmp_path / "backup.png"
+    backup = root.parent / "backup.png"
     with closing(_recorder(root, resume=True)) as recorder:
         source.replace(backup)
         source.symlink_to(backup)
@@ -2359,42 +2284,37 @@ def test_replay_rejects_linked_png_source(tmp_path: Path) -> None:
     assert len(list((root / REAR_IMAGES).glob("*.png"))) == 2
 
 
-def test_resume_preserves_committed_numeric_video_name(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_resume_preserves_committed_numeric_video_name(root: Path) -> None:
     info_path = root / "meta/info.json"
     info = json.loads(info_path.read_text())
-    info["video_path"] = (
-        "videos/chunk-{episode_chunk:03d}/{video_key}/"
-        "episode_1{episode_index:06d}.mp4"
-    )
+    info["video_path"] = info["video_path"].replace("/episode_", "/episode_1")
     info_path.write_text(json.dumps(info))
     videos: dict[Path, bytes] = {}
     for key, mode in (("observation.images.rgb1", "mp41"), (REAR_KEY, "none")):
         video = root / "videos/chunk-000" / key / "episode_1000000.mp4"
         _write_media(video, 2, mode)
         videos[video] = video.read_bytes()
-
     with closing(_recorder(root, resume=True)) as recorder:
         assert recorder.episode_count == 1
-    for video, original in videos.items():
-        assert video.read_bytes() == original
+    assert {path: path.read_bytes() for path in videos} == videos
     assert not list((root / ".resume_quarantine").rglob("*.mp4*"))
 
 
-def test_resume_rejects_shared_video_after_cleanup(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_resume_rejects_shared_video_after_cleanup(root: Path) -> None:
     front, rear = root / FRONT_VIDEO, root / REAR_VIDEO
     _write_media(front, 2)
     _write_media(rear, 2)
-    with closing(_recorder(root, resume=True)) as recorder:
-        recorder.encode_replay_episode_and_cleanup(0)
-    assert not list(root.rglob("*.png"))
-    rear.unlink()
-    os.link(front, rear)
     original = front.read_bytes()
+    with closing(_recorder(root, resume=True)) as recorder:
+        (root / REAR_IMAGES / "notes.txt").touch()
+        recorder.encode_replay_episode_and_cleanup(0)
+        assert not list(root.rglob("*.png"))
+        rear.unlink()
+        os.link(front, rear)
+        with pytest.raises(ValueError, match="shares a file"):
+            recorder.encode_replay_episode_and_cleanup(0)
     with pytest.raises(ValueError, match="shares a file"):
         _recorder(root, resume=True).close()
-
     assert front.samefile(rear)
     assert front.read_bytes() == original
     assert not list((root / ".resume_quarantine").rglob("*.mp4*"))
@@ -2430,27 +2350,13 @@ def test_replay_detects_alias_added_after_video_index(tmp_path: Path) -> None:
     _assert_files_preserved(videos)
 
 
-def test_resume_rejects_uppercase_video_suffix(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
-    info_path = root / "meta/info.json"
-    info = json.loads(info_path.read_text())
-    info["video_path"] = info["video_path"].replace(".mp4", ".MP4")
-    info_path.write_text(json.dumps(info))
-    original = _png_contents(root)
-
-    with pytest.raises(ValueError, match=r"video_path.*must end in"):
-        _recorder(root, resume=True).close()
-    assert _png_contents(root) == original
-
-
 @pytest.mark.parametrize("timing", ["resume", "save"])
 def test_linked_info_cannot_redirect_metadata_write(
-    tmp_path: Path, timing: str
+    root: Path, timing: str
 ) -> None:
-    root = _saved_root(tmp_path)
     previous = _png_contents(root)
     info = root / "meta/info.json"
-    outside = tmp_path / "outside-info.json"
+    outside = root.parent / "outside-info.json"
     original = info.read_bytes()
     error = _symlink_error(info)
     if timing == "resume":
@@ -2473,9 +2379,8 @@ def test_linked_info_cannot_redirect_metadata_write(
 
 @pytest.mark.parametrize("kind", ["image", "table", "hardlink"])
 def test_new_episode_does_not_overwrite_existing_media(
-    tmp_path: Path, kind: str
+    root: Path, kind: str
 ) -> None:
-    root = _saved_root(tmp_path)
     previous = _png_contents(root)
     first = root / "data/chunk-000/episode_000000.parquet"
     original = first.read_bytes()
@@ -2503,45 +2408,51 @@ def test_new_episode_does_not_overwrite_existing_media(
         assert _regular_bytes(target) == b"unpublished data"
 
 
-@pytest.mark.parametrize(
-    "template", [
-        "data/episode_{episode_index:06d}.parquet",
-        "data/a/b/episode_{episode_index:06d}.parquet",
+@pytest.mark.parametrize("template, count, error", [
+    ("data/episode_{episode_index:06d}.parquet", 1, TABLE_LAYOUT_ERROR),
+    ("data/a/b/row_{episode_index:06d}.parquet", 1, TABLE_LAYOUT_ERROR),
+    ("data/a/b/episode_{episode_index:06d}.parquet", 1, TABLE_LAYOUT_ERROR),
+    (
         "images/observation.images.rgb1/"
         "episode_{episode_index:06d}/episode.parquet",
-    ],
-)
-def test_resume_rejects_table_layout_stats_cannot_read(
-    tmp_path: Path, template: str
+        1,
+        f"({TABLE_LAYOUT_ERROR}|is inside a reserved folder)",
+    ),
+    ("data/chunk-000/episode_{episode_index}.parquet", 10,
+     "episode 10 breaks episode order"),
+    ("videos/{video_key}/{episode_index}.MP4", 1, "video_path.*must end in"),
+])
+def test_invalid_media_layout(
+    tmp_path: Path, template: str, count: int, error: str
 ) -> None:
-    root = _saved_root(tmp_path)
-    info_path = root / "meta/info.json"
-    info = json.loads(info_path.read_text())
-    info["data_path"] = template
-    info_path.write_text(json.dumps(info))
-    table = root / "data/chunk-000/episode_000000.parquet"
-    moved = root / template.format(episode_index=0)
-    moved.parent.mkdir(parents=True, exist_ok=True)
-    saved_table = table.read_bytes()
-    table.rename(moved)
+    root = _saved_root(tmp_path, count)
+    path = root / "meta/info.json"
+    info = json.loads(path.read_text())
+    field = "data_path" if template.endswith(".parquet") else "video_path"
+    info[field] = template
+    path.write_text(json.dumps(info))
+    tables: dict[Path, bytes] = {}
+    if field == "data_path":
+        for index in range(count):
+            source = root / f"data/chunk-000/episode_{index:06d}.parquet"
+            moved = root / template.format(episode_index=index)
+            moved.parent.mkdir(parents=True, exist_ok=True)
+            tables[moved] = source.read_bytes()
+            source.rename(moved)
     original = _png_contents(root)
-
-    reason = re.escape("must match data/*/*.parquet")
-    if template.startswith("images/"):
-        reason = f"({reason}|is inside a reserved folder)"
-    error = rf"data_path for episode 0 {reason}: {re.escape(str(moved))}$"
+    if len(tables) == 1:
+        (table,) = tables
+        error = rf"data_path for episode 0 {error}: {re.escape(str(table))}$"
     _assert_resume_rejected_before_load(root, error)
-
     assert _png_contents(root) == original
-    assert _regular_bytes(moved) == saved_table
+    _assert_files_preserved(tables)
     assert not list(root.rglob("*.mp4"))
 
 
 @pytest.mark.parametrize("encode_videos", [False, True])
 def test_unsaved_episode_rejects_existing_video(
-    tmp_path: Path, encode_videos: bool
+    root: Path, encode_videos: bool
 ) -> None:
-    root = _saved_root(tmp_path)
     future = (root / REAR_VIDEO).with_name("episode_000001.mp4")
     previous = _png_contents(root)
     expected: dict[Path, tuple[int, int, int]] = {}
@@ -2581,8 +2492,7 @@ def test_unsaved_episode_rejects_existing_video(
             assert frame.to_ndarray().tobytes() == bytes(color) * (16 * 12)
 
 
-def test_deferred_save_rejects_late_video(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
+def test_deferred_save_rejects_late_video(root: Path) -> None:
     future = (root / REAR_VIDEO).with_name("episode_000001.mp4")
     with closing(_recorder(root, resume=True)) as recorder:
         _record_frames(recorder)
@@ -2594,27 +2504,103 @@ def test_deferred_save_rejects_late_video(tmp_path: Path) -> None:
         original_video = future.read_bytes()
         with pytest.raises(ValueError, match="already exists"):
             recorder.consolidate(run_compute_stats=True)
-
+    assert set(root.rglob("*.mp4")) == {future}
     assert future.read_bytes() == original_video
     assert _png_contents(root) == images
 
 
-@pytest.mark.parametrize("kind", ["image", "video"])
-def test_fifo_rejected_before_encoding(tmp_path: Path, kind: str) -> None:
-    context = get_context("spawn")
-    process = context.Process(target=_check_fifo, args=(tmp_path, kind))
-    process.start()
-    process.join(timeout=30)
-    if process.is_alive():
-        process.kill()
-        process.join()
-        pytest.fail(f"Blocked on {kind} FIFO")
-    assert process.exitcode == 0
+@pytest.mark.parametrize("case", [
+    "parent", "symlink", "denied", "new-denied", "quarantine",
+    "replay-parent", "replay-symlink", "replay-denied", "replay-new-denied",
+])
+def test_blocked_video(root: Path, tmp_path: Path, case: str) -> None:
+    video = root / REAR_VIDEO
+    images = _png_contents(root)
+    assert len(images) == 4
+    extra = tmp_path / "outside/extra.mp4"
+    extra.parent.mkdir()
+    extra.write_bytes(b"keep")
+    os.utime(extra.parent, ns=(0, 0))
+    access = os.access
+    denied = case.endswith("denied")
+
+    def allowed(path: Path, mode: int) -> bool:
+        return path != video.parent and access(path, mode)
+
+    with closing(_recorder(root, resume=True)) as rec:
+        parent = case.endswith("parent")
+        folder = video.parent.parent if parent else video.parent
+        if not case.endswith("new-denied"):
+            folder.mkdir(parents=True, exist_ok=True)
+        if parent:
+            video.parent.write_bytes(b"keep")
+            error = pytest.raises(NotADirectoryError, match=REAR_KEY)
+        elif denied:
+            error = pytest.raises(PermissionError, match=REAR_KEY)
+        else:
+            if case == "quarantine":
+                (root / ".resume_quarantine").symlink_to(extra.parent)
+            else:
+                video.symlink_to(extra)
+            error = pytest.raises(ValueError, match="symlink")
+        with (
+            patch("os.access", allowed) if denied else nullcontext(),
+            patch.object(rec.dataset, "encode_episode_videos") as enc,
+            error,
+        ):
+            if case.startswith("replay"):
+                rec.encode_replay_episode_and_cleanup(0)
+            else:
+                rec.consolidate(run_compute_stats=True)
+        enc.assert_not_called()
+    assert not (root / FRONT_VIDEO).exists()
+    if case.endswith("symlink"):
+        assert video.readlink() == extra
+    if parent:
+        assert video.parent.read_bytes() == b"keep"
+    assert extra.parent.stat().st_mtime_ns == 0
+    assert list(extra.parent.iterdir()) == [extra]
+    assert extra.read_bytes() == b"keep"
+    assert _png_contents(root) == images
 
 
-def _check_fifo(tmp_path: Path, kind: str) -> None:
-    root = _saved_root(tmp_path)
-    with closing(_recorder(root, resume=True)) as recorder:
+@pytest.mark.parametrize("kind", ["table", "image", "video"])
+def test_cleanup_in_child_process(tmp_path: Path, kind: str) -> None:
+    root = tmp_path / "recording"
+    with closing(_recorder(root, resume=False)) as rec:
+        for length in ((2, 3) if kind == "table" else (2,)):
+            _record_frames(rec, length)
+            assert rec.save_episode()
+    original = _png_contents(root)
+    assert len(original) == (10 if kind == "table" else 4)
+    flags = ["-O"] if kind == "table" else []
+    child = f"""
+from pathlib import Path
+from runpy import run_path
+from sys import argv
+run_path(argv[1])[{_check_cleanup.__name__!r}](Path(argv[2]), argv[3])
+print("Cleanup rejected")
+"""
+    result = subprocess.run(
+        [sys.executable, *flags, "-c", child, __file__, str(root), kind],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Cleanup rejected" in result.stdout
+    if kind == "table":
+        assert _png_contents(root) == original
+        assert not list(root.rglob("*.mp4"))
+
+
+def _check_cleanup(root: Path, kind: str) -> None:
+    with closing(_recorder(root, resume=True)) as rec:
+        if kind == "table":
+            (root / "data/chunk-000/episode_000000.parquet").unlink()
+            reason = r"Missing dataset media: .*episode_000000[.]parquet"
+            with pytest.raises(ValueError, match=reason):
+                rec.consolidate(run_compute_stats=False)
+            return
         if kind == "image":
             path = root / REAR_IMAGES / "frame_000001.png"
             path.unlink()
@@ -2625,46 +2611,19 @@ def _check_fifo(tmp_path: Path, kind: str) -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
         images = _png_contents(root)
         os.mkfifo(path)
-
-        with (
-            patch.object(recorder.dataset, "encode_episode_videos") as encode,
-            error,
-        ):
-            recorder.encode_replay_episode_and_cleanup(0)
-        encode.assert_not_called()
-
+        with patch.object(rec.dataset, "encode_episode_videos") as enc, error:
+            rec.encode_replay_episode_and_cleanup(0)
+        enc.assert_not_called()
     assert path.is_fifo()
     assert not any(p != path for p in root.rglob("*.mp4"))
     assert {p for p in root.rglob("*.png") if p != path} == images.keys()
     assert {p: p.read_bytes() for p in images} == images
 
 
-def test_episode_tables_must_sort_in_episode_order(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path, 10)
-    info_path = root / "meta/info.json"
-    info = json.loads(info_path.read_text())
-    info["data_path"] = info["data_path"].replace(":06d", "")
-    info_path.write_text(json.dumps(info))
-    for index in range(10):
-        source = root / f"data/chunk-000/episode_{index:06d}.parquet"
-        source.rename(root / f"data/chunk-000/episode_{index}.parquet")
+@pytest.mark.parametrize("key", ["info.json", "episodes.jsonl", "tasks.jsonl"])
+def test_metadata_change_during_sync_keeps_pngs(root: Path, key: str) -> None:
     original = _png_contents(root)
-
-    with pytest.raises(ValueError, match="episode 10 breaks episode order"):
-        _recorder(root, resume=True).close()
-
-    assert _png_contents(root) == original
-
-
-@pytest.mark.parametrize(
-    "name", ["info.json", "episodes.jsonl", "tasks.jsonl"]
-)
-def test_metadata_changed_during_sync_keeps_camera_sources(
-    tmp_path: Path, name: str
-) -> None:
-    root = _saved_root(tmp_path)
-    original = _png_contents(root)
-    metadata = root / "meta" / name
+    metadata = root / "meta" / key
     changed = Event()
     real_fsync = os.fsync
 
@@ -2677,28 +2636,8 @@ def test_metadata_changed_during_sync_keeps_camera_sources(
     with (
         closing(_recorder(root, resume=True)) as recorder,
         patch("os.fsync", side_effect=truncate_after_sync),
-        pytest.raises(ValueError, match=rf"validation: .*{re.escape(name)}"),
+        pytest.raises(ValueError, match=rf"validation: .*{re.escape(key)}"),
     ):
         recorder.encode_replay_episode_and_cleanup(0)
-
     assert changed.is_set()
     assert _png_contents(root) == original
-
-
-def test_late_quarantine_link(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path)
-    other = tmp_path / "outside"
-    other.mkdir()
-    extra = other / "extra.mp4"
-    extra.write_bytes(b"unrelated")
-    os.utime(other, ns=(0, 0))
-    images = _png_contents(root)
-    assert len(images) == 4
-    with closing(_recorder(root, resume=True)) as recorder:
-        (root / ".resume_quarantine").symlink_to(other)
-        with pytest.raises(ValueError, match="symlink"):
-            recorder.consolidate(run_compute_stats=True)
-    assert other.stat().st_mtime_ns == 0
-    assert list(other.iterdir()) == [extra]
-    assert extra.read_bytes() == b"unrelated"
-    assert _png_contents(root) == images
