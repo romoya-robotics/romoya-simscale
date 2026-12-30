@@ -749,6 +749,8 @@ class LeRobotRecorderManager:
             robot_spec: Task-resolved robot spec that owns the active camera list.
             resume: Append to an existing, structurally complete LeRobot dataset.
         """
+        if type(image_downsample_factor) is not int or image_downsample_factor <= 0:
+            raise ValueError(f"image_downsample_factor must be a positive integer, got {image_downsample_factor!r}")
         recording = RecordingCfg(
             discard_first_n_frames=discard_first_n_frames,
             discard_last_n_frames=discard_last_n_frames,
