@@ -294,6 +294,9 @@ def test_resume_rebuilds_invalid_video(
         assert len(list(root.rglob("*.png"))) == (2 if cleaned_front else 4)
         if replay:
             resumed.encode_replay_episode_and_cleanup(0)
+            assert rear.is_file()
+            assert front.is_file()
+            assert not list(root.rglob("*.png"))
             with patch("av.open", side_effect=AssertionError("reopened MP4")):
                 resumed.encode_replay_episode_and_cleanup(0)
         resumed.consolidate(run_compute_stats=True)
@@ -349,7 +352,11 @@ def test_cleanup_extra_camera_files(
             root / ".resume_quarantine/images/other"
             / "episode_000001.interrupted" / extra_name
         )
-    assert extra.exists() == (extra_dir != REAR_IMAGES)
+    if extra_dir == REAR_IMAGES:
+        assert not extra.exists()
+    else:
+        saved = extra / "sentinel" if extra_kind == "directory" else extra
+        assert saved.read_bytes() == b"extra"
     assert not list(root.rglob("*.png"))
     for video_path in (root / REAR_VIDEO, root / FRONT_VIDEO):
         with av.open(str(video_path)) as video:
