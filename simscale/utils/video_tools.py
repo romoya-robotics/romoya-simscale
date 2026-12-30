@@ -129,9 +129,7 @@ def working_video_tools_on_path() -> Iterator[Path]:
     with _PATH_LOCK:
         if not _path_users:
             _original_path = os.environ.get("PATH")
-            os.environ["PATH"] = (
-                f"{tool_dir}{os.pathsep}{_original_path}" if _original_path else str(tool_dir)
-            )
+            os.environ["PATH"] = os.pathsep.join(filter(None, (str(tool_dir), _original_path)))
             _active_dir = tool_dir
         elif tool_dir != _active_dir:
             raise RuntimeError(f"Cannot select FFmpeg in {tool_dir} while {_active_dir} is in use")
