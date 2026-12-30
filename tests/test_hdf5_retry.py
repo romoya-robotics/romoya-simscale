@@ -636,16 +636,13 @@ def test_failed_pair_stops_other_environments(
 
 
 def _set_mock_lerobot_paths(dataset: Mock) -> None:
-    dataset.meta.data_path = (
-        "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
-    )
+    dataset.meta.data_path = "data/chunk/episode_{episode_index:06d}.parquet"
     dataset.meta.video_path = None
     dataset.meta.video_keys = []
     dataset.meta.chunks_size = 1000
 
     def data_path(index: int) -> Path:
-        folder = Path("data") / f"chunk-{index // 1000:03d}"
-        return folder / f"episode_{index:06d}.parquet"
+        return Path(dataset.meta.data_path.format(episode_index=index))
 
     dataset.meta.get_data_file_path.side_effect = data_path
 
