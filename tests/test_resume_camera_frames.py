@@ -1942,6 +1942,7 @@ def test_retry_rejected_encoder_output(
     assert not list(root.rglob("*.png"))
 
 
+@pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize(
     ("column", "value", "message"),
     [
@@ -1967,6 +1968,7 @@ def test_retry_rejected_encoder_output(
 )
 def test_invalid_last_batch_preserves_all_sources(
     tmp_path: Path, column: str, value: float | None, message: str,
+    batch_size: int,
 ) -> None:
     root = _saved_root(tmp_path, 2)
     original = _png_contents(root)
@@ -1984,10 +1986,10 @@ def test_invalid_last_batch_preserves_all_sources(
     array = import_module("pyarrow").array(values, type=table[column].type)
     changed = table.set_column(table.column_names.index(column), column, array)
     reader = parquet.ParquetFile
-    one_row = partialmethod(reader.iter_batches, batch_size=1)
+    batches = partialmethod(reader.iter_batches, batch_size=batch_size)
     with (
         closing(_recorder(root, resume=True)) as rec,
-        patch.object(reader, "iter_batches", one_row),
+        patch.object(reader, "iter_batches", batches),
         pytest.raises(ValueError, match=message),
     ):
         parquet.write_table(changed, path)

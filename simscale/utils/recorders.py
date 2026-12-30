@@ -2185,11 +2185,21 @@ class LeRobotRecorderManager:
                 batches = table.iter_batches(batch_size=16) if image_keys else table.iter_batches()
                 for batch in batches:
                     for name, column in zip(batch.schema.names, batch.columns, strict=True):
-                        values = column.flatten() if isinstance(column, pa.FixedSizeListArray) else column
-                        if column.null_count or values.null_count:
-                            raise ValueError(f"Null value in {name} for episode {episode_index}")
-                        if pa.types.is_floating(values.type) and not np.isfinite(values.to_numpy()).all():
-                            raise ValueError(f"Nonfinite value in {name} for episode {episode_index}")
+                        if isinstance(column, pa.FixedSizeListArray) and not column.null_count:
+                            values, width = column.flatten(), column.type.list_size
+                        else:
+                            values, width = column, 1
+                        if values.null_count:
+                            row = rows + values.is_null().index(True).as_py() // width
+                            raise ValueError(f"row {row}: Null value in {name} for episode {episode_index}")
+                        if pa.types.is_floating(values.type):
+                            finite = np.isfinite(values.to_numpy())
+                            if not finite.all():
+                                position = int(finite.argmin())
+                                raise ValueError(
+                                    f"row {rows + position // width}: Nonfinite value {values[position].as_py()} "
+                                    f"in {name} for episode {episode_index}"
+                                )
                     frames = np.arange(rows, rows + batch.num_rows)
                     episodes = batch.column("episode_index").to_numpy()
                     self._check_rows(
@@ -2201,11 +2211,20 @@ class LeRobotRecorderManager:
                         f"Wrong frame_index for episode {episode_index}",
                         rows, indices, frames, indices == frames,
                     )
-                    if not np.array_equal(batch.column("index").to_numpy(), frames + first_index):
-                        raise ValueError(f"Wrong index for episode {episode_index}")
-                    seen_tasks.update(np.unique(batch.column("task_index").to_numpy()).tolist())
+                    indices = batch.column("index").to_numpy()
+                    expected_indices = frames + first_index
+                    self._check_rows(
+                        f"Wrong index for episode {episode_index}",
+                        rows, indices, expected_indices, indices == expected_indices,
+                    )
+                    tasks_in_batch = batch.column("task_index").to_numpy()
+                    seen_tasks.update(np.unique(tasks_in_batch).tolist())
                     if not seen_tasks <= expected_tasks:
-                        raise ValueError(f"Wrong task_index for episode {episode_index}: {seen_tasks - expected_tasks}")
+                        first = next(i for i, task in enumerate(tasks_in_batch) if task not in expected_tasks)
+                        raise ValueError(
+                            f"row {rows + first}: {tasks_in_batch[first]}, expected one of {sorted(expected_tasks)}. "
+                            f"Wrong task_index for episode {episode_index}"
+                        )
                     times_s = batch.column("timestamp").to_numpy()
                     expected_s = (frames / self.dataset.fps).astype(np.float32)
                     matches = np.isclose(times_s, expected_s, rtol=0, atol=tolerance_s)
