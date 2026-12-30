@@ -635,12 +635,7 @@ def test_quarantine_cannot_create_cleanup_marker(tmp_path: Path) -> None:
     assert saved.read_bytes() == b"interrupted"
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-@pytest.mark.parametrize("damaged", [False, True])
-def test_embedded_camera_cleanup(
-    tmp_path: Path, mixed: bool, damaged: bool
-) -> None:
-    root = tmp_path / "recording"
+def _embedded_recorder(root: Path, mixed: bool) -> Recorder:
     robot = Mock(camera_names=["rgb1", "rgb2"], camera_lerobot_key=str)
     features = {
         "action": {"dtype": "float32", "shape": (14,)},
@@ -650,10 +645,55 @@ def test_embedded_camera_cleanup(
             "dtype": "video" if mixed else "image", "shape": (12, 16, 3),
         },
     }
-    with closing(Recorder(
+    return Recorder(
         "local/test", str(root), robot_spec=robot, features=features,
         use_videos=mixed,
-    )) as recorder:
+    )
+
+
+@pytest.mark.parametrize("damage", ["null", "truncated", "size", "matching"])
+def test_invalid_embedded_image_preserves_pending_frames(
+    tmp_path: Path, damage: str,
+) -> None:
+    root = tmp_path / "recording"
+    with closing(_embedded_recorder(root, mixed=False)) as rec:
+        for _ in range(2):
+            _record_frames(rec)
+            assert rec.save_episode()
+        rec.wait_for_pending_saves()
+        if damage != "matching":
+            rec.encode_replay_episode_and_cleanup(0)
+        path = sorted(root.rglob("*.parquet"))[0]
+        parquet = import_module("pyarrow.parquet")
+        table = parquet.read_table(path)
+        rows = table[REAR_KEY].to_pylist()
+        if damage == "null":
+            rows[1]["bytes"] = None
+        elif damage == "size":
+            replacement = tmp_path / "wrong.png"
+            _write_media(replacement, 1, "size")
+            rows[1]["bytes"] = replacement.read_bytes()
+        else:
+            rows[1]["bytes"] = rows[1]["bytes"][:-4]
+            if damage == "matching":
+                frame = root / REAR_IMAGES / "frame_000001.png"
+                frame.write_bytes(rows[1]["bytes"])
+        values = import_module("pyarrow").array(rows, table[REAR_KEY].type)
+        column = table.column_names.index(REAR_KEY)
+        parquet.write_table(table.set_column(column, REAR_KEY, values), path)
+        original = _png_contents(root)
+        with pytest.raises(ValueError, match=r"rgb2.*frame_000001"):
+            rec.consolidate()
+    assert _png_contents(root) == original
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("damaged", [False, True])
+def test_embedded_camera_cleanup(
+    tmp_path: Path, mixed: bool, damaged: bool
+) -> None:
+    root = tmp_path / "recording"
+    with closing(_embedded_recorder(root, mixed)) as recorder:
         _record_frames(recorder)
         assert recorder.save_episode()
         recorder.wait_for_pending_saves()
@@ -1749,6 +1789,39 @@ def test_replay_rejects_fifo(tmp_path: Path, video: bool) -> None:
             rec.encode_replay_episode_and_cleanup(0)
     assert not (root / FRONT_VIDEO).exists()
     assert path.is_fifo()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_cleanup_preflights_numbered_paths_with_video(
+    tmp_path: Path, replay: bool, kind: str,
+) -> None:
+    root = _saved_root(tmp_path)
+    for video in (FRONT_VIDEO, REAR_VIDEO):
+        _write_media(root / video, 2)
+    original = _png_contents(root)
+    path = root / REAR_IMAGES / "frame_000001.png"
+    with closing(_recorder(root, resume=True)) as rec:
+        path.unlink()
+        if kind == "fifo":
+            os.mkfifo(path)
+        else:
+            path.mkdir()
+        with pytest.raises(ValueError, match=re.escape(str(path))):
+            if replay:
+                rec.encode_replay_episode_and_cleanup(0)
+            else:
+                rec.consolidate()
+        assert path.is_fifo() if kind == "fifo" else path.is_dir()
+        for saved, data in original.items():
+            if saved != path:
+                assert saved.read_bytes() == data
+        path.rename(tmp_path / "unexpected")
+        if replay:
+            rec.encode_replay_episode_and_cleanup(0)
+        else:
+            rec.consolidate()
+    assert not list(root.rglob("*.png"))
 
 
 @pytest.mark.parametrize("kind", ["directory", "fifo", "alias"])
