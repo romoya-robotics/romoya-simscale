@@ -436,9 +436,7 @@ def main():
         validate_replay_prefix(Path(args.output_root), dataset_file_handler, episode_names,
                               episode_ids_to_replay, recorder.episode_count,
                               args.discard_first_n_frames, args.discard_last_n_frames, args.max_steps)
-        # Complete pending encodes from durable PNGs before rendering new episodes.
-        for episode_index in range(recorder.episode_count):
-            recorder.encode_replay_episode_and_cleanup(episode_index)
+        recorder.finish_replay_resume()
         episode_ids_to_replay = episode_ids_to_replay[recorder.episode_count:]
         print(f"[INFO] Preserved {recorder.episode_count} episodes; replaying {len(episode_ids_to_replay)} remaining")
     cameras = [sensor for sensor in task_env.scene.sensors.values() if isinstance(sensor, Camera)]
