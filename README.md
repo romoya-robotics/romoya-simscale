@@ -420,9 +420,23 @@ LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. For the c
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
 
+The recorder checks the numbered PNGs again before deferred encoding. Before it removes source images, it decodes every camera video for that episode. The recorder accepts MP4 files with the major brand `isom`, `mp41` or `mp42`. Each file must contain one H.264 video stream in `yuv420p` and no audio. The dimensions and average frame rate must match the recording exactly. Each frame timestamp must differ from its expected time by less than 0.1 ms. Both the reported and decoded frame counts must match the episode length. The recorder rejects corrupt frames.
+
+Generation checks every episode before deleting any source images. Streamed replay checks one episode at a time so it can free disk space while the next episode renders. If a check or disk flush fails, the recorder keeps the source images for the entire batch being checked. Replay may already have removed images for earlier episodes.
+
+For each episode, the recorder checks the Parquet schema, row count, frame and episode indices, global indices, timestamps, and task mapping. It rejects null and nonfinite values, including individual vector elements. It compares the table timestamps with each decoded camera frame before moving to the next episode.
+
+Before deletion, the recorder flushes the tables, videos, and LeRobot metadata to disk. It checks that the files still match the ones it validated and that the source folders have not been replaced. Keep other writers out of the dataset until cleanup finishes. If deletion itself stops partway through, some source folders may already be gone.
+
 Episode tables must use `data/<folder>/<file>.parquet`, the layout LeRobot's statistics reader supports. Their paths must sort in episode order; zero-pad episode indices in custom templates. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`. All media paths must be distinct across episodes and cameras, stay inside the dataset, and avoid symlinked components. New camera PNG, episode table, and episode video destinations must be empty. Metadata write targets cannot be symlinks or hard links. The recorder rejects camera videos that share one file through hard links. Camera feature keys must be single names, and media path templates cannot contain `..`. Resume rejects conflicting paths in `meta/info.json` before loading the dataset.
 
+Cleanup removes the entire image folder for each validated camera and episode, including extra files in that folder. Keep backups outside the dataset. Cleanup leaves other camera and episode folders alone. Empty parent folders can remain.
+
+The `data/` tree must contain only the episode Parquet files listed in metadata. Keep notes, backups and hidden files outside it. Replay cleanup rechecks live files added after resume; an in-progress next episode table is allowed. Resume, replay cleanup and finalization stop if a declared episode table is missing. Cleanup also stops if the affected table is unreadable or has the wrong row count. Restore that table from a verified backup before retrying. For unexpected dataset media, move the extra file or directory outside the dataset.
+
 If finalization stops abruptly, extra MP4 or Parquet files and directories under `images/` or `.resume_quarantine/` can retain a `.pending-cleanup` suffix. For names too long to hold that suffix, the recorder replaces the final character with `_` instead. Resume and finalization reject these staged names. After the writer stops, inspect them and restore them without overwriting existing files before retrying.
+
+Resume checks saved videos when it opens the dataset. Replay skips cleanup for episodes whose source folders are already gone. Finalization checks every video again and writes the verified recording rate to the camera metadata. A short clip can have a different nominal rate in `ffprobe` because its timestamps round to whole ticks. If remuxing also changed the average rate, restore the original MP4 or rebuild it from the PNGs.
 
 Resume can move unpublished files to `.resume_quarantine/` before it detects a problem with another file. It checks the next episode’s configured table and video paths, including custom paths. Keep the quarantined files until you verify recovery. Checking the saved videos requires decoding every frame.
 
