@@ -1725,6 +1725,13 @@ def test_deferred_episode_rejects_video_added_after_save(
     assert {path: path.read_bytes() for path in current_pngs} == current_pngs
 
 
+def _validate_saved_replay(root: Path) -> None:
+    source = Mock()
+    actions = torch.arange(14, dtype=torch.float32).repeat(2, 1)
+    source.load_episode.return_value.data = {"actions": actions, "obs": {}}
+    validate_replay_prefix(root, source, ["demo_0"], [0], 1, 0, 0)
+
+
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
 def test_replay_manifest_repair_preserves_linked_video(
     tmp_path: Path, link_kind: str
@@ -1739,13 +1746,8 @@ def test_replay_manifest_repair_preserves_linked_video(
         temporary.symlink_to(front)
     else:
         os.link(front, temporary)
-    source = Mock()
-    source.load_episode.return_value.data = {
-        "actions": torch.arange(14, dtype=torch.float32).repeat(2, 1),
-        "obs": {},
-    }
 
-    validate_replay_prefix(root, source, ["demo_0"], [0], 1, 0, 0)
+    _validate_saved_replay(root)
 
     assert front.read_bytes() == original
     manifest = root / "meta/replay_sources.jsonl"
@@ -1753,9 +1755,9 @@ def test_replay_manifest_repair_preserves_linked_video(
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
-@pytest.mark.parametrize("count", [0, 1])
+@pytest.mark.parametrize("count,ids", [(0, []), (1, []), (1, [0])])
 def test_replay_manifest_write_rejects_linked_video(
-    tmp_path: Path, link_kind: str, count: int
+    tmp_path: Path, link_kind: str, count: int, ids: list[int]
 ) -> None:
     root = _saved_root(tmp_path)
     with closing(_recorder(root, resume=True)) as recorder:
@@ -1769,13 +1771,10 @@ def test_replay_manifest_write_rejects_linked_video(
         os.link(front, manifest)
     with pytest.raises(ValueError, match=r"linked|private regular file"):
         validate_replay_prefix(root, Mock(), ["demo_0"], [0], 1, 0, 0)
-    env = Mock()
-    env.lerobot_recorder.episode_count = count
-    with pytest.raises(
-        (ValueError, OSError), match=r"manifest|linked|symlink"
-    ):
+    env = Mock(num_envs=2, lerobot_recorder=Mock(episode_count=count))
+    with pytest.raises(ValueError, match=r"linked|private regular file"):
         replay_state_batches(
-            env, Mock(), Mock(), [], [], [], Mock(), manifest_path=manifest
+            env, Mock(), Mock(), [], ids, [], Mock(), manifest_path=manifest
         )
 
     assert front.read_bytes() == original
@@ -2194,18 +2193,13 @@ def test_repair_preserves_occupied_temporary_path(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     existing = root / "meta/.replay_sources.jsonl.collision.tmp"
     existing.write_bytes(b"keep")
-    source = Mock()
-    source.load_episode.return_value.data = {
-        "actions": torch.arange(14, dtype=torch.float32).repeat(2, 1),
-        "obs": {},
-    }
     with (
         patch(
             "simscale.utils.replay.uuid4", return_value=Mock(hex="collision")
         ),
         pytest.raises(FileExistsError),
     ):
-        validate_replay_prefix(root, source, ["demo_0"], [0], 1, 0, 0)
+        _validate_saved_replay(root)
     assert existing.read_bytes() == b"keep"
 
 
@@ -2226,10 +2220,6 @@ def test_manifest_rejects_linked_parent(tmp_path: Path) -> None:
 def test_resume_preserves_manifest(tmp_path: Path, state: str) -> None:
     root = _saved_root(tmp_path)
     manifest = root / "meta/replay_sources.jsonl"
-    source = Mock()
-    source.load_episode.return_value.data = {
-        "actions": torch.arange(14, dtype=torch.float32).repeat(2, 1),
-    }
     row = json.dumps({
         "episode_index": 0, "source_episode_id": 0,
         "source_episode_name": "demo_0", "rendered_frames": 2,
@@ -2240,8 +2230,13 @@ def test_resume_preserves_manifest(tmp_path: Path, state: str) -> None:
     manifest.chmod(0o660 if state == "no_newline" else 0o600)
     before = manifest.stat()
 
-    validate_replay_prefix(root, source, ["demo_0"], [0], 1, 0, 0)
+    _validate_saved_replay(root)
 
+    env = Mock(num_envs=2, lerobot_recorder=Mock(episode_count=1))
+    with patch("os.open", side_effect=PermissionError):
+        assert replay_state_batches(
+            env, Mock(), Mock(), [], [], [], Mock(), manifest_path=manifest
+        ) == 0
     if state == "complete":
         assert os.path.samestat(before, manifest.stat())
     assert manifest.stat().st_mode == before.st_mode
