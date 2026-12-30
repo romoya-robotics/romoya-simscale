@@ -4,13 +4,13 @@ Include the goal, applicable rules, and full text of this guide in every review 
 
 ## Request a PR review
 
-Get one review round per PR. A round has three reviewers: Codex, Claude Fable, and Claude Opus. Start each reviewer in a new session.
+Run one review round per PR with Codex and Claude Opus. Start each reviewer in a new session.
 This limit applies even if a report is incomplete or the PR changes later. Start another round only if the user asks for one.
 
 1. Stage all intended changes, including new files.
 2. Run `git diff --cached --merge-base origin/main` to include both committed and staged changes. Check that the diff excludes secrets and unrelated work.
 3. Include the full PR diff. Identify changed binaries whose contents Git omits.
-4. Send the same assignment to all three reviewers at once. Do not change the PR while a reviewer is still working.
+4. Send the same assignment to both reviewers at once. Do not change the PR while a reviewer is still working.
 
 ## Instructions for every reviewer
 
