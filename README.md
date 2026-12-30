@@ -442,6 +442,10 @@ Use a distinct path inside the dataset for each camera and episode. Camera featu
 
 Resume rejects conflicting paths in `meta/info.json` before loading the dataset. Resume and cleanup both reject camera videos that share a file through hard links. A hard link to a backup outside the dataset is fine.
 
+Before encoding, streamed replay checks the video paths for the current episode. Consolidation checks the paths for all saved episodes. These checks create missing output directories, which can remain empty if a later check fails. If a file blocks a camera directory, move it outside the dataset. If the recorder cannot create a video, check write access to the parent directory. Keep the source PNGs in place while you fix the problem and retry.
+
+After replay removes the source frames, unrelated files such as notes can remain in a camera folder. Retrying that episode skips encoding and decoding when no source frames remain. Resume and final consolidation still verify saved videos.
+
 Before deleting source PNGs, the recorder checks that episode and frame numbers match the Parquet rows and that timestamps start at zero and agree with the decoded videos. For cameras stored as images, it compares the embedded bytes in Parquet with each source PNG. Consolidation checks all episodes with source folders before deleting any PNGs. It leaves unrelated files in place. Streamed replay checks one episode at a time. If a check fails, preserve the PNGs and restore the matching table or video from the same run before retrying.
 
 Before deletion, the recorder checks global row indices, task indices, nulls and nonfinite values. It flushes the tables, videos, LeRobot metadata and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. Final consolidation verifies every episode, including those whose PNGs replay already removed. A failure during deletion itself can leave only some images removed. Keep other writers out of the recording until cleanup finishes.
