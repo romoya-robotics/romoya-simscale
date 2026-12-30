@@ -1679,3 +1679,62 @@ def test_invalid_last_batch_preserves_all_sources(
         parquet.write_table(changed, path)
         rec.consolidate()
     assert _png_contents(root) == original
+
+
+@pytest.mark.parametrize("damage", ["video", "table", "next", "none"])
+def test_replay_after_cleanup(tmp_path: Path, damage: str) -> None:
+    root = _saved_root(tmp_path)
+    with closing(_recorder(root, resume=True)) as rec:
+        rec.encode_replay_episode_and_cleanup(0)
+        assert not list(root.rglob("*.png"))
+        table = next(root.rglob("*.parquet"))
+        if damage == "video":
+            (root / FRONT_VIDEO).unlink()
+        elif damage == "table":
+            _shift_timestamps(table)
+        elif damage == "next":
+            table.with_name("episode_000001.parquet").write_bytes(b"partial")
+        else:
+            rec.encode_replay_episode_and_cleanup(0)
+            return
+        reason = {
+            "video": "rgb1", "table": "timestamp", "next": "000001.parquet",
+        }[damage]
+        with pytest.raises(ValueError, match=reason):
+            rec.encode_replay_episode_and_cleanup(0)
+
+
+@pytest.mark.parametrize("video", [False, True])
+def test_replay_rejects_fifo(tmp_path: Path, video: bool) -> None:
+    root = _saved_root(tmp_path)
+    with closing(_recorder(root, resume=True)) as rec:
+        path = root / REAR_VIDEO
+        if video:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            path = root / REAR_IMAGES / "frame_000001.png"
+            path.unlink()
+        os.mkfifo(path)
+        with (
+            patch("av.open", side_effect=AssertionError("opened FIFO")),
+            pytest.raises(ValueError, match="regular file"),
+        ):
+            rec.encode_replay_episode_and_cleanup(0)
+    assert not (root / FRONT_VIDEO).exists()
+    assert path.is_fifo()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_replay_rechecks_other_table(tmp_path: Path, missing: bool) -> None:
+    root = _saved_root(tmp_path, 2)
+    original = _png_contents(root)
+    other = sorted(root.rglob("*.parquet"))[1]
+    with closing(_recorder(root, resume=True)) as rec:
+        if missing:
+            other.unlink()
+        else:
+            other.rename(tmp_path / "original")
+            other.mkdir()
+        with pytest.raises(ValueError, match=re.escape(other.name)):
+            rec.encode_replay_episode_and_cleanup(0)
+    assert _png_contents(root) == original
