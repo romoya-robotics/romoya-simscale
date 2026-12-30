@@ -2,9 +2,12 @@
 
 import json
 import logging
+import os
+import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
+from uuid import uuid4
 
 import torch
 
@@ -284,6 +287,36 @@ def stack_replay_states(states: Sequence[dict], device: str) -> dict:
     return combine(states, "state")
 
 
+def _require_private_manifest(path: Path) -> None:
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError(f"Replay source manifest is linked: {path}")
+    try:
+        saved = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
+        raise ValueError(f"Replay source manifest must be a private regular file: {path}")
+
+
+def _open_replay_manifest(path: Path, *, append: bool) -> TextIO:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _require_private_manifest(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+    if append:
+        flags |= os.O_APPEND
+    descriptor = os.open(path, flags, 0o666)
+    try:
+        saved = os.fstat(descriptor)
+        if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
+            raise ValueError(f"Replay source manifest must be a private regular file: {path}")
+        if not append:
+            os.ftruncate(descriptor, 0)
+        return os.fdopen(descriptor, "a" if append else "w", encoding="utf-8")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def replay_state_batches(
     env: Any,
     simulation_app: Any,
@@ -291,7 +324,7 @@ def replay_state_batches(
     episode_names: Sequence[str],
     episode_ids: Sequence[int],
     cameras: Sequence[Any],
-    restore_scene: Callable,
+    restore_scene: Callable[..., Any],
     *,
     seed: int = 0,
     max_steps: int | None = None,
@@ -324,9 +357,10 @@ def replay_state_batches(
         int: Number of saved episodes.
     """
     recorder = env.lerobot_recorder
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     saved = 0
-    with torch.inference_mode(), manifest_path.open("a" if recorder.episode_count else "w") as manifest:
+    with torch.inference_mode(), _open_replay_manifest(
+        manifest_path, append=bool(recorder.episode_count)
+    ) as manifest:
         for begin in range(0, len(episode_ids), env.num_envs):
             selected = list(episode_ids[begin:begin + env.num_envs])
             episodes = [dataset.load_episode(episode_names[index], "cpu") for index in selected]
@@ -382,7 +416,7 @@ def replay_state_batches(
     return saved
 
 
-def validate_replay_prefix(root: Path, dataset, names: list[str], ids: list[int],
+def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list[int],
                            count: int, first: int, last: int, max_steps: int | None = None) -> None:
     """Validate existing actions and repair a missing final source-manifest row.
 
@@ -402,6 +436,7 @@ def validate_replay_prefix(root: Path, dataset, names: list[str], ids: list[int]
     if count > len(ids):
         raise ValueError("Existing replay has more episodes than the requested source selection")
     manifest = root / "meta/replay_sources.jsonl"
+    _require_private_manifest(manifest)
     rows = [json.loads(line) for line in manifest.read_text().splitlines()] if manifest.exists() else []
     if len(rows) not in (count, max(0, count - 1)):
         raise ValueError("Replay source manifest does not match the committed episode prefix")
@@ -438,6 +473,18 @@ def validate_replay_prefix(root: Path, dataset, names: list[str], ids: list[int]
                              source_episode_name=names[source_id], rendered_frames=length,
                              retained_frames=len(expected), recovered_after_save=True))
     if rows:
-        temporary = manifest.with_suffix(".jsonl.tmp")
-        temporary.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        temporary.replace(manifest)
+        temporary = manifest.with_name(f".{manifest.name}.{uuid4().hex}.tmp")
+        stream = temporary.open("x", encoding="utf-8")
+        try:
+            with stream:
+                stream.write("".join(json.dumps(row) + "\n" for row in rows))
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(manifest)
+            parent = os.open(manifest.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            temporary.unlink(missing_ok=True)
