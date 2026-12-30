@@ -34,24 +34,25 @@ def _record_frames(
     rec: Recorder, n: int = 2, *, resize: bool = False, batched: bool = False
 ) -> None:
     if batched:
-        rec.start_streamed_replay_batch([0])
+        rec.start_streamed_replay_batch([0, 1])
     else:
         rec.start_recording()
     for index in range(n):
-        value = 10 * (index + 1)
-        row = torch.full((1, 14), float(value))
-        pixels = torch.full((1, 12, 16, 3), value, dtype=torch.uint8)
+        values = torch.arange(2 if batched else 1) * 60 + 10 * (index + 1)
+        joints = values.float().view(-1, 1).repeat(1, 14)
+        pixels = values.byte().view(-1, 1, 1, 1).expand(-1, 12, 16, 3)
         rear = pixels.repeat(1, 2, 2, 1) if resize and index == 1 else pixels
         rec.record_frame({
-            "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": rear,
-            "left_arm_joint_pos": row[:, :7],
-            "right_arm_joint_pos": row[:, 7:],
-        }, row)
+            "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": 255 - rear,
+            "left_arm_joint_pos": joints[:, :7],
+            "right_arm_joint_pos": joints[:, 7:],
+        }, joints)
+        if batched and index == 0:
+            rec.flush_replay_frames(env_ids=[1])
 
 
-@pytest.mark.parametrize("w,h,factor", [
-    (45, 34, 1), (46, 33, 1), (0, 2, 1), (2, 0, 1), (2, 2, 0), (2, 2, -1),
-])
+@pytest.mark.parametrize("w,h,factor", [(45, 34, 1), (46, 33, 1), (0, 2, 1),
+                                        (2, 0, 1), (2, 2, 0), (2, 2, -1)])
 def test_video_size(tmp_path: Path, w: int, h: int, factor: int) -> None:
     root = tmp_path / "recording"
     error = f"{w}x{h}" if factor > 0 else "image_downsample_factor"
@@ -61,8 +62,9 @@ def test_video_size(tmp_path: Path, w: int, h: int, factor: int) -> None:
     assert not root.exists()
 
 
-@pytest.mark.parametrize("shape", [[12, 16], [12, 16, 4], [12, 16, 3, 1]])
-def test_video_shape(tmp_path: Path, shape: list[int]) -> None:
+@pytest.mark.parametrize("shape", [[12, 16], [12, 16, 4], [12, 16, 3, 1],
+                                   [2.0, 2, 3], [2, 2.0, 3], [2, 2, 3.0]])
+def test_video_shape(tmp_path: Path, shape: list[float]) -> None:
     root = tmp_path / "recording"
     features = {REAR_KEY: {"dtype": "video", "shape": shape}}
     with pytest.raises(ValueError, match=r"rgb2.*height, width, 3"):
@@ -87,15 +89,19 @@ def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
         assert blocked.read_bytes() == b"occupied"
         assert not (root / "meta/episodes.jsonl").exists()
         blocked.rename(tmp_path / "previous.png")
-        assert recorder.save_streamed_replay_episode()
-
+        rows = [[10, 20], [70, 80]] if batched else [[10, 20]]
+        for slot in range(len(rows)):
+            assert recorder.save_streamed_replay_episode(env_id=slot)
     table = import_module("pyarrow.parquet").read_table(root / "data")
-    assert table["action"].to_pylist() == [[10.0] * 14, [20.0] * 14]
-    episode = json.loads((root / "meta/episodes.jsonl").read_text())
-    assert episode["length"] == 2
-    for path in (FRONT_VIDEO, REAR_VIDEO):
-        with av.open(str(root / path)) as video:
-            assert sum(1 for _ in video.decode(video=0)) == 2
+    assert table["action"].to_pylist() == [[v] * 14 for ep in rows for v in ep]
+    lines = (root / "meta/episodes.jsonl").read_text().splitlines()
+    assert [json.loads(line)["length"] for line in lines] == [2] * len(rows)
+    for i, values in enumerate(rows):
+        for path in (FRONT_VIDEO, REAR_VIDEO):
+            with av.open(str(root / path.replace("000000", f"{i:06}"))) as v:
+                means = [f.to_rgb().to_ndarray().mean() for f in v.decode()]
+            rgb = values if path == FRONT_VIDEO else [255 - x for x in values]
+            assert means == pytest.approx(rgb, abs=4)
 
 
 def _write_media(path: Path, frames: int, damage: str = "none") -> None:
@@ -169,17 +175,15 @@ def test_inline_save_uses_configured_ffmpeg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "recording"
-    tool_dir = find_working_video_tools()
     with closing(_recorder(root, resume=False)) as recorder:
         _record_frames(recorder)
-        with monkeypatch.context() as patch:
-            patch.setenv("PATH", "")
-            patch.setenv("SIMSCALE_FFMPEG_DIR", str(tool_dir))
-            assert recorder.save_episode(encode_videos=True)
-            recorder.wait_for_pending_saves()
-            assert os.environ["PATH"] == ""
-        assert (root / FRONT_VIDEO).is_file()
-        assert (root / REAR_VIDEO).is_file()
+        tools = find_working_video_tools()
+        monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(tools))
+        monkeypatch.setenv("PATH", "")
+        assert recorder.save_episode(encode_videos=True)
+        recorder.wait_for_pending_saves()
+        assert os.environ["PATH"] == ""
+        assert all((root / p).is_file() for p in (FRONT_VIDEO, REAR_VIDEO))
 
 
 def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
