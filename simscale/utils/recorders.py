@@ -905,9 +905,7 @@ class LeRobotRecorderManager:
                 f"Existing={sorted(existing_tasks)!r}, requested={self.task_name!r}"
             )
 
-    def _validate_media_paths(
-        self, meta: "LeRobotDatasetMetadata", episode_count: int
-    ) -> None:
+    def _validate_media_paths(self, meta: "LeRobotDatasetMetadata", episode_count: int) -> None:
         root = self.root.resolve()
         video_keys = tuple(meta.video_keys)
         for key in video_keys:

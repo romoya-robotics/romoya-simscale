@@ -49,6 +49,15 @@ def _record_frames(
         }, row)
 
 
+@pytest.mark.parametrize("width,height", [(45, 34), (46, 33), (0, 2), (2, 0)])
+def test_invalid_video_size(tmp_path: Path, width: int, height: int) -> None:
+    root = tmp_path / "recording"
+    with pytest.raises(ValueError, match=f"{width}x{height}"):
+        Recorder("local/test", str(root), base_width=width,
+                 base_height=height).close()
+    assert not root.exists()
+
+
 @pytest.mark.parametrize("batched", [False, True])
 def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
     root = tmp_path / "recording"
@@ -162,16 +171,9 @@ def test_inline_save_uses_configured_ffmpeg(
         assert (root / REAR_VIDEO).is_file()
 
 
-@pytest.mark.parametrize("width,height", [(45, 34), (46, 33), (0, 2), (2, 0)])
-def test_invalid_video_size(tmp_path: Path, width: int, height: int) -> None:
-    root = tmp_path / "recording"
-    with pytest.raises(ValueError, match=f"{width}x{height}"):
-        Recorder("local/test", str(root), base_width=width,
-                 base_height=height).close()
-    assert not root.exists()
-
-
-def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_video_tool_context_restores_path_after_concurrent_calls(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
     tool_dir = find_working_video_tools()
     original_path = "/bin"
     monkeypatch.setenv("SIMSCALE_FFMPEG_DIR", str(tool_dir))
