@@ -5,11 +5,11 @@ import json
 import shutil
 import os
 import stat
-import subprocess
 import struct
 import tempfile
 import h5py
 from collections.abc import Callable, Iterator
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -30,10 +30,11 @@ from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManager
 from simscale.configs.schema import RecordingCfg
 from simscale.datasets.metadata import is_finalized_success
 from simscale.robot.spec import get_robot
-from simscale.utils.video_tools import find_working_video_tools, working_video_tools_on_path
+from simscale.utils.video_tools import working_video_tools_on_path
 from simscale.utils.frame_buffer import DiskFrameBuffer
 
 if TYPE_CHECKING:
+    import pyarrow as pa
     from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 
 
@@ -691,6 +692,10 @@ def _open_regular_file(path: Path) -> Iterator[BinaryIO]:
         yield source
 
 
+class _InvalidCameraVideo(RuntimeError):
+    pass
+
+
 class LeRobotRecorderManager:
     """Writes observations and actions directly to a LeRobot v2 dataset.
 
@@ -753,7 +758,7 @@ class LeRobotRecorderManager:
             discard_first_n_frames=discard_first_n_frames,
             discard_last_n_frames=discard_last_n_frames,
         )
-        from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
+        from lerobot.common.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 
         self._base_width = base_width
         self._base_height = base_height
@@ -802,21 +807,19 @@ class LeRobotRecorderManager:
 
         self.features = features
 
-        existing_episode_count = None
         if resume and self.root.exists():
+            self._check_metadata_targets()
             info_path = self.root / "meta" / "info.json"
             if info_path.is_file():
                 with info_path.open() as stream:
                     existing_episode_count = int(json.load(stream).get("total_episodes", -1))
                 if existing_episode_count == 0:
+                    episodes_path = info_path.with_name("episodes.jsonl")
+                    if episodes_path.exists() and episodes_path.stat().st_size:
+                        raise ValueError(f"{episodes_path} is not empty, expected zero episodes")
                     backup = Path(tempfile.mkdtemp(prefix=f".{self.root.name}-interrupted-", dir=self.root.parent))
                     self.root.rename(backup / "dataset")
                     print(f"[LeRobotRecorder] Preserved interrupted dataset at {backup / 'dataset'}")
-                elif existing_episode_count > 0:
-                    # Do this before LeRobotDataset scans all parquet files. A
-                    # half-written parquet for the uncommitted next episode can
-                    # otherwise make the dataset loader fail before recovery runs.
-                    self._quarantine_orphaned_episode_artifacts(existing_episode_count)
 
         if self.root.is_dir() and not any(self.root.iterdir()):
             self.root.rmdir()  # LeRobot creates its own output directory.
@@ -828,6 +831,9 @@ class LeRobotRecorderManager:
                 raise ValueError(
                     f"Cannot resume LeRobot dataset without meta/info.json: {self.root}"
                 )
+            self._prepare_episode_media(
+                LeRobotDatasetMetadata(repo_id, self.root, local_files_only=True)
+            )
             print(f"[LeRobotRecorder] Loading existing dataset at {self.root}")
             self.dataset = LeRobotDataset(
                 repo_id=repo_id,
@@ -961,8 +967,110 @@ class LeRobotRecorderManager:
             self._validated_media_count = max(start, episode_count)
             self._media_path_signature = signature
 
+    def _prepare_episode_media(self, meta: "LeRobotDatasetMetadata") -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        if len(meta.episodes) != meta.total_episodes:
+            raise ValueError(
+                f"meta/episodes.jsonl has {len(meta.episodes)} entries, expected {meta.total_episodes}"
+            )
+        for index, episode in enumerate(meta.episodes):
+            if episode["episode_index"] != index:
+                raise ValueError(f"meta/episodes.jsonl has episode {episode['episode_index']}, expected {index}")
+        total_frames = sum(episode["length"] for episode in meta.episodes)
+        if total_frames != meta.total_frames:
+            raise ValueError(f"meta/info.json has total_frames={meta.total_frames}, expected {total_frames}")
+        self._validate_media_paths(meta, meta.total_episodes + 1)
+        for folder in ("images", ".resume_quarantine"):
+            for path in (self.root / folder).rglob("*"):
+                if path.name.endswith((".pending-cleanup", ".mp_", ".parque_")):
+                    raise ValueError(f"Interrupted cleanup media: {path}")
+        for index in range(meta.total_episodes):
+            table = self._require_episode_table(meta, index)
+            try:
+                schema = pq.read_schema(table)
+            except (OSError, ValueError, pa.ArrowException) as exc:
+                raise ValueError(f"Cannot read schema in {table}: {exc}") from exc
+            self._check_table_schema(meta, table, schema)
+        self._quarantine_orphaned_episode_artifacts(meta)
+        self._check_live_media(meta)
+
+    def _check_live_media(self, meta: "LeRobotDatasetMetadata") -> None:
+        root = self.root.resolve()
+        committed = meta.total_episodes
+        pending = [root]
+        found: set[Path] = set()
+        links: set[Path] = set()
+        videos: dict[tuple[int, int], Path] = {}
+        while pending:
+            folder = pending.pop()
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if folder == root and entry.name in ("images", ".resume_quarantine"):
+                        continue
+                    path = folder / entry.name
+                    if entry.is_symlink():
+                        links.add(path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif path.is_relative_to(root / "data"):
+                        found.add(path)
+                    if entry.name.lower().endswith((".mp4", ".parquet")):
+                        if not entry.is_file(follow_symlinks=False) and not entry.is_symlink():
+                            raise ValueError(f"Dataset media is not a regular file: {path}")
+                        found.add(path)
+                    if entry.name.endswith(".mp4"):
+                        saved = entry.stat(follow_symlinks=False)
+                        inode = (saved.st_dev, saved.st_ino)
+                        other = videos.setdefault(inode, path)
+                        if other != path:
+                            raise ValueError(f"Camera video {path} shares a file with {other}")
+
+        count = meta.total_episodes
+        self._validate_media_paths(meta, count + 1)
+        with self._media_paths_lock:
+            if links:
+                for path in self._validated_media_paths:
+                    if path in links or not links.isdisjoint(path.parents):
+                        raise ValueError(f"Episode media path changed through a symlink: {path}")
+            unexpected = found.difference(self._validated_media_paths)
+            for index in range(committed):
+                table = self._validated_media_owners[f"data_path for episode {index}"]
+                if table not in found:
+                    raise ValueError(f"Missing dataset media: {table}")
+        for key in meta.video_keys:
+            next_video = root / meta.get_video_file_path(count, key)
+            if next_video in found:
+                unexpected.add(next_video)
+        next_table = root / meta.get_data_file_path(count)
+        if next_table in found:
+            unexpected.add(next_table)
+        if unexpected:
+            raise ValueError(f"Unexpected dataset media: {min(unexpected)}")
+
+    @staticmethod
+    def _check_table_schema(meta: "LeRobotDatasetMetadata", path: Path, schema: "pa.Schema") -> None:
+        from lerobot.common.datasets.utils import get_hf_features_from_features
+
+        expected = get_hf_features_from_features(meta.features).arrow_schema
+        for column in expected:
+            index = schema.get_field_index(column.name)
+            if index < 0 or schema.field(index).type != column.type:
+                raise ValueError(f"Invalid schema in {path}: expected column {column.name} of type {column.type}")
+        if len(schema) != len(expected):
+            raise ValueError(f"Unexpected columns in {path}: {set(schema.names) - set(expected.names)}")
+
+    def _require_episode_table(
+        self, meta: "LeRobotDatasetMetadata", episode_index: int
+    ) -> Path:
+        path = self.root / meta.get_data_file_path(episode_index)
+        if not path.is_file():
+            raise ValueError(f"Missing dataset media: {path}")
+        return path
+
     def _quarantine_interrupted_videos(self) -> None:
-        """Move truncated MP4s aside when their complete PNG source still exists.
+        """Move invalid MP4s aside when their complete PNG source still exists.
 
         LeRobot skips an existing video during consolidation. Without this check,
         an MP4 left half-written by a killed ffmpeg process would therefore be
@@ -971,7 +1079,7 @@ class LeRobotRecorderManager:
         if not self.dataset.meta.video_keys:
             return
 
-        ffprobe = find_working_video_tools() / "ffprobe"
+        interrupted: list[tuple[Path, str]] = []
         episode_lengths = {
             int(episode["episode_index"]): int(episode["length"])
             for episode in self.dataset.meta.episodes
@@ -982,51 +1090,23 @@ class LeRobotRecorderManager:
                     episode_index,
                     video_key,
                 )
-                if not video_path.is_file():
-                    continue
-                result = subprocess.run(
-                    [
-                        str(ffprobe),
-                        "-v", "error",
-                        "-select_streams", "v:0",
-                        "-show_entries", "stream=nb_frames",
-                        "-of", "default=noprint_wrappers=1:nokey=1",
-                        str(video_path),
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
+                detail = f"Missing video {video_path}"
+                if video_path.is_file():
+                    try:
+                        self._check_camera_video(video_path, video_key, expected_frames)
+                        continue
+                    except _InvalidCameraVideo as exc:
+                        detail = str(exc)
+                        interrupted.append((video_path, detail))
+
                 try:
-                    actual_frames = int(result.stdout.strip()) if result.returncode == 0 else -1
-                except ValueError:
-                    actual_frames = -1
-                if actual_frames == expected_frames:
-                    continue
+                    self._check_camera_sequence(episode_index, video_key, expected_frames)
+                except OSError as exc:
+                    raise ValueError(f"Cannot rebuild camera video: {detail}: {exc}") from exc
 
-                image_dir = (
-                    self.dataset.root
-                    / "images"
-                    / video_key
-                    / f"episode_{episode_index:06d}"
-                )
-                image_count = sum(1 for _ in image_dir.glob("frame_*.png"))
-                if image_count != expected_frames:
-                    detail = result.stderr.strip() or f"reported {actual_frames} frames"
-                    raise ValueError(
-                        f"Interrupted video cannot be rebuilt because its raw frames are "
-                        f"incomplete: {video_path} ({detail}; PNGs "
-                        f"{image_count}/{expected_frames})"
-                    )
-
-                quarantine_path = self._quarantine_artifact(video_path)
-                print(
-                    f"[LeRobotRecorder] Quarantined interrupted video {video_path} -> "
-                    f"{quarantine_path}; consolidation will rebuild it"
-                )
+        for video_path, detail in interrupted:
+            quarantine_path = self._quarantine_artifact(video_path)
+            print(f"[LeRobotRecorder] {detail}. Quarantined at {quarantine_path} for rebuild")
 
     def _require_unlinked_path(self, path: Path) -> None:
         if path.resolve() != self.root.resolve() / path.relative_to(self.root):
@@ -1051,22 +1131,23 @@ class LeRobotRecorderManager:
             self._check_write_target(self.root / "meta" / name, allow_existing=True)
 
     def _quarantine_artifact(self, path: Path) -> Path:
-        """Move an interrupted artifact outside LeRobot's scanned directories."""
+        self._require_unlinked_path(path)
         relative_path = path.relative_to(self.root)
         quarantine_path = self.root / ".resume_quarantine" / relative_path
         quarantine_path = quarantine_path.with_name(
             f"{quarantine_path.name}.interrupted"
         )
+        self._require_unlinked_path(quarantine_path.parent)
         quarantine_path.parent.mkdir(parents=True, exist_ok=True)
         suffix = 1
         candidate = quarantine_path
-        while candidate.exists():
+        while candidate.exists() or candidate.is_symlink():
             candidate = quarantine_path.with_name(f"{quarantine_path.name}.{suffix}")
             suffix += 1
         path.rename(candidate)
         return candidate
 
-    def _quarantine_orphaned_episode_artifacts(self, durable_count: int) -> None:
+    def _quarantine_orphaned_episode_artifacts(self, meta: "LeRobotDatasetMetadata") -> None:
         """Move files for a non-durable next episode aside before appending.
 
         Images and parquet are written before LeRobot advances total_episodes.
@@ -1074,14 +1155,31 @@ class LeRobotRecorderManager:
         the episode was never committed to metadata. Keeping those files in place
         could mix stale PNGs into the replacement episode's video.
         """
-        candidates = list((self.root / "images").glob("*/episode_*"))
+        durable_count = meta.total_episodes
+        committed = {self.root / meta.get_data_file_path(i) for i in range(durable_count)}
+        committed.update(
+            self.root / meta.get_video_file_path(i, key)
+            for i in range(durable_count) for key in meta.video_keys
+        )
+        for folder in ("images", "data", "videos", ".resume_quarantine"):
+            self._require_unlinked_path(self.root / folder)
+        next_paths = {self.root / meta.get_data_file_path(durable_count)}
+        next_paths.update(
+            self.root / meta.get_video_file_path(durable_count, key) for key in meta.video_keys
+        )
+        candidates = [path for path in next_paths if path.is_file()]
+        for camera in (self.root / "images").glob("*"):
+            self._require_unlinked_path(camera)
+            candidates.extend(camera.glob("episode_*"))
         candidates += list((self.root / "data").glob("chunk-*/episode_*.parquet"))
         candidates += list((self.root / "videos").glob("chunk-*/*/episode_*.mp4"))
 
-        for path in candidates:
+        for path in dict.fromkeys(candidates):
+            if path in committed:
+                continue
             stem = path.name.removesuffix(".parquet").removesuffix(".mp4")
             index_text = stem.removeprefix("episode_")
-            if not index_text.isdigit() or int(index_text) < durable_count:
+            if path not in next_paths and (not index_text.isdigit() or int(index_text) < durable_count):
                 continue
             quarantine_path = self._quarantine_artifact(path)
             print(
@@ -1492,6 +1590,49 @@ class LeRobotRecorderManager:
                 raise OSError(f"Cannot decode {path} as a {width}x{height} 8-bit RGB image. Got {actual}")
         if image_count != expected_frames:
             raise OSError(f"{image_dir} has PNGs {image_count}/{expected_frames}")
+
+    def _check_camera_video(self, path: Path, key: str, expected_frames: int) -> None:
+        import av
+
+        height, width = self.dataset.meta.features[key]["shape"][:2]
+        fps = Fraction(str(self.dataset.fps))
+        tolerance_s = Fraction(str(self.dataset.tolerance_s))
+        try:
+            with av.open(str(path)) as video:
+                streams = len(video.streams.video), len(video.streams.audio)
+                if streams != (1, 0):
+                    raise _InvalidCameraVideo(f"Video and audio stream counts {streams} in {path}, expected (1, 0)")
+                stream = video.streams.video[0]
+                if stream.codec_context is None:
+                    raise RuntimeError(f"No decoder available for {path}")
+                brand = video.metadata.get("major_brand")
+                if "mp4" not in video.format.name.split(",") or brand not in ("isom", "mp41", "mp42"):
+                    raise _InvalidCameraVideo(f"Expected MP4 in {path}, got {video.format.name} with brand {brand!r}")
+                if stream.frames != expected_frames:
+                    raise _InvalidCameraVideo(f"Video {path} reports {stream.frames}/{expected_frames} frames")
+                if stream.average_rate != fps:
+                    raise _InvalidCameraVideo(f"Video {path} has {stream.average_rate} fps, expected {fps}")
+                codec = stream.codec_context.name
+                stream.codec_context.options = {"err_detect": "explode"}
+                frame_count = 0
+                for decoded, frame in enumerate(video.decode(stream)):
+                    if frame.is_corrupt:
+                        raise _InvalidCameraVideo(f"Corrupt frame {decoded} in {path}")
+                    if codec != "h264" or frame.format.name != "yuv420p":
+                        raise _InvalidCameraVideo(f"Unexpected {codec} {frame.format.name} in {path}, expected h264 yuv420p")
+                    if (frame.height, frame.width) != (height, width):
+                        raise _InvalidCameraVideo(f"{path} frame {decoded} is {frame.width}x{frame.height}, expected {width}x{height}")
+                    pts_s = None if frame.pts is None or frame.time_base is None else frame.pts * frame.time_base
+                    expected_s = Fraction(decoded, fps)
+                    if pts_s is None or abs(pts_s - expected_s) >= tolerance_s:
+                        raise _InvalidCameraVideo(f"{path} frame {decoded} timestamp {pts_s} s, expected {expected_s} s")
+                    frame_count += 1
+                if frame_count != expected_frames:
+                    raise _InvalidCameraVideo(f"Decoded {frame_count}/{expected_frames} frames from {path}")
+        except (av.error.InvalidDataError, av.error.EOFError) as exc:
+            raise _InvalidCameraVideo(f"Cannot decode camera video {path}: {exc}") from exc
+        except (OSError, av.FFmpegError) as exc:
+            raise RuntimeError(f"Cannot read camera video {path}: {exc}") from exc
 
     def _encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
         with working_video_tools_on_path():

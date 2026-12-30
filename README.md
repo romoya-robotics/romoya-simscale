@@ -420,6 +420,27 @@ LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. For the c
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
 
+Episode tables must use `data/<folder>/<file>.parquet`, the layout LeRobot's statistics reader supports. Their paths must sort in episode order; zero-pad episode indices in custom templates. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`. All media paths must be distinct across episodes and cameras, stay inside the dataset, and avoid symlinked components. New camera PNG, episode table, and episode video destinations must be empty. Metadata write targets cannot be symlinks or hard links. The recorder rejects camera videos that share one file through hard links. Camera feature keys must be single names, and media path templates cannot contain `..`. Resume rejects conflicting paths in `meta/info.json` before loading the dataset.
+
+If finalization stops abruptly, extra MP4 or Parquet files and directories under `images/` or `.resume_quarantine/` can retain a `.pending-cleanup` suffix. For names too long to hold that suffix, the recorder replaces the final character with `_` instead. Resume and finalization reject these staged names. After the writer stops, inspect them and restore them without overwriting existing files before retrying.
+
+Resume can move unpublished files to `.resume_quarantine/` before it detects a problem with another file. It checks the next episode’s configured table and video paths, including custom paths. Keep the quarantined files until you verify recovery. Checking the saved videos requires decoding every frame.
+
+Fix any file access, disk space or decoder problems before retrying. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. Use a new output folder for other replay modes.
+
+For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. If `meta/info.json` reports zero episodes, a missing `meta/episodes.jsonl` is normal. You can resume in that case.
+
+- **No episode entry.** If `meta/info.json` has the same episode count as `meta/episodes.jsonl`, fix the recording problem and restart with `--resume` to generate a replacement trial. PNGs alone cannot restore the trial. If the counts disagree, preserve the output and start a new run in another folder.
+- **Saved episode.** Retry with `--resume`. The recorder reuses valid videos. It checks every PNG needed to rebuild missing, damaged, or incompatible videos before moving any affected MP4 to `.resume_quarantine/`.
+
+If two expected videos share one file, verify that both original PNG sequences are complete, move the aliased MP4 paths outside the dataset, then retry `--resume` to rebuild them. Keep the moved videos until you verify playback.
+
+When you restore a video, check that it belongs to the same camera, episode and run. The recorder cannot distinguish different footage with matching dimensions, format and timing. It may reuse a misplaced MP4 and delete the original PNGs. Keep a backup until you verify playback.
+
+If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset. Retry generation with `--resume`. For replay, `--resume` works only with batched state-render-only replay. Keep the MP4 copy until you verify the rebuilt video.
+
+If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original compatible video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
+
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
 Give the evaluator a Python function that loads your policy. The evaluator supplies observations from parallel environments, receives actions, and records the results.
