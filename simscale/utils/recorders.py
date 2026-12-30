@@ -1010,22 +1010,37 @@ class LeRobotRecorderManager:
         if not resume:
             self._check_saved_metadata(meta)
         self._validate_media_paths(meta, meta.total_episodes + 1)
-        for folder in ("images", ".resume_quarantine"):
-            self._require_unlinked_path(self.root / folder)
-            for path in (self.root / folder).rglob("*"):
-                if path.name.endswith((".pending-cleanup", ".mp_", ".parque_")):
-                    raise ValueError(f"Interrupted cleanup media: {path}")
-        for index in range(meta.total_episodes):
+        self._check_cleanup_markers(self.root / "images", self.root / ".resume_quarantine")
+        for index, episode in enumerate(meta.episodes):
             table = self._require_episode_table(meta, index)
-            if resume:
-                try:
-                    schema = pq.read_schema(table)
-                except (OSError, ValueError, pa.ArrowException) as exc:
-                    raise ValueError(f"Cannot read schema in {table}: {exc}") from exc
-                self._check_table_schema(meta, table, schema)
+            if not resume:
+                continue
+            try:
+                footer = pq.read_metadata(table)
+                schema = footer.schema.to_arrow_schema()
+            except (OSError, ValueError, pa.ArrowException) as exc:
+                raise ValueError(f"Cannot read schema in {table}: {exc}") from exc
+            if footer.num_rows != episode["length"]:
+                rows = "row" if footer.num_rows == 1 else "rows"
+                raise ValueError(f"{table} has {footer.num_rows} {rows}, expected {episode['length']}")
+            self._check_table_schema(meta, table, schema)
         if resume:
             self._quarantine_orphaned_episode_artifacts(meta)
         self._check_live_media(meta, replay=False)
+
+    def _check_cleanup_markers(self, *folders: Path) -> None:
+        pending = []
+        for folder in folders:
+            self._require_unlinked_path(folder)
+            if folder.exists():
+                pending.append(folder)
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.name.endswith((".pending-cleanup", ".mp_", ".parque_")):
+                        raise ValueError(f"Interrupted cleanup media: {entry.path}")
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
 
     def _check_live_media(self, meta: "LeRobotDatasetMetadata", *, replay: bool) -> None:
         root = self.root.resolve()
@@ -1046,7 +1061,8 @@ class LeRobotRecorderManager:
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(path)
                     elif path.is_relative_to(root / "data"):
-                        found.add(path)
+                        if entry.name != ".DS_Store" or not entry.is_file(follow_symlinks=False):
+                            found.add(path)
                     if entry.name.lower().endswith((".mp4", ".parquet")):
                         if not entry.is_file(follow_symlinks=False) and not entry.is_symlink():
                             raise ValueError(f"Dataset media is not a regular file: {path}")
@@ -1164,20 +1180,20 @@ class LeRobotRecorderManager:
 
     def _quarantine_artifact(self, path: Path) -> Path:
         self._require_unlinked_path(path)
-        relative_path = path.relative_to(self.root)
-        quarantine_path = self.root / ".resume_quarantine" / relative_path
-        quarantine_path = quarantine_path.with_name(
-            f"{quarantine_path.name}.interrupted"
-        )
-        self._require_unlinked_path(quarantine_path.parent)
-        quarantine_path.parent.mkdir(parents=True, exist_ok=True)
-        suffix = 1
-        candidate = quarantine_path
-        while candidate.exists() or candidate.is_symlink():
-            candidate = quarantine_path.with_name(f"{quarantine_path.name}.{suffix}")
-            suffix += 1
-        path.rename(candidate)
-        return candidate
+        parent = self.root / ".resume_quarantine" / path.parent.relative_to(self.root)
+        self._require_unlinked_path(parent)
+        parent.mkdir(parents=True, exist_ok=True)
+        limit = os.pathconf(parent, "PC_NAME_MAX")
+        name = path.name
+        index = 0
+        while True:
+            suffix = f".interrupted.{index}" if index else ".interrupted"
+            while name and 0 < limit < len(os.fsencode(name + suffix)):
+                name = name[1:]
+            candidate = parent / (name + suffix)
+            if not candidate.exists() and not candidate.is_symlink():
+                return path.rename(candidate)
+            index += 1
 
     def _quarantine_orphaned_episode_artifacts(self, meta: "LeRobotDatasetMetadata") -> None:
         """Move files for a non-durable next episode aside before appending.
@@ -1724,6 +1740,7 @@ class LeRobotRecorderManager:
             self.dataset.encode_episode_videos(episode_index)
         first_index = sum(int(ep["length"]) for ep in self.dataset.meta.episodes[:episode_index])
         episode = self._verify_episode(episode_index, first_index, image_dirs)
+        self._check_cleanup_markers(*(path for path, _ in image_dirs))
         self._commit_cleanup([episode], replay=True)
         print(f"[LeRobotRecorder] Encoded replay episode {episode_index} and removed camera image folders")
 

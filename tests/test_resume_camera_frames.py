@@ -564,3 +564,68 @@ def test_resume_quarantines_custom_media(tmp_path: Path) -> None:
         moved = root / ".resume_quarantine" / path.relative_to(root)
         saved = moved.with_suffix(path.suffix + ".interrupted")
         assert saved.read_bytes() == b"partial"
+
+
+def test_resume_rejects_short_table_before_quarantine(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    short = tmp_path / "short"
+    with closing(_recorder(short, resume=False)) as recorder:
+        _record_frames(recorder, n=1)
+        assert recorder.save_episode()
+    table = next(root.rglob("*.parquet"))
+    table.write_bytes(next(short.rglob("*.parquet")).read_bytes())
+    orphan = table.with_name("episode_000001.parquet")
+    orphan.write_bytes(b"partial")
+    with pytest.raises(ValueError, match=r"000000\.parquet.*1 row.*2"):
+        _recorder(root, resume=True).close()
+    assert orphan.read_bytes() == b"partial"
+
+
+def test_resume_ignores_only_finder_metadata(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    marker = root / "data/.DS_Store"
+    marker.write_bytes(b"metadata")
+    with closing(_recorder(root, resume=True)) as recorder:
+        assert recorder.episode_count == 1
+    assert marker.read_bytes() == b"metadata"
+    (root / "data/train.parquet.bak").write_bytes(b"partial")
+    with pytest.raises(ValueError, match=r"train\.parquet\.bak"):
+        _recorder(root, resume=True).close()
+
+
+def test_long_quarantine_names_survive_retries(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    info = root / "meta/info.json"
+    config = json.loads(info.read_text())
+    template = "custom/{video_key}/" + "é" * 120 + "{episode_index:06d}.mp4"
+    config["video_path"] = template
+    info.write_text(json.dumps(config))
+    video = root / template.format(video_key=REAR_KEY, episode_index=1)
+    video.parent.mkdir(parents=True)
+    for payload in (b"first", b"second"):
+        video.write_bytes(payload)
+        _recorder(root, resume=True).close()
+        assert not video.exists()
+    archived = root / ".resume_quarantine" / video.parent.relative_to(root)
+    copies = sorted(p.read_bytes() for p in archived.iterdir())
+    assert copies == [b"first", b"second"]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_cleanup_preserves_staged_media(tmp_path: Path, replay: bool) -> None:
+    root = tmp_path / "recording"
+    marker = root / REAR_IMAGES / "saved.mp4.pending-cleanup"
+    with (
+        pytest.raises(ValueError, match="pending-cleanup"),
+        closing(_recorder(root, resume=False)) as recorder,
+    ):
+        _record_frames(recorder)
+        marker.parent.mkdir(parents=True)
+        marker.write_bytes(b"recover")
+        if replay:
+            recorder.save_streamed_replay_episode()
+        else:
+            assert recorder.save_episode()
+            recorder.consolidate()
+    assert marker.read_bytes() == b"recover"
+    assert len(list(root.rglob("*.png"))) == 4
