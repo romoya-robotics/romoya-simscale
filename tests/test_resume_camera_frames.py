@@ -1740,7 +1740,8 @@ def test_invalid_last_batch_preserves_all_sources(
 
 
 @pytest.mark.parametrize(
-    "damage", ["video", "corrupt", "table", "next", "none"],
+    "damage",
+    ["video", "fifo", "directory", "corrupt", "table", "next", "none"],
 )
 def test_replay_after_cleanup(tmp_path: Path, damage: str) -> None:
     root = _saved_root(tmp_path)
@@ -1748,6 +1749,16 @@ def test_replay_after_cleanup(tmp_path: Path, damage: str) -> None:
         rec.encode_replay_episode_and_cleanup(0)
         assert not list(root.rglob("*.png"))
         table = next(root.rglob("*.parquet"))
+        if damage in ("fifo", "directory"):
+            video = root / FRONT_VIDEO
+            video.unlink()
+            if damage == "fifo":
+                os.mkfifo(video)
+            else:
+                video.mkdir()
+            with pytest.raises(ValueError, match=re.escape(str(video))):
+                rec.encode_replay_episode_and_cleanup(0)
+            return
         if damage == "video":
             (root / FRONT_VIDEO).unlink()
         elif damage == "corrupt":
