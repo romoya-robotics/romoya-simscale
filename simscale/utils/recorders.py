@@ -1630,11 +1630,11 @@ class LeRobotRecorderManager:
         buffer = self.dataset.episode_buffer
         for key in ("action", "observation.state"):
             if key in frame:
+                values, dtype = np.asarray(frame[key]), self.features[key]["dtype"]
                 with np.errstate(over="ignore"):
-                    values = np.asarray(frame[key], dtype=self.features[key]["dtype"])
-                if not np.isfinite(values).all():
-                    location = f"episode {buffer['episode_index']} frame {buffer['size']}"
-                    raise ValueError(f"Nonfinite value in {key} for {location}")
+                    if not np.isfinite(values).all() or (values.dtype != dtype and not np.isfinite(values.astype(dtype)).all()):
+                        location = f"episode {buffer['episode_index']} frame {buffer['size']}"
+                        raise ValueError(f"Nonfinite value in {key} for {location}")
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)

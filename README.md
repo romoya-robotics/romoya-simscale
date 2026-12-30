@@ -426,11 +426,13 @@ Overlapping encodes in one process share the same FFmpeg directory. Wait for act
 
 Episode saves reject occupied frame, table and video destinations. They also reject symlinks in those paths inside the dataset. Episode saves and consolidation reject hard links to metadata files.
 
-If a Python caller catches a streamed replay error because a frame destination is occupied or the recorder cannot prepare the first frame’s camera folders, move the conflicting file outside the dataset or restore access. Retry the failed flush or save on the same recorder.
+In Python, retry a failed streamed replay flush or save on the same recorder only if the recorder rejected the frame before calling `LeRobotDataset.add_frame`. If a file occupies the frame destination, move it outside the dataset. If the camera folder write check failed, restore access first.
 
-The replay CLI exits on these errors. Preserve the failed output, correct the cause, and rerun the command with a fresh `--output_root`. If the image writer already accepted a frame and its PNG is missing or damaged, even the same recorder cannot recreate it. Replay the source into a new folder.
+If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
 
-Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
+The replay CLI exits on these errors. After correcting the cause, rerun the command with a fresh `--output_root`.
+
+Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before and after conversion to the declared feature type.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
