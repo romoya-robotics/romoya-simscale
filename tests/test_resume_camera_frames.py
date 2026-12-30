@@ -1542,14 +1542,25 @@ def test_failed_flush_blocks_retry(tmp_path: Path, target: str) -> None:
     assert not list(root.rglob("*.png"))
 
 
-@pytest.mark.parametrize("fault", ["open", "read", "damaged"])
+@pytest.mark.parametrize("fault", ["open", "read", "damaged", "snappy"])
 def test_replay_table_errors(tmp_path: Path, fault: str) -> None:
-    damaged = fault == "damaged"
+    damaged = fault in ("damaged", "snappy")
     root = _saved_root(tmp_path)
     original = _png_contents(root)
     path = next(root.rglob("*.parquet"))
     with closing(_recorder(root, resume=True)) as rec:
-        if damaged:
+        if fault == "snappy":
+            parquet = import_module("pyarrow.parquet")
+            parquet.write_table(
+                parquet.read_table(path), path,
+                compression="snappy", use_dictionary=False,
+            )
+            column = parquet.read_metadata(path).row_group(0).column(0)
+            end = column.data_page_offset + column.total_compressed_size
+            data = bytearray(path.read_bytes())
+            data[end - 6:end] = bytes([255]) * 6
+            path.write_bytes(data)
+        elif damaged:
             data = bytearray(path.read_bytes())
             data[4:24] = bytes(20)
             path.write_bytes(data)
@@ -1681,7 +1692,9 @@ def test_invalid_last_batch_preserves_all_sources(
     assert _png_contents(root) == original
 
 
-@pytest.mark.parametrize("damage", ["video", "table", "next", "none"])
+@pytest.mark.parametrize(
+    "damage", ["video", "corrupt", "table", "next", "none"],
+)
 def test_replay_after_cleanup(tmp_path: Path, damage: str) -> None:
     root = _saved_root(tmp_path)
     with closing(_recorder(root, resume=True)) as rec:
@@ -1690,12 +1703,19 @@ def test_replay_after_cleanup(tmp_path: Path, damage: str) -> None:
         table = next(root.rglob("*.parquet"))
         if damage == "video":
             (root / FRONT_VIDEO).unlink()
+        elif damage == "corrupt":
+            (root / FRONT_VIDEO).write_bytes(b"corrupt")
+            with pytest.raises(RuntimeError, match="rgb1"):
+                rec.encode_replay_episode_and_cleanup(0)
+            return
         elif damage == "table":
             _shift_timestamps(table)
         elif damage == "next":
             table.with_name("episode_000001.parquet").write_bytes(b"partial")
         else:
-            rec.encode_replay_episode_and_cleanup(0)
+            with patch("av.open", side_effect=AssertionError) as opened:
+                rec.encode_replay_episode_and_cleanup(0)
+            opened.assert_not_called()
             return
         reason = {
             "video": "rgb1", "table": "timestamp", "next": "000001.parquet",
@@ -1737,4 +1757,33 @@ def test_replay_rechecks_other_table(tmp_path: Path, missing: bool) -> None:
             other.mkdir()
         with pytest.raises(ValueError, match=re.escape(other.name)):
             rec.encode_replay_episode_and_cleanup(0)
+    assert _png_contents(root) == original
+
+
+@pytest.mark.parametrize("value", ["1e309", "-1e309", "1e40", "NaN"])
+def test_reject_nonfinite_saved_stats(tmp_path: Path, value: str) -> None:
+    root = _saved_root(tmp_path)
+    original = _png_contents(root)
+    stats = root / "meta/stats.json"
+    stats.write_text('{"action":{"mean":[' + value + ']}}')
+    with (
+        closing(_recorder(root, resume=True)) as rec,
+        pytest.raises(ValueError, match=r"stats\.json"),
+    ):
+        rec.encode_replay_episode_and_cleanup(0)
+    assert _png_contents(root) == original
+
+
+def test_replay_preserves_source_read_error(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    original = _png_contents(root)
+    path = root / REAR_IMAGES / "frame_000001.png"
+    fault = PermissionError(13, "denied", str(path))
+    with (
+        closing(_recorder(root, resume=True)) as rec,
+        patch.object(rec, "_check_camera_sequence", side_effect=fault),
+        pytest.raises(PermissionError) as error,
+    ):
+        rec.encode_replay_episode_and_cleanup(0)
+    assert error.value is fault
     assert _png_contents(root) == original
