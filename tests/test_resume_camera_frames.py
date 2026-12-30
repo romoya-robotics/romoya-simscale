@@ -1392,15 +1392,22 @@ def test_cleanup_waits_for_next_save(tmp_path: Path) -> None:
     with closing(_recorder(root, resume=True)) as rec:
         publish = Mock(wraps=rec.dataset.meta.save_episode)
         sync = os.fsync
+        first = next(root.rglob("*.parquet"))
+        second = first.with_name("episode_000001.parquet")
+        flushed: list[Path] = []
 
         def save(*args: object) -> None:
             writing.set()
             assert waiting.wait(10)
+            assert second in flushed
+            assert second.parent in flushed[flushed.index(second) + 1:]
             publish(*args)
 
         def start_save(fd: int) -> None:
             sync(fd)
-            if Path(f"/proc/self/fd/{fd}").readlink().suffix == ".parquet":
+            path = Path(f"/proc/self/fd/{fd}").readlink()
+            flushed.append(path)
+            if path == first:
                 _record_frames(rec)
                 assert rec.save_episode()
                 assert writing.wait(10)
@@ -1444,7 +1451,7 @@ def test_retry_consolidation(tmp_path: Path, failure: str) -> None:
         error = OSError("temporary failure")
 
         def truncate() -> None:
-            info.write_text("{")
+            (rec.dataset.meta.root / "meta/info.json").write_text("{")
             raise error
 
         def interrupt(index: int) -> None:
@@ -1479,7 +1486,7 @@ def test_retry_consolidation(tmp_path: Path, failure: str) -> None:
             rec.consolidate(run_compute_stats=True)
         assert _png_contents(root) == original
         if failure == "write":
-            info.write_bytes(backup)
+            assert info.read_bytes() == backup
         if interrupted:
             assert front.exists() == resume
             if failure != "missing":
@@ -1576,11 +1583,13 @@ def test_failed_flush_blocks_retry(tmp_path: Path, target: str) -> None:
         with pytest.raises(ValueError, match="sync-failed"):
             rec.encode_replay_episode_and_cleanup(0)
     with (
-        pytest.raises(ValueError, match="sync-failed"),
+        pytest.raises(ValueError, match="sync-failed") as error,
         closing(_recorder(root, resume=True)),
     ):
         pass
     assert _png_contents(root) == original
+    assert "flush" in str(error.value).lower()
+    assert str(path) in str(error.value)
     marker = root / "meta/.cleanup-sync-failed"
     assert marker.read_text() == str(path)
     marker.unlink()
@@ -1966,3 +1975,48 @@ def test_replay_appends_to_history_without_final_newline(
     assert not list(root.rglob("*.png"))
     rows = path.read_bytes().splitlines()
     assert [json.loads(row)["length"] for row in rows] == [2, 3]
+
+
+@pytest.mark.parametrize("damage", ["cleaned", "partial", "corrupt"])
+def test_replay_requires_rebuildable_pending_video(
+    tmp_path: Path, damage: str,
+) -> None:
+    root = _saved_root(tmp_path, 2)
+    with closing(_recorder(root, resume=True)) as rec:
+        if damage == "cleaned":
+            rec.encode_replay_episode_and_cleanup(0)
+            (root / FRONT_VIDEO).unlink()
+        else:
+            frame = root / REAR_IMAGES / "frame_000001.png"
+            if damage == "partial":
+                frame.unlink()
+            else:
+                frame.write_bytes(b"invalid")
+        original = _png_contents(root)
+        with pytest.raises(ValueError, match="episode_000000"):
+            rec.encode_replay_episode_and_cleanup(1)
+        assert _png_contents(root) == original
+
+
+@pytest.mark.parametrize("missing", ["mean", "std", "min", "max"])
+@pytest.mark.parametrize("replay", [True, False])
+def test_incomplete_stats_preserve_sources(
+    tmp_path: Path, missing: str, replay: bool,
+) -> None:
+    root = _saved_root(tmp_path)
+    original = _png_contents(root)
+    path = root / "meta/stats.json"
+    fields = {"mean", "std", "min", "max"}
+    values = {key: [1.0] * 14 for key in sorted(fields - {missing})}
+    path.write_text(json.dumps({"action": values}))
+    with closing(_recorder(root, resume=True)) as rec:
+        reason = rf"stats\.json.*action.*{missing}"
+        with pytest.raises(ValueError, match=reason):
+            if replay:
+                rec.encode_replay_episode_and_cleanup(0)
+            else:
+                rec.consolidate()
+        assert _png_contents(root) == original
+        rec.consolidate(run_compute_stats=True)
+    assert not list(root.rglob("*.png"))
+    assert fields <= json.loads(path.read_text())["action"].keys()
