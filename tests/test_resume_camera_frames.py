@@ -72,6 +72,15 @@ def test_video_shape(tmp_path: Path, shape: list[float]) -> None:
     assert not root.exists()
 
 
+def test_nan_boolean_action(tmp_path: Path) -> None:
+    features = {"action": {"shape": (14,), "dtype": "bool", "names": None}}
+    rec = Recorder("local/test", str(tmp_path / "run"), features=features)
+    with closing(rec), pytest.raises(ValueError, match=r"Nonfinite.*action"):
+        rec.start_recording()
+        rec.record_frame({}, torch.full((1, 14), torch.nan))
+        rec.save_streamed_replay_episode()
+
+
 @pytest.mark.parametrize("batched", [False, True])
 def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
     root = tmp_path / "recording"
