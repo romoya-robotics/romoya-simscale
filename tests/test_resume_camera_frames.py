@@ -53,12 +53,15 @@ def _record_frames(
         }, row)
 
 
-@pytest.mark.parametrize("width,height", [(45, 34), (46, 33), (0, 2), (2, 0)])
-def test_invalid_video_size(tmp_path: Path, width: int, height: int) -> None:
+@pytest.mark.parametrize("w,h,factor", [
+    (45, 34, 1), (46, 33, 1), (0, 2, 1), (2, 0, 1), (2, 2, 0), (2, 2, -1),
+])
+def test_video_size(tmp_path: Path, w: int, h: int, factor: int) -> None:
     root = tmp_path / "recording"
-    with pytest.raises(ValueError, match=f"{width}x{height}"):
-        Recorder("local/test", str(root), base_width=width,
-                 base_height=height).close()
+    error = f"{w}x{h}" if factor > 0 else "image_downsample_factor"
+    with pytest.raises(ValueError, match=error):
+        Recorder("local/test", str(root), base_width=w,
+                 base_height=h, image_downsample_factor=factor).close()
     assert not root.exists()
 
 
@@ -645,7 +648,7 @@ def test_embedded_camera_cleanup(
             assert saved == rows
 
 
-@pytest.mark.parametrize("damage", ["packet", "pts"])
+@pytest.mark.parametrize("damage", ["packet", "pts", "size"])
 def test_reported_frame_count_cannot_prove_video_is_complete(
     tmp_path: Path, damage: str,
 ) -> None:
@@ -670,6 +673,9 @@ def test_reported_frame_count_cannot_prove_video_is_complete(
         assert saved.read_bytes() == payload
         resumed.consolidate()
     assert not list(root.rglob("*.png"))
+    info = json.loads((root / "meta/info.json").read_text())
+    camera = info["features"][REAR_KEY]["info"]
+    assert (camera["video.width"], camera["video.height"]) == (16, 12)
     with av.open(str(video)) as rebuilt:
         assert len(list(rebuilt.decode(video=0))) == 2
 
@@ -1021,3 +1027,35 @@ def test_replay_rechecks_changed_backup_links(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="shares a file"):
             recorder.encode_replay_episode_and_cleanup(0)
     assert _png_contents(root) == images
+
+
+@pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.tmp"])
+def test_resume_rejects_linked_replay_manifest(
+    tmp_path: Path, suffix: str,
+) -> None:
+    root = _saved_root(tmp_path, 2)
+    with closing(_recorder(root, resume=True)) as recorder:
+        recorder.consolidate()
+    video = (root / REAR_VIDEO).with_name("episode_000001.mp4")
+    original = video.read_bytes()
+    (root / "meta" / f"replay_sources{suffix}").hardlink_to(video)
+    with pytest.raises(ValueError, match="replay_sources"):
+        _recorder(root, resume=True).close()
+    assert video.read_bytes() == original
+
+
+@pytest.mark.parametrize("folder", ["test", "dev", ".hidden", "__tmp"])
+def test_resume_requires_training_tables(tmp_path: Path, folder: str) -> None:
+    root = _saved_root(tmp_path)
+    info = root / "meta/info.json"
+    config = json.loads(info.read_text())
+    config["data_path"] = f"data/{folder}/row_{{episode_index:06d}}.parquet"
+    info.write_text(json.dumps(config))
+    table = root / "data" / folder / "row_000000.parquet"
+    table.parent.mkdir()
+    next(root.rglob("*.parquet")).rename(table)
+    orphan = table.with_name("row_000001.parquet")
+    orphan.write_bytes(b"partial")
+    with pytest.raises(ValueError, match=folder):
+        _recorder(root, resume=True).close()
+    assert orphan.read_bytes() == b"partial"

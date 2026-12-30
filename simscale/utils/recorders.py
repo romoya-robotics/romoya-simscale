@@ -769,6 +769,8 @@ class LeRobotRecorderManager:
             robot_spec: Task-resolved robot spec that owns the active camera list.
             resume: Append to an existing, structurally complete LeRobot dataset.
         """
+        if type(image_downsample_factor) is not int or image_downsample_factor <= 0:
+            raise ValueError(f"image_downsample_factor must be a positive integer, got {image_downsample_factor!r}")
         recording = RecordingCfg(
             discard_first_n_frames=discard_first_n_frames,
             discard_last_n_frames=discard_last_n_frames,
@@ -1055,6 +1057,8 @@ class LeRobotRecorderManager:
     def _prepare_episode_media(self, meta: "LeRobotDatasetMetadata") -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
+        from datasets.data_files import DataFilesList, EmptyDatasetError, get_data_patterns
+        from lerobot.common.datasets.utils import DEFAULT_PARQUET_PATH
 
         if len(meta.episodes) != meta.total_episodes:
             raise ValueError(
@@ -1088,6 +1092,17 @@ class LeRobotRecorderManager:
                 rows = "row" if footer.num_rows == 1 else "rows"
                 raise ValueError(f"{table} has {footer.num_rows} {rows}, expected {episode['length']}")
             self._check_table_schema(meta, table, schema)
+        if meta.data_path != DEFAULT_PARQUET_PATH:
+            folder = str(self.root.resolve() / "data")
+            try:
+                patterns = get_data_patterns(folder).get("train", [])
+            except EmptyDatasetError as exc:
+                raise ValueError(f"No visible tables for data_path={meta.data_path!r}") from exc
+            training = set(DataFilesList.from_patterns(patterns, base_path=folder))
+            for index in range(meta.total_episodes):
+                table = self._validated_media_owners[f"data_path for episode {index}"]
+                if str(table) not in training:
+                    raise ValueError(f"Table is outside LeRobot's train split: {table}")
         self._quarantine_orphaned_episode_artifacts(meta)
         self._check_live_media(meta)
 
@@ -1247,6 +1262,7 @@ class LeRobotRecorderManager:
         for name in (
             "info.json", "episodes.jsonl", "tasks.jsonl", "stats.json",
             "embodiment.json", "modality.json", "metadata.json",
+            "replay_sources.jsonl", "replay_sources.jsonl.tmp",
         ):
             self._check_write_target(self.root / "meta" / name, allow_existing=True)
 
@@ -2115,6 +2131,8 @@ class LeRobotRecorderManager:
                     self._check_camera_sequence(index, key, episode["length"])
 
         print("[LeRobotRecorder] Consolidating dataset...")
+        for key in meta.video_keys:
+            meta.features[key].pop("info", None)
         with working_video_tools_on_path(), self._encoding_targets():
             self.dataset.consolidate(
                 run_compute_stats=run_compute_stats,

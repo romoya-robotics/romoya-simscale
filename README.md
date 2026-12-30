@@ -416,7 +416,7 @@ To quarantine episodes or repair the sample count, resume edits a temporary copy
 
 If recovery stops midway, repeat the same `--resume` command. A forced stop can leave a hidden file named `.simscale-resume-<random>.tmp`. Resume ignores these copies. Remove them only after the writer has stopped. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. Both dimensions must be positive and even after integer division by `--image_downsample_factor`. At 320 × 240, a factor of 7 gives 45 × 34 and the recorder rejects it before opening the dataset. A factor of 8 gives 40 × 30.
+LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. Set `--image_downsample_factor` to a positive integer. Both dimensions must be positive and even after integer division by this factor. At 320 × 240, a factor of 7 gives 45 × 34 and the recorder rejects it before opening the dataset. A factor of 8 gives 40 × 30.
 
 LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. Camera write tests also use the `lavfi` input and the `png` encoder. CI checks additional capabilities for camera recovery tests, including MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `jpeg2000` and `libx264rgb` encoders.
 
@@ -428,7 +428,7 @@ If streamed replay stops because a frame destination is occupied or the recorder
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
 
-LeRobot reads episode statistics from `data/<folder>/<file>.parquet`. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
+LeRobot reads episode statistics from `data/<folder>/<file>.parquet`. Every table must belong to the Hugging Face Datasets `train` split. Use ordinary names such as `data/custom/row_000000.parquet`. Avoid hidden paths, folders starting with `__`, and split names such as `test` or `validation` in folders and filenames. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
 
 Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single names. LeRobot counts folders ending in `.mp4` or `.parquet` as media, so avoid those suffixes in folder names and camera keys. Camera keys also cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. Even an empty file blocks a new PNG, table or video write. Metadata write targets cannot be symlinks or hard links.
 
