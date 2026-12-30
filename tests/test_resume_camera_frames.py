@@ -453,7 +453,9 @@ with closing(LeRobotRecorderManager(
     assert not list(root.rglob("*.mp4"))
 
 
-@pytest.mark.parametrize("damage", ["missing", "truncated", "page", "length"])
+@pytest.mark.parametrize(
+    "damage", ["missing", "truncated", "page", "short", "long"]
+)
 def test_replay_preserves_sources_when_table_invalid(
     tmp_path: Path, damage: str
 ) -> None:
@@ -472,15 +474,17 @@ def test_replay_preserves_sources_when_table_invalid(
             data[4:24] = bytes(20)
             table.write_bytes(data)
         else:
-            other = tmp_path / "three_frames"
+            other = tmp_path / "other"
             with closing(_recorder(other, resume=False)) as second:
-                _record_frames(second, 3)
+                _record_frames(second, 1 if damage == "short" else 3)
                 assert second.save_episode()
             source = other / "data/chunk-000/episode_000000.parquet"
             table.write_bytes(source.read_bytes())
 
-        with pytest.raises(ValueError, match=r"episode_000000\.parquet"):
+        with pytest.raises(ValueError, match=re.escape(table.name)) as error:
             recorder.encode_replay_episode_and_cleanup(0)
+        if damage == "short":
+            assert re.search(r"\b1 rows?, expected 2\b", str(error.value))
 
     assert _png_contents(root) == original
     if damage == "missing":
@@ -1340,7 +1344,18 @@ pq.write_table(table.set_column(position, column, array), path)
     assert _png_contents(root) == original
 
 
-def test_video_timestamp_must_match_table(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "front, rear, camera",
+    [
+        ("rounded", "none", "rgb1"),
+        ("none", "rounded", "rgb2"),
+        ("rounded", "rounded", "rgb[12]"),
+        ("none", "none", None),
+    ],
+)
+def test_video_timestamp_must_match_table(
+    tmp_path: Path, front: str, rear: str, camera: str | None
+) -> None:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
         _record_frames(recorder, 3)
@@ -1368,9 +1383,15 @@ pq.write_table(table.set_column(position, column, array), path)
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True, text=True, timeout=30, check=True,
         )
-        for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
-            _write_media(video, 3, "rounded")
-        with pytest.raises(ValueError, match="Video timestamp mismatch"):
+        _write_media(root / FRONT_VIDEO, 3, front)
+        _write_media(root / REAR_VIDEO, 3, rear)
+        if camera is None:
+            recorder.encode_replay_episode_and_cleanup(0)
+            assert not list(root.rglob("*.png"))
+            return
+
+        mismatch = rf"Video timestamp mismatch .*\.{camera}$"
+        with pytest.raises(ValueError, match=mismatch):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
