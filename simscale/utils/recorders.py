@@ -1380,17 +1380,22 @@ class LeRobotRecorderManager:
                     raise ValueError("Reserve batched replay slots before flushing")
                 frames = self._episode_frames.get(env_id, [])
                 count = max(0, len(frames) - self._discard_last_n_frames)
-                for frame in frames[:count]:
-                    writer = getattr(self.dataset, "image_writer", None)
-                    if writer is not None:
-                        try:
-                            full = writer.queue.qsize() >= max_pending_images
-                        except (AttributeError, NotImplementedError):
-                            full = True
-                        if full:
-                            self.dataset._wait_image_writer()
-                    self._add_checked_frame(frame)
-                del frames[:count]
+                buffer = self.dataset.episode_buffer
+                initial_size = buffer["size"]
+                try:
+                    for index in range(count):
+                        writer = getattr(self.dataset, "image_writer", None)
+                        if writer is not None:
+                            try:
+                                full = writer.queue.qsize() >= max_pending_images
+                            except (AttributeError, NotImplementedError):
+                                full = True
+                            if full:
+                                self.dataset._wait_image_writer()
+                        self._add_checked_frame(frames[index])
+                finally:
+                    accepted = buffer["size"] - initial_size
+                    del frames[:accepted]
         finally:
             if buffers:
                 self.dataset.episode_buffer = previous_buffer
