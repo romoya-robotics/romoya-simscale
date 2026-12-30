@@ -1803,16 +1803,15 @@ def test_invalid_saved_vector_keeps_camera_sources(
     assert _png_contents(root) == original
 
 
-def _record_nonfinite_vector(
-    recorder: Recorder, key: str, bad: float, frame: int, component: int
+def _record_vector_frame(
+    recorder: Recorder, key: str, value: float, component: int
 ) -> None:
-    _record_frames(recorder, n=frame)
     state = torch.arange(14, dtype=torch.float32).unsqueeze(0)
     action = state.clone()
     if key == "action":
-        action[0, component] = bad
+        action[0, component] = value
     else:
-        state[0, component] = bad
+        state[0, component] = value
     pixels = torch.zeros((1, 12, 16, 3), dtype=torch.uint8)
     observation = {
         "rgb1_camera_rgb": pixels,
@@ -1823,12 +1822,19 @@ def _record_nonfinite_vector(
     recorder.record_frame(observation, action)
 
 
+@pytest.mark.parametrize("trailing_frame", [False, True])
 @pytest.mark.parametrize("frame,component", VECTOR_POSITIONS)
 @pytest.mark.parametrize("mode", ["generation", "replay"])
 @pytest.mark.parametrize("key", ["action", "observation.state"])
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_vector_is_not_published(
-    tmp_path: Path, mode: str, key: str, bad: float, frame: int, component: int
+    tmp_path: Path,
+    mode: str,
+    key: str,
+    bad: float,
+    frame: int,
+    component: int,
+    trailing_frame: bool,
 ) -> None:
     root = tmp_path / "recording"
     recorder = _recorder(root, resume=False)
@@ -1837,7 +1843,10 @@ def test_nonfinite_vector_is_not_published(
         "save_episode",
         wraps=_bind_episode_publisher(recorder.dataset),
     ) as publish, closing(recorder):
-        _record_nonfinite_vector(recorder, key, bad, frame, component)
+        _record_frames(recorder, n=frame)
+        _record_vector_frame(recorder, key, bad, component)
+        if trailing_frame:
+            _record_vector_frame(recorder, key, 0.0, component)
         error = f"Nonfinite value in {key} for episode 0 frame {frame}"
         with pytest.raises(ValueError, match=rf"^{re.escape(error)}$"):
             if mode == "replay":
