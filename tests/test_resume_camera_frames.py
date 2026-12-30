@@ -1645,8 +1645,7 @@ def test_resume_preserves_unreadable_video_on_retry(root: Path) -> None:
                 video = opened.return_value.__enter__.return_value
                 video.format.name = "mp4"
                 video.metadata = {"major_brand": "isom"}
-                video.streams.audio = []
-                video.streams.video = [stream]
+                video.streams = Mock(audio=[], video=[stream])
             with pytest.raises(RuntimeError, match=error):
                 _recorder(root, resume=True).close()
         opened.assert_called_once_with(str(rear))
@@ -1870,40 +1869,25 @@ def test_invalid_media_layout(
     assert {path: path.read_bytes() for path in tables} == tables
 
 
-def test_deferred_save_rejects_late_video(root: Path) -> None:
-    future = (root / REAR_VIDEO).with_name("episode_000001.mp4")
-    with closing(_recorder(root, resume=True)) as recorder:
-        _record_frames(recorder)
-        assert recorder.save_episode()
-        recorder.wait_for_pending_saves()
-        images = _png_contents(root)
-        assert len(images) == 8
-        _write_media(future, 2)
-        original_video = future.read_bytes()
-        with pytest.raises(ValueError, match="already exists"):
-            recorder.consolidate(run_compute_stats=True)
-    assert set(root.rglob("*.mp4")) == {future}
-    assert future.read_bytes() == original_video
-    assert _png_contents(root) == images
-
-
 @pytest.mark.parametrize("case, denied", [
     ("parent", 0), ("symlink", 0), ("quarantine", 0), ("replay-ancestor", 0),
     ("replay-parent", 0), ("replay-symlink", 0), ("later-parent", 0),
+    ("deferred", 0), ("long", 0), ("replay-long", 0),
     *((case, bit) for case in DENIED_CASES for bit in (os.W_OK, os.X_OK)),
 ])
 def test_blocked_video(tmp_path: Path, case: str, denied: int) -> None:
     count = 2 if case == "later-parent" else 1
     root = _saved_root(tmp_path, count)
     video = root / REAR_VIDEO
-    if count == 2:
-        info = root / "meta/info.json"
-        config = json.loads(info.read_text())
-        config["video_path"] = "videos/{episode_index}/{video_key}/clip.mp4"
-        info.write_text(json.dumps(config))
-        video = root / "videos/1" / REAR_KEY / "clip.mp4"
-    images = _png_contents(root)
-    assert len(images) == 4 * count
+    long_name = case.endswith("long")
+    if count == 2 or long_name:
+        path = root / "meta/info.json"
+        info = json.loads(path.read_text())
+        limit = os.pathconf(root, "PC_NAME_MAX")
+        name = "clip.mp4".rjust(limit + 1, "a") if long_name else "clip.mp4"
+        info["video_path"] = "videos/{episode_index}/{video_key}/" + name
+        path.write_text(json.dumps(info))
+        video = root / f"videos/{count - 1}" / REAR_KEY / name
     extra = tmp_path / "outside/extra.mp4"
     extra.parent.mkdir()
     extra.write_bytes(b"keep")
@@ -1911,27 +1895,43 @@ def test_blocked_video(tmp_path: Path, case: str, denied: int) -> None:
     access = os.access
 
     def allowed(path: Path, mode: int) -> bool:
-        if path == video.parent and mode & denied:
-            return False
-        return access(path, mode)
+        blocked = path == video.parent and mode & denied
+        return not blocked and access(path, mode)
 
     with closing(_recorder(root, resume=True)) as rec:
         parent = case.endswith("parent")
-        folder = video.parent.parent if parent else video.parent
-        if not case.endswith(("new-denied", "ancestor")):
-            folder.mkdir(parents=True, exist_ok=True)
-        if parent:
+        expected: dict[Path, bytes] = {}
+        if case == "deferred":
+            _record_frames(rec)
+            assert rec.save_episode()
+            rec.wait_for_pending_saves()
+            count += 1
+            video = video.with_name("episode_000001.mp4")
+            _write_media(video, 2)
+            expected[video] = video.read_bytes()
+            error = pytest.raises(ValueError, match="already exists")
+        elif long_name:
+            error = pytest.raises(OSError, match=f"Errno {errno.ENAMETOOLONG}")
+        elif parent:
+            video.parent.parent.mkdir(parents=True, exist_ok=True)
             video.parent.write_bytes(b"keep")
             error = pytest.raises(NotADirectoryError, match=REAR_KEY)
         elif denied:
+            if not case.endswith("new-denied"):
+                video.parent.mkdir(parents=True, exist_ok=True)
             error = pytest.raises(PermissionError, match=REAR_KEY)
         else:
-            name = ".resume_quarantine" if case == "quarantine" else "videos"
             if case.endswith("symlink"):
+                video.parent.mkdir(parents=True, exist_ok=True)
                 video.symlink_to(extra)
+                expected[video] = b"keep"
+            elif case == "quarantine":
+                (root / ".resume_quarantine").symlink_to(extra.parent)
             else:
-                (root / name).symlink_to(extra.parent)
+                (root / "videos").symlink_to(extra.parent)
             error = pytest.raises(ValueError, match="symlink")
+        images = _png_contents(root)
+        assert len(images) == 4 * count
         with (
             patch("os.access", allowed) if denied else nullcontext(),
             patch.object(rec.dataset, "encode_episode_videos") as enc,
@@ -1942,8 +1942,7 @@ def test_blocked_video(tmp_path: Path, case: str, denied: int) -> None:
             else:
                 rec.consolidate(run_compute_stats=True)
         enc.assert_not_called()
-    expected = {video} if case.endswith("symlink") else set[Path]()
-    assert set(root.rglob("*.mp4")) == expected
+    assert {p: p.read_bytes() for p in root.rglob("*.mp4")} == expected
     if case.endswith("symlink"):
         assert video.readlink() == extra
     if parent:

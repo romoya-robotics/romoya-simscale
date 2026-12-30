@@ -2186,6 +2186,7 @@ class LeRobotRecorderManager:
                 saved = video.lstat()
             except FileNotFoundError:
                 video.parent.mkdir(parents=True, exist_ok=True)
+                self._check_write_target(video)
                 if not os.access(video.parent, os.W_OK | os.X_OK):
                     raise PermissionError(f"Cannot create camera video {video}")
                 self._check_camera_sequence(episode_index, key, meta.episodes[episode_index]["length"])
