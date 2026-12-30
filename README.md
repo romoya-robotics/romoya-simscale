@@ -416,17 +416,27 @@ To quarantine episodes or repair the sample count, resume edits a temporary copy
 
 If recovery stops midway, repeat the same `--resume` command. A forced stop can leave a hidden file named `.simscale-resume-<random>.tmp`. Resume ignores these copies. Remove them only after the writer has stopped. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-LeRobot video encoding requires `ffmpeg` with `libx264` and `ffprobe`. For the camera tests, use a build that supports `-fps_mode passthrough`, `-enc_time_base`, the `lavfi` input, MOV and MP4 output, and the `aac`, `jpeg2000`, `libx264rgb` and `png` encoders. To select a specific installation, set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables.
+LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. Both dimensions must be positive and even after integer division by `--image_downsample_factor`. At 320 × 240, a factor of 7 gives 45 × 34 and the recorder rejects it before opening the dataset. A factor of 8 gives 40 × 30.
+
+LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. Camera write tests also use the `lavfi` input and the `png` encoder. CI checks additional capabilities for camera recovery tests, including MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `jpeg2000` and `libx264rgb` encoders.
+
+Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
+
+Episode saves reject occupied frame, table and video destinations. They also reject symlinks in those paths inside the dataset. Episode saves and consolidation reject hard links to metadata files.
+
+If streamed replay stops because a frame destination is occupied or the recorder cannot prepare the first frame’s camera folders, move the conflicting file outside the dataset or restore access. Retry on the same recorder. If the image writer has already accepted a frame and its PNG is missing or damaged, retrying the save cannot recreate it. Preserve the failed output and replay the source into a new folder.
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before an episode is saved.
 
 LeRobot reads episode statistics from `data/<folder>/<file>.parquet`. Table paths must sort in episode order. Zero-pad episode indices in custom templates. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
 
-Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single names and cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. Before a new save, the destination files for PNGs, tables, and videos must not exist. Even an empty file blocks the write. Metadata write targets cannot be symlinks or hard links.
+Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single names and cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. Even an empty file blocks a new PNG, table or video write. Metadata write targets cannot be symlinks or hard links.
 
 Resume rejects conflicting paths in `meta/info.json` before loading the dataset. Resume and cleanup both reject camera videos that share a file through hard links. A hard link to a backup outside the dataset is fine.
 
 Before deleting source PNGs, the recorder checks that episode and frame numbers match the Parquet rows and that timestamps start at zero and agree with the decoded videos. For cameras stored as images, it compares the embedded bytes in Parquet with each source PNG. Consolidation checks all episodes with source folders before deleting any PNGs. It leaves unrelated files in place. Streamed replay checks one episode at a time. If a check fails, preserve the PNGs and restore the matching table or video from the same run before retrying.
+
+Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.resume_quarantine/` before consolidation. LeRobot counts those names across the dataset.
 
 For datasets with saved episodes, resume compares each saved Parquet table’s row count with its episode length in `meta/episodes.jsonl` before moving any files. If the row counts disagree, restore the matching table from a backup. Resume ignores regular `.DS_Store` files under `data/`. Move other unexpected files out of `data/` before retrying.
 

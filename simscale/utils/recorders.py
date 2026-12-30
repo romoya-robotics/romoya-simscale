@@ -819,6 +819,11 @@ class LeRobotRecorderManager:
         for key, feature in features.items():
             if feature["dtype"] in ("image", "video"):
                 _check_camera_key(key)
+            if feature["dtype"] == "video":
+                height, width = feature["shape"][:2]
+                if width <= 0 or height <= 0 or width % 2 or height % 2:
+                    raise ValueError(f"{key} video size {width}x{height} requires positive, even dimensions")
+
         self.features = features
 
         if resume and self.root.exists():
@@ -936,17 +941,18 @@ class LeRobotRecorderManager:
                 f"Existing={sorted(existing_tasks)!r}, requested={self.task_name!r}"
             )
 
-    def _validate_media_paths(
-        self, meta: "LeRobotDatasetMetadata", episode_count: int
-    ) -> None:
+    def _validate_media_paths(self, meta: "LeRobotDatasetMetadata", episode_count: int) -> None:
         root = self.root.resolve()
         video_keys = tuple(meta.video_keys)
         for key in meta.camera_keys:
             _check_camera_key(key)
-        signature = (
-            root, meta.data_path, meta.video_path,
-            video_keys, meta.chunks_size,
-        )
+        try:
+            chunks = meta.chunks_size
+            signature = (root, meta.data_path, meta.video_path, video_keys, chunks)
+        except KeyError as exc:
+            raise ValueError(f"meta/info.json is missing {exc}") from exc
+        if type(chunks) is not int or chunks <= 0:
+            raise ValueError(f"meta/info.json has invalid chunks_size={chunks!r}")
         reserved = (root / "images", root / ".resume_quarantine", root / "meta")
         with self._media_paths_lock:
             same_metadata = signature == self._media_path_signature
@@ -955,12 +961,15 @@ class LeRobotRecorderManager:
             additions: dict[Path, str] = {}
             owners: dict[str, Path] = {}
             for index in range(start, episode_count):
-                media = [("data_path", None, meta.get_data_file_path(index))]
-                media.extend(
-                    ("video_path", key, meta.get_video_file_path(index, key))
-                    for key in meta.video_keys
-                )
-                for kind, camera, relative in media:
+                for camera in (None, *video_keys):
+                    kind = "data_path" if camera is None else "video_path"
+                    try:
+                        if camera is None:
+                            relative = meta.get_data_file_path(index)
+                        else:
+                            relative = meta.get_video_file_path(index, camera)
+                    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+                        raise ValueError(f"meta/info.json has invalid {kind}={meta.info.get(kind)!r}: {exc}") from exc
                     owner = f"{kind} for episode {index}"
                     if camera is not None:
                         owner += f" camera {camera}"
@@ -1017,8 +1026,9 @@ class LeRobotRecorderManager:
             if type(length) is not int or length <= 0:
                 raise ValueError(f"{location} has invalid length={length!r}")
             total_frames += length
-        if total_frames != meta.total_frames:
-            raise ValueError(f"meta/info.json has total_frames={meta.total_frames}, expected {total_frames}")
+        reported = meta.info.get("total_frames")
+        if type(reported) is not int or reported != total_frames:
+            raise ValueError(f"meta/info.json has total_frames={reported!r}, expected {total_frames}")
         self._validate_media_paths(meta, meta.total_episodes + 1)
         self._check_cleanup_markers(self.root / "images", self.root / ".resume_quarantine")
         for index, episode in enumerate(meta.episodes):
@@ -1035,7 +1045,7 @@ class LeRobotRecorderManager:
         self._quarantine_orphaned_episode_artifacts(meta)
         self._check_live_media(meta)
 
-    def _check_cleanup_markers(self, *folders: Path) -> None:
+    def _check_cleanup_markers(self, *folders: Path, consolidating: bool = False) -> None:
         pending = []
         for folder in folders:
             self._require_unlinked_path(folder)
@@ -1044,6 +1054,8 @@ class LeRobotRecorderManager:
         while pending:
             with os.scandir(pending.pop()) as entries:
                 for entry in entries:
+                    if consolidating and entry.name.endswith((".mp4", ".parquet")):
+                        raise ValueError(f"Unexpected dataset media: {entry.path}")
                     if entry.name.endswith(_CLEANUP_SUFFIXES):
                         raise ValueError(f"Interrupted cleanup media: {entry.path}")
                     if entry.is_dir(follow_symlinks=False):
@@ -1535,17 +1547,22 @@ class LeRobotRecorderManager:
                     raise ValueError("Reserve batched replay slots before flushing")
                 frames = self._episode_frames.get(env_id, [])
                 count = max(0, len(frames) - self._discard_last_n_frames)
-                for frame in frames[:count]:
-                    writer = getattr(self.dataset, "image_writer", None)
-                    if writer is not None:
-                        try:
-                            full = writer.queue.qsize() >= max_pending_images
-                        except (AttributeError, NotImplementedError):
-                            full = True
-                        if full:
-                            self.dataset._wait_image_writer()
-                    self._add_checked_frame(frame)
-                del frames[:count]
+                buffer = self.dataset.episode_buffer
+                initial_size = buffer["size"]
+                try:
+                    for index in range(count):
+                        writer = getattr(self.dataset, "image_writer", None)
+                        if writer is not None:
+                            try:
+                                full = writer.queue.qsize() >= max_pending_images
+                            except (AttributeError, NotImplementedError):
+                                full = True
+                            if full:
+                                self.dataset._wait_image_writer()
+                        self._add_checked_frame(frames[index])
+                finally:
+                    accepted = buffer["size"] - initial_size
+                    del frames[:accepted]
         finally:
             if buffers:
                 self.dataset.episode_buffer = previous_buffer
@@ -1783,8 +1800,10 @@ class LeRobotRecorderManager:
         meta = self.dataset.meta
         videos = (self.root / meta.get_video_file_path(episode_index, key) for key in meta.video_keys)
         if any(path.lstat().st_nlink > 1 for path in videos):
-            with self._metadata_write_lock:
-                self._check_live_media(meta)
+            sources = (self.dataset._get_image_file_path(episode_index, key, 0).parent for key in meta.camera_keys)
+            if any(folder.is_dir() for folder in sources):
+                with self._metadata_write_lock:
+                    self._check_live_media(meta)
         self._cleanup_verified_images(range(episode_index, episode_index + 1))
         print(f"[LeRobotRecorder] Encoded replay episode {episode_index} and removed PNGs")
 
@@ -1907,6 +1926,9 @@ class LeRobotRecorderManager:
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
+            if buffer["size"] == 0:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tempfile.NamedTemporaryFile(dir=path.parent).close()
         self.dataset.add_frame(frame)
 
     def _check_camera_images(self) -> None:
@@ -2000,11 +2022,11 @@ class LeRobotRecorderManager:
         """
         self.wait_for_pending_saves()
         self._raise_if_save_failed()
+        self._check_metadata_targets()
         self.wait_for_pending_replay_encodes()
-        self._check_cleanup_markers(self.root / "images", self.root / ".resume_quarantine")
+        self._check_cleanup_markers(self.root / "images", self.root / ".resume_quarantine", consolidating=True)
 
         meta = self.dataset.meta
-        self._check_metadata_targets()
         self._check_live_media(meta)
         for index, episode in enumerate(meta.episodes):
             if index in self._pending_video_episodes:
