@@ -448,7 +448,7 @@ For custom paths, the recorder checks that each new table belongs at the end of 
 
 If validation fails, stop the recorder. Back up the unpublished table and PNGs. Check that the template matches the saved tables and move the unpublished files outside the dataset before restarting with a corrected template. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
 
-Declare image and video shapes as `(height, width, 3)` with positive integer dimensions. Video height and width must be even.
+Use positive integer dimensions. Declare videos as `(height, width, 3)` with even height and width. For embedded images, use `(height, width, 3)` unless the first axis in `names` is `channel` or `channels`. In that case, use `(3, height, width)`.
 
 Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single names. LeRobot counts folders ending in `.mp4` or `.parquet` as media, so avoid those suffixes in folder names and camera keys. Camera keys also cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. Even an empty file blocks a new PNG, table or video write. Metadata write targets cannot be symlinks or hard links.
 

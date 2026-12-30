@@ -15,10 +15,8 @@ import pytest
 import torch
 
 from simscale.utils.recorders import LeRobotRecorderManager as Recorder
-from simscale.utils.video_tools import (
-    find_working_video_tools,
-    working_video_tools_on_path,
-)
+from simscale.utils.video_tools import find_working_video_tools
+from simscale.utils.video_tools import working_video_tools_on_path as on_path
 
 INVALID_PNG_FORMATS = ("gray", "rgba", "rgb48be", "pal8")
 BAD_IMAGES = ("payload", "crc", "size", *INVALID_PNG_FORMATS)
@@ -480,19 +478,19 @@ def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     entered, release = Event(), Event()
 
     def encode() -> None:
-        with working_video_tools_on_path():
+        with on_path():
             entered.set()
             assert release.wait(5)
             assert os.environ["PATH"] == f"{tools}{os.pathsep}{original_path}"
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with working_video_tools_on_path():
+        with on_path():
             worker = pool.submit(encode)
             assert entered.wait(5)
         finder = "simscale.utils.video_tools.find_working_video_tools"
         other = patch(finder, return_value=tools / "other")
         conflict = pytest.raises(RuntimeError, match="other")
-        with other, conflict, working_video_tools_on_path():
+        with other, conflict, on_path():
             pytest.fail("conflicting tool directory accepted")
         release.set()
         worker.result(timeout=5)
@@ -637,12 +635,16 @@ def test_quarantine_cannot_create_cleanup_marker(tmp_path: Path) -> None:
 
 def _image_recorder(
     root: Path, *, mixed: bool, resume: bool = False,
+    channel_name: str | None = None,
 ) -> Recorder:
     robot = Mock(camera_names=["rgb1", "rgb2"], camera_lerobot_key=str)
     features = {
         "action": {"dtype": "float32", "shape": (14,)},
         "observation.state": {"dtype": "float32", "shape": (14,)},
-        REAR_KEY: {"dtype": "image", "shape": (12, 16, 3)},
+        REAR_KEY: {
+            "dtype": "image", "shape": (3, 12, 16),
+            "names": [channel_name, "height", "width"],
+        } if channel_name else {"dtype": "image", "shape": (12, 16, 3)},
         "observation.images.rgb1": {
             "dtype": "video" if mixed else "image", "shape": (12, 16, 3),
         },
@@ -651,6 +653,20 @@ def _image_recorder(
         "local/test", str(root), robot_spec=robot, features=features,
         use_videos=mixed, resume=resume,
     )
+
+
+@pytest.mark.parametrize("axis", ["channel", "channels"])
+def test_channel_first_images(tmp_path: Path, axis: str) -> None:
+    root = tmp_path / "recording"
+    for resume in (False, True):
+        with closing(_image_recorder(
+            root, mixed=False, resume=resume, channel_name=axis,
+        )) as recorder:
+            assert recorder.episode_count == int(resume)
+            _record_frames(recorder)
+            assert recorder.save_episode()
+            recorder.consolidate()
+            assert not list(root.rglob("*.png"))
 
 
 @pytest.mark.parametrize("mode, decode", [("L", True), ("RGB", False),
