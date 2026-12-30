@@ -1,11 +1,14 @@
+import json
 import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
+from importlib import import_module
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
+import av
 import pytest
 import torch
 
@@ -39,6 +42,42 @@ def _record_frames(rec: Recorder, n: int = 2, *, resize: bool = False) -> None:
         if resize and index == 1:
             obs["rgb2_camera_rgb"] = pixels.repeat(1, 2, 2, 1)
         rec.record_frame(obs, row)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
+    root = tmp_path / "recording"
+    with closing(_recorder(root, resume=False)) as recorder:
+        if batched:
+            recorder.start_streamed_replay_batch([0])
+        else:
+            recorder.start_recording()
+        for value in (10, 20):
+            row = torch.full((1, 14), float(value))
+            pixels = torch.full((1, 12, 16, 3), value, dtype=torch.uint8)
+            recorder.record_frame({
+                "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": pixels,
+                "left_arm_joint_pos": row[:, :7],
+                "right_arm_joint_pos": row[:, 7:],
+            }, row)
+
+        blocked = root / REAR_IMAGES / "frame_000001.png"
+        blocked.parent.mkdir(parents=True)
+        blocked.write_bytes(b"occupied")
+        with pytest.raises(ValueError, match=r"frame_000001\.png"):
+            recorder.save_streamed_replay_episode()
+        assert blocked.read_bytes() == b"occupied"
+        assert not (root / "meta/episodes.jsonl").exists()
+        blocked.rename(tmp_path / "previous.png")
+        assert recorder.save_streamed_replay_episode()
+
+    table = import_module("pyarrow.parquet").read_table(root / "data")
+    assert table["action"].to_pylist() == [[10.0] * 14, [20.0] * 14]
+    episode = json.loads((root / "meta/episodes.jsonl").read_text())
+    assert episode["length"] == 2
+    for path in (FRONT_VIDEO, REAR_VIDEO):
+        with av.open(str(root / path)) as video:
+            assert sum(1 for _ in video.decode(video=0)) == 2
 
 
 def _write_media(path: Path, frames: int, damage: str = "none") -> None:
