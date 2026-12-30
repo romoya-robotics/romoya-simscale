@@ -332,7 +332,11 @@ If the first joint readings differ from the reset pose, replay checks the later 
 
 If the log says `Replay timing is ambiguous`, compare the named episode's first moving frame with the source before using the export. The observed joints fit both layouts and the first state matches the initial scene. Replay assumes the recorder saved states before each action. If it saved them afterward and the first action changed nothing, motion can appear one frame early.
 
-Batched replay writes `meta/replay_sources.jsonl`. Keep this manifest in a regular file without hard links or symbolic links. If replay stops after saving an episode, resume can restore the missing final row. Repair uses a new temporary file in `meta/`. An interruption can leave a `.replay_sources.jsonl.*.tmp` file. Resume ignores it.
+Batched replay records each saved episode in `meta/replay_sources.jsonl`. Keep the manifest in a regular file without hard links or symbolic links. The `meta/` directory also cannot be a symbolic link.
+
+When you use `--resume`, replay checks the saved episodes against the source. If all requested episodes are saved and the manifest is complete, replay can finish with a read-only manifest. To append more episodes, replay needs write access to the manifest.
+
+Resume can restore a missing final row or newline. Repair needs write access to `meta/` and preserves the file's permission bits when replacing an existing manifest. If repair stops midway, it can leave a `.replay_sources.jsonl.*.tmp` file. Resume ignores these files.
 
 With `--state_render_only --camera_renderer isaac_rtx --device cuda:0`, replay uses Isaac Lab’s transform conversion to keep camera views aligned with recorded poses between physics steps. Physics stays on the GPU.
 

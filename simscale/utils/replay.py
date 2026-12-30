@@ -294,6 +294,10 @@ def _require_private_manifest(path: Path) -> None:
         saved = path.lstat()
     except FileNotFoundError:
         return
+    _check_manifest_file(path, saved)
+
+
+def _check_manifest_file(path: Path, saved: os.stat_result) -> None:
     if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
         raise ValueError(f"Replay source manifest must be a private regular file: {path}")
 
@@ -306,9 +310,7 @@ def _open_replay_manifest(path: Path, *, append: bool) -> TextIO:
         flags |= os.O_APPEND
     descriptor = os.open(path, flags, 0o666)
     try:
-        saved = os.fstat(descriptor)
-        if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
-            raise ValueError(f"Replay source manifest must be a private regular file: {path}")
+        _check_manifest_file(path, os.fstat(descriptor))
         if not append:
             os.ftruncate(descriptor, 0)
         return os.fdopen(descriptor, "a" if append else "w", encoding="utf-8")
@@ -357,6 +359,9 @@ def replay_state_batches(
         int: Number of saved episodes.
     """
     recorder = env.lerobot_recorder
+    if recorder.episode_count and len(episode_ids) == 0:
+        _require_private_manifest(manifest_path)
+        return 0
     saved = 0
     with torch.inference_mode(), _open_replay_manifest(
         manifest_path, append=bool(recorder.episode_count)
@@ -418,7 +423,7 @@ def replay_state_batches(
 
 def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list[int],
                            count: int, first: int, last: int, max_steps: int | None = None) -> None:
-    """Validate existing actions and repair a missing final source-manifest row.
+    """Validate the saved replay prefix and restore a missing final manifest row or newline.
 
     Args:
         root (Path): Existing LeRobot dataset directory.

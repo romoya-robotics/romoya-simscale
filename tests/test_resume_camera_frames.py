@@ -515,21 +515,35 @@ def test_replay_preserves_sources_when_table_lost_before_cleanup(
     assert _png_contents(root) == original
 
 
-@pytest.mark.parametrize("suffix", ["mp4", "parquet"])
-def test_rejects_extra_live_media(tmp_path: Path, suffix: str) -> None:
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("relative", [
+    "videos/chunk-000/other/preview.mp4",
+    "videos/chunk-000/other/preview.parquet",
+    "data/chunk-000/train.parquet.bak",
+    "videos/preview.mp4",
+])
+def test_rejects_extra_live_media(
+    tmp_path: Path, relative: str, replay: bool
+) -> None:
     root = _saved_root(tmp_path)
-    extra_path = f"videos/chunk-000/other/preview.{suffix}"
-    extra = root / extra_path
+    original = _png_contents(root)
+    extra = root / relative
     with closing(_recorder(root, resume=True)) as recorder:
         extra.parent.mkdir(parents=True, exist_ok=True)
         extra.write_bytes(b"extra")
-        with pytest.raises(ValueError, match=re.escape(extra_path)):
-            recorder.consolidate(run_compute_stats=True)
+        message = "Unexpected dataset media: " + re.escape(str(extra))
+        with pytest.raises(ValueError, match=message):
+            if replay:
+                recorder.encode_replay_episode_and_cleanup(0)
+            else:
+                recorder.consolidate(run_compute_stats=True)
 
     assert extra.read_bytes() == b"extra"
-    assert len(list(root.rglob("*.png"))) == 4
-    assert not (root / FRONT_VIDEO).exists()
-    assert not (root / REAR_VIDEO).exists()
+    assert _png_contents(root) == original
+    if not replay:
+        assert len(original) == 4
+        assert not (root / FRONT_VIDEO).exists()
+        assert not (root / REAR_VIDEO).exists()
 
 
 @pytest.mark.parametrize(
@@ -668,9 +682,7 @@ def test_deferred_saves_do_not_recheck_earlier_media_paths(
         "directory",
     ]
 )
-def test_replay_preserves_pngs_if_media_sync_fails(
-    tmp_path: Path, target: str
-) -> None:
+def test_sync_failure_preserves_pngs(tmp_path: Path, target: str) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
     real_fsync = os.fsync
@@ -710,15 +722,10 @@ from test_resume_camera_frames import _recorder
 with closing(_recorder(Path(sys.argv[2]), resume=True)) as recorder:
     recorder.encode_replay_episode_and_cleanup(0)
 """
-    result = subprocess.run(
-        [sys.executable, "-c", child, str(checkout), root.name],
-        cwd=root.parent,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+    subprocess.run(
+        [sys.executable, "-B", "-c", child, str(checkout), root.name],
+        cwd=root.parent, timeout=30, check=True,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
     assert not list(root.rglob("*.png"))
     assert len(list(root.rglob("*.mp4"))) == 2
 
@@ -925,25 +932,6 @@ def test_replay_rejects_wrong_episode_table(tmp_path: Path) -> None:
     assert _png_contents(root) == original
 
 
-@pytest.mark.parametrize(
-    "relative", ["data/chunk-000/train.parquet.bak", "videos/preview.mp4"]
-)
-def test_replay_rejects_late_extra_media(
-    tmp_path: Path, relative: str
-) -> None:
-    root = _saved_root(tmp_path)
-    original = _png_contents(root)
-    with closing(_recorder(root, resume=True)) as recorder:
-        extra = root / relative
-        extra.parent.mkdir(parents=True, exist_ok=True)
-        extra.write_bytes(b"extra")
-        with pytest.raises(ValueError, match="Unexpected dataset media"):
-            recorder.encode_replay_episode_and_cleanup(0)
-
-    assert _png_contents(root) == original
-    assert extra.read_bytes() == b"extra"
-
-
 def test_replay_allows_in_progress_next_table(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     with closing(_recorder(root, resume=True)) as recorder:
@@ -1070,9 +1058,7 @@ def test_resume_rejects_zero_count_with_episode_entry(tmp_path: Path) -> None:
     assert (root / "meta/episodes.jsonl").is_file()
 
 
-def test_replay_cleanup_blocks_concurrent_metadata_save(
-    tmp_path: Path,
-) -> None:
+def test_cleanup_blocks_concurrent_metadata_save(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     child = """
 from concurrent.futures import ThreadPoolExecutor
@@ -1084,6 +1070,7 @@ import sys
 import threading
 sys.path.insert(0, sys.argv[2])
 from test_resume_camera_frames import _recorder, _record_frames
+from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 root = Path(sys.argv[1])
 deleting = threading.Event()
 save_ready = threading.Event()
@@ -1091,8 +1078,8 @@ writer_entered = threading.Event()
 release = threading.Event()
 real_rmtree = shutil.rmtree
 
-def pause_delete(path):
-    if Path(path).is_relative_to(root / "images"):
+def pause_delete(path: Path) -> None:
+    if path.is_relative_to(root / "images"):
         deleting.set()
         assert release.wait(12)
     real_rmtree(path)
@@ -1100,14 +1087,13 @@ def pause_delete(path):
 with closing(_recorder(root, resume=True)) as recorder:
     real_save = recorder.dataset.save_episode
     real_validate = recorder._validate_media_paths
-    def record_save(*args, **kwargs):
+    def record_save(task: str, encode_videos: bool) -> None:
         writer_entered.set()
-        return real_save(*args, **kwargs)
-    def record_validation(*args, **kwargs):
-        result = real_validate(*args, **kwargs)
+        real_save(task=task, encode_videos=encode_videos)
+    def record_validation(meta: LeRobotDatasetMetadata, count: int) -> None:
+        real_validate(meta, count)
         if deleting.is_set():
             save_ready.set()
-        return result
     with (patch("shutil.rmtree", side_effect=pause_delete),
           patch.object(
               recorder.dataset, "save_episode", side_effect=record_save
@@ -1130,18 +1116,17 @@ with closing(_recorder(root, resume=True)) as recorder:
         assert writer_entered.is_set()
 print("writer waited for cleanup")
 """
+    tests = Path(__file__).parent
     result = subprocess.run(
-        [sys.executable, "-c", child, str(root), str(Path(__file__).parent)],
-        cwd=Path(__file__).resolve().parents[1],
+        [sys.executable, "-B", "-c", child, str(root), str(tests)],
+        cwd=tests.resolve().parent,
         capture_output=True, text=True, timeout=45, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "writer waited for cleanup" in result.stdout
 
 
-def test_replay_rejects_changed_persisted_episode_metadata(
-    tmp_path: Path,
-) -> None:
+def test_replay_rejects_changed_episode_metadata(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
@@ -1253,19 +1238,25 @@ def test_replay_detects_alias_added_after_video_index(tmp_path: Path) -> None:
     assert remaining == original
 
 
-def test_replay_rejects_missing_other_episode_table(tmp_path: Path) -> None:
+@pytest.mark.parametrize("directory", [False, True])
+def test_replay_requires_other_episode_table(
+    tmp_path: Path, directory: bool
+) -> None:
     root = _saved_root(tmp_path, count=2)
-    original = {
-        path: path.read_bytes()
-        for path in (root / "images").rglob("episode_000000/*.png")
-    }
+    original = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
-        (root / "data/chunk-000/episode_000001.parquet").unlink()
-        with pytest.raises(ValueError, match="Missing dataset media"):
+        other = root / "data/chunk-000/episode_000001.parquet"
+        other.unlink()
+        if directory:
+            other.mkdir()
+            for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
+                _write_media(video, 2)
+        error = "not a regular file" if directory else "Missing dataset media"
+        message = f"{error}: {re.escape(str(other))}"
+        with pytest.raises(ValueError, match=message):
             recorder.encode_replay_episode_and_cleanup(0)
 
-    remaining = {path: path.read_bytes() for path in original}
-    assert remaining == original
+    assert _png_contents(root) == original
 
 
 def test_resume_rejects_wrong_total_frames(tmp_path: Path) -> None:
@@ -1420,23 +1411,6 @@ def test_replay_keeps_sources_when_task_mapping_disappears(
         for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
             _write_media(video, 2)
         with pytest.raises(ValueError, match=r"tasks.jsonl"):
-            recorder.encode_replay_episode_and_cleanup(0)
-
-    assert _png_contents(root) == original
-
-
-def test_replay_rejects_directory_in_place_of_other_table(
-    tmp_path: Path
-) -> None:
-    root = _saved_root(tmp_path, count=2)
-    original = _png_contents(root)
-    with closing(_recorder(root, resume=True)) as recorder:
-        other = root / "data/chunk-000/episode_000001.parquet"
-        other.unlink()
-        other.mkdir()
-        for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
-            _write_media(video, 2)
-        with pytest.raises(ValueError, match=r"episode_000001.parquet"):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
@@ -2193,10 +2167,9 @@ def test_repair_preserves_occupied_temporary_path(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
     existing = root / "meta/.replay_sources.jsonl.collision.tmp"
     existing.write_bytes(b"keep")
+    collision = Mock(hex="collision")
     with (
-        patch(
-            "simscale.utils.replay.uuid4", return_value=Mock(hex="collision")
-        ),
+        patch("simscale.utils.replay.uuid4", return_value=collision),
         pytest.raises(FileExistsError),
     ):
         _validate_saved_replay(root)
@@ -2207,8 +2180,7 @@ def test_manifest_rejects_linked_parent(tmp_path: Path) -> None:
     directory = tmp_path / "linked"
     directory.symlink_to(tmp_path)
     manifest = directory / "replay_sources.jsonl"
-    env = Mock()
-    env.lerobot_recorder.episode_count = 0
+    env = Mock(lerobot_recorder=Mock(episode_count=0))
     with pytest.raises(ValueError, match="manifest is linked"):
         replay_state_batches(
             env, Mock(), Mock(), [], [], [], Mock(), manifest_path=manifest
@@ -2217,7 +2189,8 @@ def test_manifest_rejects_linked_parent(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("state", ["complete", "no_row", "no_newline"])
-def test_resume_preserves_manifest(tmp_path: Path, state: str) -> None:
+@pytest.mark.parametrize("mode", [0o400, 0o600, 0o660])
+def test_resume_manifest(tmp_path: Path, state: str, mode: int) -> None:
     root = _saved_root(tmp_path)
     manifest = root / "meta/replay_sources.jsonl"
     row = json.dumps({
@@ -2227,13 +2200,12 @@ def test_resume_preserves_manifest(tmp_path: Path, state: str) -> None:
     })
     contents = {"complete": row + "\n", "no_row": "", "no_newline": row}
     manifest.write_text(contents[state])
-    manifest.chmod(0o660 if state == "no_newline" else 0o600)
+    manifest.chmod(mode)
     before = manifest.stat()
-
     _validate_saved_replay(root)
-
     env = Mock(num_envs=2, lerobot_recorder=Mock(episode_count=1))
-    with patch("os.open", side_effect=PermissionError):
+    deny = Mock(side_effect=PermissionError)
+    with patch("os.open", deny), patch.object(Path, "open", deny):
         assert replay_state_batches(
             env, Mock(), Mock(), [], [], [], Mock(), manifest_path=manifest
         ) == 0
@@ -2242,3 +2214,29 @@ def test_resume_preserves_manifest(tmp_path: Path, state: str) -> None:
     assert manifest.stat().st_mode == before.st_mode
     assert manifest.read_bytes().endswith(b"\n")
     assert json.loads(manifest.read_text())["source_episode_id"] == 0
+
+
+def test_replay_writes_then_appends_manifest(tmp_path: Path) -> None:
+    manifest = tmp_path / "replay_sources.jsonl"
+    manifest.write_text("stale\n")
+    env = Mock(num_envs=2, device="cpu")
+    env.observation_manager.compute.return_value = {"policy": {}}
+    recorder = env.lerobot_recorder
+    recorder._discard_first_n_frames = recorder._discard_last_n_frames = 0
+    source = Mock()
+    episode = source.load_episode.return_value
+    episode.data = {"actions": torch.zeros(1, 14)}
+    episode.get_action.return_value = episode.data["actions"][0]
+    episode.get_initial_state.return_value = {}
+    names = ["demo_0", "demo_1"]
+    for count, index in enumerate([1, 0]):
+        recorder.episode_count = count
+        assert replay_state_batches(
+            env, Mock(), source, names, [index], [], Mock(),
+            manifest_path=manifest,
+        ) == 1
+
+    rows = [json.loads(line) for line in manifest.read_text().splitlines()]
+    assert [row["episode_index"] for row in rows] == [0, 1]
+    assert [row["source_episode_id"] for row in rows] == [1, 0]
+    assert [row["source_episode_name"] for row in rows] == names[::-1]
