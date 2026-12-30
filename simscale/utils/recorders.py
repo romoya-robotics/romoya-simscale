@@ -800,6 +800,12 @@ class LeRobotRecorderManager:
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
 
+        for key, feature in features.items():
+            if feature["dtype"] == "video":
+                height, width = feature["shape"][:2]
+                if width <= 0 or height <= 0 or width % 2 or height % 2:
+                    raise ValueError(f"{key} video size {width}x{height} requires positive, even dimensions")
+
         self.features = features
 
         existing_episode_count = None
