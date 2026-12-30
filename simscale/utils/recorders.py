@@ -1374,32 +1374,29 @@ class LeRobotRecorderManager:
         if env_ids is not None:
             slots = list(env_ids)
         previous_buffer = self.dataset.episode_buffer
-        try:
-            for env_id in slots:
+        for env_id in slots:
+            buffer = buffers[env_id] if buffers else previous_buffer
+            initial_size = buffer["size"]
+            frames = self._episode_frames.get(env_id, [])
+            try:
                 if buffers:
                     self.dataset.episode_buffer = buffers[env_id]
                 elif env_id != 0:
                     raise ValueError("Reserve batched replay slots before flushing")
-                frames = self._episode_frames.get(env_id, [])
                 count = max(0, len(frames) - self._discard_last_n_frames)
-                buffer = self.dataset.episode_buffer
-                initial_size = buffer["size"]
-                try:
-                    for index in range(count):
-                        writer = getattr(self.dataset, "image_writer", None)
-                        if writer is not None:
-                            try:
-                                full = writer.queue.qsize() >= max_pending_images
-                            except (AttributeError, NotImplementedError):
-                                full = True
-                            if full:
-                                self.dataset._wait_image_writer()
-                        self._add_checked_frame(frames[index])
-                finally:
-                    del frames[:buffer["size"] - initial_size]
-        finally:
-            if buffers:
+                for index in range(count):
+                    writer = getattr(self.dataset, "image_writer", None)
+                    if writer is not None:
+                        try:
+                            full = writer.queue.qsize() >= max_pending_images
+                        except (AttributeError, NotImplementedError):
+                            full = True
+                        if full:
+                            self.dataset._wait_image_writer()
+                    self._add_checked_frame(frames[index])
+            finally:
                 self.dataset.episode_buffer = previous_buffer
+                del frames[:buffer["size"] - initial_size]
         # Bound both the recorder buffer and the asynchronous PNG writer queue.
         # Bound the writer queue even when its size is unavailable.
         should_wait = wait_for_images
