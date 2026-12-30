@@ -3,6 +3,7 @@ import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
+from importlib import import_module
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
@@ -160,6 +161,87 @@ def test_resume_requires_complete_source_for_rebuild(
             assert path.read_bytes() == encoded[root / source.with_suffix("")]
     else:
         assert {p: p.read_bytes() for p in videos if p.exists()} == encoded
+
+
+def _shift_timestamps(path: Path) -> None:
+    parquet = import_module("pyarrow.parquet")
+    table = parquet.read_table(path)
+    times = table["timestamp"]
+    shifted = import_module("pyarrow.compute").add(times, 1).cast(times.type)
+    column = table.column_names.index("timestamp")
+    parquet.write_table(table.set_column(column, "timestamp", shifted), path)
+
+
+@pytest.mark.parametrize("damage", ["swap", "shift", "link"])
+def test_consolidation_keeps_unverified_sources(
+    tmp_path: Path, damage: str,
+) -> None:
+    root = _saved_root(tmp_path, 2)
+    first, second = sorted(root.rglob("*.parquet"))
+    if damage == "swap":
+        original = first.read_bytes()
+        first.write_bytes(second.read_bytes())
+        second.write_bytes(original)
+    elif damage == "shift":
+        _shift_timestamps(second)
+    images = _png_contents(root)
+    reasons = {
+        "swap": "episode_index",
+        "shift": "timestamp",
+        "link": "shares a file",
+    }
+    with (
+        pytest.raises(ValueError, match=reasons[damage]),
+        closing(_recorder(root, resume=True)) as recorder,
+    ):
+        if damage == "link":
+            front, rear = root / FRONT_VIDEO, root / REAR_VIDEO
+            _write_media(front, 2)
+            rear.parent.mkdir(parents=True, exist_ok=True)
+            rear.hardlink_to(front)
+        recorder.consolidate(run_compute_stats=True)
+    assert _png_contents(root) == images
+
+
+@pytest.mark.parametrize("case", ["timestamp", "shared", "backup", "short"])
+def test_streamed_replay_cleanup(tmp_path: Path, case: str) -> None:
+    root = tmp_path / "recording"
+    backup = tmp_path / "backup.mp4"
+    front, rear = root / FRONT_VIDEO, root / REAR_VIDEO
+    originals: dict[Path, bytes] = {}
+
+    def encode(index: int) -> dict[str, str]:
+        assert index == 0
+        originals.update(_png_contents(root))
+        _write_media(front, 2)
+        if case == "shared":
+            rear.parent.mkdir(parents=True, exist_ok=True)
+            rear.hardlink_to(front)
+        else:
+            _write_media(rear, 1 if case == "short" else 2)
+        if case == "timestamp":
+            _shift_timestamps(next(root.rglob("*.parquet")))
+        if case == "backup":
+            backup.hardlink_to(front)
+        return {"observation.images.rgb1": str(front), REAR_KEY: str(rear)}
+
+    reasons = {"timestamp": "timestamp", "shared": "shares a file"}
+    recorder = _recorder(root, resume=False)
+    with (
+        patch.object(recorder.dataset, "encode_episode_videos", encode),
+        pytest.raises(ValueError, match=reasons[case])
+        if case in reasons else nullcontext(),
+        pytest.raises(RuntimeError, match="1/2 frames")
+        if case == "short" else nullcontext(),
+        closing(recorder),
+    ):
+        _record_frames(recorder)
+        assert recorder.save_streamed_replay_episode()
+    if case == "backup":
+        assert backup.samefile(front) and not rear.samefile(front)
+        assert not list(root.rglob("*.png"))
+    else:
+        assert _png_contents(root) == originals
 
 
 def test_resume_names_missing_episode_table(tmp_path: Path) -> None:
