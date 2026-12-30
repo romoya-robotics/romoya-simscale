@@ -449,6 +449,57 @@ def test_video_tool_context_restores_path_after_concurrent_calls(
     assert os.environ["PATH"] == original_path
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_preserve_replaced_folder(tmp_path: Path, replay: bool) -> None:
+    root = _saved_root(tmp_path)
+    images = root / REAR_IMAGES
+    with closing(_recorder(root, resume=True)) as rec:
+        encode = _bind_video_encoder(rec.dataset)
+
+        def swap(index: int) -> object:
+            result = encode(index)
+            if not (tmp_path / "original").exists():
+                images.rename(tmp_path / "original")
+                images.mkdir()
+            return result
+
+        with (
+            patch.object(rec.dataset, "encode_episode_videos", swap),
+            pytest.raises(ValueError, match="image directory changed"),
+        ):
+            if replay:
+                rec.encode_replay_episode_and_cleanup(0)
+            else:
+                rec.consolidate()
+    assert images.is_dir()
+    assert len(_png_contents(tmp_path)) == 4
+
+
+@pytest.mark.parametrize("failure", ["flush", "late_change"])
+def test_stats_failure_keeps_pngs(tmp_path: Path, failure: str) -> None:
+    root = _saved_root(tmp_path, 2)
+    original = _png_contents(root)
+    stats = root / "meta/stats.json"
+    real_fsync = os.fsync
+
+    def fail_flush(descriptor: int) -> None:
+        path = Path(f"/proc/self/fd/{descriptor}").readlink()
+        if failure == "flush" and path == stats:
+            raise OSError("stats flush failed")
+        real_fsync(descriptor)
+        if failure == "late_change" and path == stats.parent:
+            stats.write_text("{}")
+
+    error = OSError if failure == "flush" else ValueError
+    with (
+        closing(_recorder(root, resume=True)) as recorder,
+        patch("os.fsync", side_effect=fail_flush),
+        pytest.raises(error, match="stats"),
+    ):
+        recorder.consolidate(run_compute_stats=True)
+    assert _png_contents(root) == original
+
+
 def test_consolidation_checks_all_tables_before_cleanup(
     tmp_path: Path,
 ) -> None:
