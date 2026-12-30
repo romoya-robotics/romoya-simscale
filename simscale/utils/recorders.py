@@ -804,7 +804,10 @@ class LeRobotRecorderManager:
 
         for key, feature in features.items():
             if feature["dtype"] == "video":
-                height, width = feature["shape"][:2]
+                shape = feature.get("shape")
+                if not isinstance(shape, (list, tuple)) or len(shape) != 3 or shape[2] != 3:
+                    raise ValueError(f"{key} video shape must be (height, width, 3), got {shape!r}")
+                height, width, _ = shape
                 if width <= 0 or height <= 0 or width % 2 or height % 2:
                     raise ValueError(f"{key} video size {width}x{height} requires positive, even dimensions")
 
@@ -955,8 +958,7 @@ class LeRobotRecorderManager:
                 self._validated_media_paths.update(additions)
                 self._validated_media_owners.update(owners)
             else:
-                self._validated_media_paths = additions
-                self._validated_media_owners = owners
+                self._validated_media_paths, self._validated_media_owners = additions, owners
             self._validated_media_count = max(start, episode_count)
             self._media_path_signature = signature
 
@@ -1393,8 +1395,7 @@ class LeRobotRecorderManager:
                                 self.dataset._wait_image_writer()
                         self._add_checked_frame(frames[index])
                 finally:
-                    accepted = buffer["size"] - initial_size
-                    del frames[:accepted]
+                    del frames[:buffer["size"] - initial_size]
         finally:
             if buffers:
                 self.dataset.episode_buffer = previous_buffer
@@ -1634,9 +1635,8 @@ class LeRobotRecorderManager:
                 with np.errstate(over="ignore"):
                     values = np.asarray(frame[key], dtype=self.features[key]["dtype"])
                 if not np.isfinite(values).all():
-                    raise ValueError(
-                        f"Nonfinite value in {key} for episode {buffer['episode_index']} frame {buffer['size']}"
-                    )
+                    location = f"episode {buffer['episode_index']} frame {buffer['size']}"
+                    raise ValueError(f"Nonfinite value in {key} for {location}")
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
@@ -1653,12 +1653,11 @@ class LeRobotRecorderManager:
             if len(paths) != buffer["size"]:
                 raise ValueError(f"Camera {key} has {len(paths)} frames, expected {buffer['size']}")
         check = partial(self._check_camera_sequence, buffer["episode_index"], expected_frames=buffer["size"])
-        if len(keys) < 2:
-            for key in keys:
-                check(key)
-            return
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(check, keys))
+        if len(keys) == 1:
+            check(keys[0])
+        elif keys:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(check, keys))
 
     def _check_new_video_targets(self, episode_index: int) -> None:
         root = self.root.resolve()
@@ -1689,8 +1688,8 @@ class LeRobotRecorderManager:
                         self.dataset._wait_image_writer()
             self.dataset._wait_image_writer()
             self._check_camera_images()
-            episode_index = int(self.dataset.episode_buffer["episode_index"])
-            self._save_checked_episode(episode_index, encode_videos=encode_videos)
+            episode_index = self.dataset.episode_buffer["episode_index"]
+            self._save_checked_episode(int(episode_index), encode_videos=encode_videos)
             print(f"[LeRobotRecorder] Saved episode {episode_index} ({len(frames)} frames)")
         except BaseException as error:
             self._save_error = error

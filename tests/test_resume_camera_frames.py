@@ -145,9 +145,8 @@ def test_deferred_saves_do_not_recheck_earlier_media_paths(
         meta = recorder.dataset.meta
         data = Mock(wraps=meta.get_data_file_path)
         video = Mock(wraps=meta.get_video_file_path)
-        with patch.multiple(
-            meta, get_data_file_path=data, get_video_file_path=video
-        ):
+        paths = {"get_data_file_path": data, "get_video_file_path": video}
+        with patch.multiple(meta, **paths):
             for _ in range(10):
                 _record_frames(recorder)
                 assert recorder.save_episode()
