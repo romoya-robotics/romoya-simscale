@@ -437,7 +437,9 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
         raise ValueError("Existing replay has more episodes than the requested source selection")
     manifest = root / "meta/replay_sources.jsonl"
     _require_private_manifest(manifest)
-    rows = [json.loads(line) for line in manifest.read_text().splitlines()] if manifest.exists() else []
+    contents = manifest.read_bytes() if manifest.exists() else b""
+    rows = [json.loads(line.decode("utf-8")) for line in contents.splitlines()]
+    needs_repair = len(rows) < count or not contents.endswith(b"\n")
     if len(rows) not in (count, max(0, count - 1)):
         raise ValueError("Replay source manifest does not match the committed episode prefix")
     info = json.loads((root / "meta/info.json").read_text())
@@ -472,13 +474,17 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
             rows.append(dict(episode_index=output_id, source_episode_id=source_id,
                              source_episode_name=names[source_id], rendered_frames=length,
                              retained_frames=len(expected), recovered_after_save=True))
-    if rows:
+    if rows and needs_repair:
         temporary = manifest.with_name(f".{manifest.name}.{uuid4().hex}.tmp")
-        stream = temporary.open("x", encoding="utf-8")
+        mode = stat.S_IMODE(manifest.stat().st_mode) if manifest.exists() else None
+        stream = open(temporary, "x", encoding="utf-8",
+                      opener=lambda name, flags: os.open(name, flags, 0o600 if mode is not None else 0o666))
         try:
             with stream:
                 stream.write("".join(json.dumps(row) + "\n" for row in rows))
                 stream.flush()
+                if mode is not None:
+                    os.fchmod(stream.fileno(), mode)
                 os.fsync(stream.fileno())
             temporary.replace(manifest)
             parent = os.open(manifest.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
