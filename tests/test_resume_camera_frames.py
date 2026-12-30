@@ -61,6 +61,9 @@ def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
                 "right_arm_joint_pos": row[:, 7:],
             }, row)
 
+        denied = patch.object(Path, "mkdir", side_effect=PermissionError)
+        with denied, pytest.raises(PermissionError):
+            recorder.save_streamed_replay_episode()
         blocked = root / REAR_IMAGES / "frame_000001.png"
         blocked.parent.mkdir(parents=True)
         blocked.write_bytes(b"occupied")
@@ -160,8 +163,8 @@ def test_inline_save_uses_configured_ffmpeg(
         assert (root / REAR_VIDEO).is_file()
 
 
-@pytest.mark.parametrize("width,height", [(45, 34), (46, 33)])
-def test_odd_video_size(tmp_path: Path, width: int, height: int) -> None:
+@pytest.mark.parametrize("width,height", [(45, 34), (46, 33), (0, 2), (2, 0)])
+def test_invalid_video_size(tmp_path: Path, width: int, height: int) -> None:
     root = tmp_path / "recording"
     with pytest.raises(ValueError, match=f"{width}x{height}"):
         Recorder("local/test", str(root), base_width=width,
@@ -189,6 +192,11 @@ def test_video_tool_context_restores_path_after_concurrent_calls(
         with working_video_tools_on_path():
             worker = pool.submit(encode)
             assert entered.wait(5)
+        finder = "simscale.utils.video_tools.find_working_video_tools"
+        other = patch(finder, return_value=tool_dir / "other")
+        conflict = pytest.raises(RuntimeError, match="other")
+        with other, conflict, working_video_tools_on_path():
+            pytest.fail("conflicting tool directory accepted")
         release.set()
         worker.result(timeout=5)
 

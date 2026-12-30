@@ -913,10 +913,7 @@ class LeRobotRecorderManager:
         for key in video_keys:
             if not isinstance(key, str) or key in ("", ".", "..") or Path(key).name != key:
                 raise ValueError(f"Unsafe camera key: {key!r}")
-        signature = (
-            root, meta.data_path, meta.video_path,
-            video_keys, meta.chunks_size,
-        )
+        signature = (root, meta.data_path, meta.video_path, video_keys, meta.chunks_size)
         reserved = (root / "images", root / ".resume_quarantine", root / "meta")
         with self._media_paths_lock:
             same_metadata = signature == self._media_path_signature
@@ -928,7 +925,7 @@ class LeRobotRecorderManager:
                 media = [("data_path", None, meta.get_data_file_path(index))]
                 media.extend(
                     ("video_path", key, meta.get_video_file_path(index, key))
-                    for key in meta.video_keys
+                    for key in video_keys
                 )
                 for kind, camera, relative in media:
                     owner = f"{kind} for episode {index}"
