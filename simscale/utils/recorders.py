@@ -10,6 +10,7 @@ import h5py
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from functools import partial
+from itertools import zip_longest
 from pathlib import Path
 from threading import Lock
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -19,6 +20,8 @@ from typing import TYPE_CHECKING, BinaryIO, Mapping, Sequence
 import numpy as np
 import torch
 import cv2
+from lerobot.common.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+from lerobot.common.datasets.video_utils import encode_video_frames
 
 from isaaclab.utils import configclass
 from isaaclab.utils.datasets import HDF5DatasetFileHandler, EpisodeData
@@ -34,7 +37,6 @@ from simscale.utils.frame_buffer import DiskFrameBuffer
 
 if TYPE_CHECKING:
     import pyarrow as pa
-    from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 
 
 class StreamWriteMode(enum.Enum):
@@ -697,10 +699,21 @@ _MEDIA_SUFFIXES = (".mp4", ".parquet")
 
 def _check_camera_key(key: str) -> None:
     if (
-        not isinstance(key, str) or key in ("", ".", "..")
+        not isinstance(key, str) or key in ("", ".", "..") or "::" in key
         or Path(key).name != key or key.endswith(_CLEANUP_SUFFIXES + _MEDIA_SUFFIXES)
     ):
         raise ValueError(f"Unsafe camera key: {key!r}")
+
+
+def _check_camera_shape(key: str, dtype: str, shape: object) -> None:
+    if (not isinstance(shape, (list, tuple)) or len(shape) != 3
+            or any(type(size) is not int for size in shape) or shape[2] != 3):
+        raise ValueError(f"{key} {dtype} shape must be (height, width, 3) with integer dimensions, got {shape!r}")
+    height, width, _ = shape
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{key} {dtype} size {width}x{height} requires positive dimensions")
+    if dtype == "video" and (width % 2 or height % 2):
+        raise ValueError(f"{key} video size {width}x{height} requires even dimensions")
 
 
 def _video_link_state(saved: os.stat_result) -> tuple[int, int, int, int]:
@@ -709,6 +722,21 @@ def _video_link_state(saved: os.stat_result) -> tuple[int, int, int, int]:
 
 class _InvalidCameraVideo(RuntimeError):
     pass
+
+
+class RecordingDataset(LeRobotDataset):
+    def encode_episode_videos(self, episode_index: int) -> dict[str, str]:
+        """Escape literal percent signs before LeRobot appends FFmpeg's frame_%06d.png pattern."""
+        paths: dict[str, str] = {}
+        for key in self.meta.video_keys:
+            video = self.root / self.meta.get_video_file_path(episode_index, key)
+            paths[key] = str(video)
+            if video.is_file():
+                continue
+            folder = self._get_image_file_path(episode_index, key, 0).parent
+            escaped = Path(str(folder).replace("%", "%%"))
+            encode_video_frames(escaped, video, self.fps, vcodec="libx264", overwrite=True)
+        return paths
 
 
 class LeRobotRecorderManager:
@@ -775,13 +803,14 @@ class LeRobotRecorderManager:
             discard_first_n_frames=discard_first_n_frames,
             discard_last_n_frames=discard_last_n_frames,
         )
-        from lerobot.common.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
-
         self._base_width = base_width
         self._base_height = base_height
         self._robot_spec = robot_spec or get_robot("yam")
         self.repo_id = repo_id
-        self.root = Path(root)
+        self.root = Path(root).absolute()
+        for folder in (self.root, self.root.resolve()):
+            if any(marker in str(folder) for marker in ("::", "*", "?", "[")):
+                raise ValueError(f"Ambiguous recording root for Datasets: {folder}")
         self.fps = fps
         self.task_name = task_name
         self.use_videos = use_videos
@@ -828,10 +857,7 @@ class LeRobotRecorderManager:
         for key, feature in features.items():
             if feature["dtype"] in ("image", "video"):
                 _check_camera_key(key)
-            if feature["dtype"] == "video":
-                height, width = feature["shape"][:2]
-                if width <= 0 or height <= 0 or width % 2 or height % 2:
-                    raise ValueError(f"{key} video size {width}x{height} requires positive, even dimensions")
+                _check_camera_shape(key, feature["dtype"], feature.get("shape"))
 
         self.features = features
 
@@ -867,8 +893,9 @@ class LeRobotRecorderManager:
                 raise ValueError(
                     f"Cannot resume LeRobot dataset without meta/info.json: {self.root}"
                 )
+            load_id = "local/dataset" if repo_id.startswith("local/") else repo_id
             try:
-                meta = LeRobotDatasetMetadata(repo_id, self.root, local_files_only=True)
+                meta = LeRobotDatasetMetadata(load_id, self.root, local_files_only=True)
             except (AttributeError, KeyError, TypeError, ValueError) as exc:
                 from lerobot.common.datasets.utils import load_episodes, load_info, load_stats, load_tasks
 
@@ -883,12 +910,13 @@ class LeRobotRecorderManager:
                 raise ValueError(f"Invalid dataset metadata in {self.root}: {exc}") from exc
             self._prepare_episode_media(meta)
             print(f"[LeRobotRecorder] Loading existing dataset at {self.root}")
-            self.dataset = LeRobotDataset(
-                repo_id=repo_id,
+            self.dataset = RecordingDataset(
+                repo_id=load_id,
                 root=str(self.root),
                 download_videos=False,
                 local_files_only=True,
             )
+            self.dataset.repo_id = self.dataset.meta.repo_id = repo_id
             self._validate_resume_compatibility(features, robot_type)
             self._quarantine_interrupted_videos()
             self._episode_count = self.dataset.meta.total_episodes
@@ -905,7 +933,7 @@ class LeRobotRecorderManager:
             )
         else:
             print(f"[LeRobotRecorder] Creating LeRobotDataset at {self.root}")
-            self.dataset = LeRobotDataset.create(
+            self.dataset = RecordingDataset.create(
                 repo_id=repo_id,
                 fps=fps,
                 root=str(self.root),
@@ -947,8 +975,9 @@ class LeRobotRecorderManager:
             if not isinstance(shape, list) or not all(type(size) is int and size > 0 for size in shape):
                 raise ValueError(f"{path} feature {key!r} has invalid shape: {shape!r}")
             dtype = feature["dtype"]
-            dimensions = 3 if dtype in ("image", "video") else 1
-            if len(shape) != dimensions:
+            if dtype in ("image", "video"):
+                _check_camera_shape(f"{path} feature {key!r}", dtype, shape)
+            elif len(shape) != 1:
                 raise ValueError(f"{path} feature {key!r} has dtype={dtype!r} with shape={shape!r}")
 
     def _validate_resume_compatibility(self, features: dict, robot_type: str) -> None:
@@ -1031,6 +1060,8 @@ class LeRobotRecorderManager:
                         raise ValueError(f"{owner} is inside a reserved folder: {path}")
                     if path.resolve() != path:
                         raise ValueError(f"{owner} goes through a symlink: {path}")
+                    if kind == "data_path" and "::" in str(relative):
+                        raise ValueError(f"{owner} contains a Datasets path separator: {relative}")
                     if kind == "data_path" and relative.parent.parent != Path("data"):
                         raise ValueError(f"{owner} must match data/*/*.parquet: {path}")
                     if kind == "data_path" and index:
@@ -1049,8 +1080,7 @@ class LeRobotRecorderManager:
                 self._validated_media_paths.update(additions)
                 self._validated_media_owners.update(owners)
             else:
-                self._validated_media_paths = additions
-                self._validated_media_owners = owners
+                self._validated_media_paths, self._validated_media_owners = additions, owners
             self._validated_media_count = max(start, episode_count)
             self._media_path_signature = signature
 
@@ -1079,6 +1109,10 @@ class LeRobotRecorderManager:
         reported = meta.info.get("total_frames")
         if type(reported) is not int or reported != total_frames:
             raise ValueError(f"meta/info.json has total_frames={reported!r}, expected {total_frames}")
+        total_videos = len(meta.video_keys) * meta.total_episodes
+        reported = meta.info["total_videos"]
+        if reported != total_videos:
+            raise ValueError(f"meta/info.json has total_videos={reported!r}, expected {total_videos}")
         self._validate_media_paths(meta, meta.total_episodes + 1)
         self._check_cleanup_markers(self.root / "images", self.root / ".resume_quarantine")
         for index, episode in enumerate(meta.episodes):
@@ -1092,17 +1126,22 @@ class LeRobotRecorderManager:
                 rows = "row" if footer.num_rows == 1 else "rows"
                 raise ValueError(f"{table} has {footer.num_rows} {rows}, expected {episode['length']}")
             self._check_table_schema(meta, table, schema)
+            self._check_embedded_images(meta, index)
         if meta.data_path != DEFAULT_PARQUET_PATH:
             folder = str(self.root.resolve() / "data")
             try:
                 patterns = get_data_patterns(folder).get("train", [])
             except EmptyDatasetError as exc:
                 raise ValueError(f"No visible tables for data_path={meta.data_path!r}") from exc
-            training = set(DataFilesList.from_patterns(patterns, base_path=folder))
-            for index in range(meta.total_episodes):
-                table = self._validated_media_owners[f"data_path for episode {index}"]
-                if str(table) not in training:
-                    raise ValueError(f"Table is outside LeRobot's train split: {table}")
+            training = DataFilesList.from_patterns(patterns, base_path=folder)
+            committed = dict.fromkeys(
+                str(self._validated_media_owners[f"data_path for episode {index}"])
+                for index in range(meta.total_episodes)
+            )
+            loaded = (path for path in training if path in committed)
+            for expected, actual in zip_longest(committed, loaded):
+                if expected != actual:
+                    raise ValueError(f"LeRobot train split expected {expected}, got {actual}")
         self._quarantine_orphaned_episode_artifacts(meta)
         self._check_live_media(meta)
 
@@ -1190,8 +1229,9 @@ class LeRobotRecorderManager:
         expected = get_hf_features_from_features(meta.features).arrow_schema
         for column in expected:
             index = schema.get_field_index(column.name)
-            if index < 0 or schema.field(index).type != column.type:
-                raise ValueError(f"Invalid schema in {path}: expected column {column.name} of type {column.type}")
+            actual = schema.field(index).type if index >= 0 else "missing or duplicated"
+            if actual != column.type:
+                raise ValueError(f"Invalid schema in {path}: got {actual}, expected column {column.name} of type {column.type}")
         if len(schema) != len(expected):
             raise ValueError(f"Unexpected columns in {path}: {set(schema.names) - set(expected.names)}")
 
@@ -1204,15 +1244,6 @@ class LeRobotRecorderManager:
         return path
 
     def _quarantine_interrupted_videos(self) -> None:
-        """Move invalid MP4s aside when their complete PNG source still exists.
-
-        LeRobot skips an existing video during consolidation. Without this check,
-        an MP4 left half-written by a killed ffmpeg process would therefore be
-        mistaken for a completed camera stream on resume.
-        """
-        if not self.dataset.meta.video_keys:
-            return
-
         interrupted: list[tuple[Path, str]] = []
         for episode_index, episode in enumerate(self.dataset.meta.episodes):
             expected_frames = episode["length"]
@@ -1631,8 +1662,7 @@ class LeRobotRecorderManager:
                                 self.dataset._wait_image_writer()
                         self._add_checked_frame(frames[index])
                 finally:
-                    accepted = buffer["size"] - initial_size
-                    del frames[:accepted]
+                    del frames[:buffer["size"] - initial_size]
         finally:
             if buffers:
                 self.dataset.episode_buffer = previous_buffer
@@ -1709,7 +1739,6 @@ class LeRobotRecorderManager:
         image_dir = self.dataset._get_image_file_path(episode_index, key, 0).parent
         self._require_unlinked_path(image_dir)
         image_count = sum(1 for _ in image_dir.glob("frame_*.png"))
-        header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
         for frame_index in range(expected_frames):
             path = self.dataset._get_image_file_path(episode_index, key, frame_index)
             if path.is_symlink():
@@ -1717,23 +1746,29 @@ class LeRobotRecorderManager:
             try:
                 with _open_regular_file(path) as image:
                     data = image.read()
-                if len(data) < 26 or not data.startswith(header):
-                    raise OSError(f"Invalid PNG header in {path}: {data[:26]!r}")
-                w, h, depth, color = struct.unpack_from(">IIBB", data, len(header))
-                if (w, h, depth, color) != (width, height, 8, 2):
-                    raise OSError(f"{path} is {w}x{h}, {depth}-bit color type {color}. Expected {width}x{height} 8-bit RGB")
-                if not data.endswith(b"\0\0\0\0IEND\xae\x42\x60\x82"):
-                    raise OSError(f"Incomplete camera image: {path}")
-                frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
             except FileNotFoundError as exc:
                 raise OSError(f"Missing {path}, PNGs {image_count}/{expected_frames}") from exc
-            except cv2.error as exc:
-                raise OSError(f"Cannot decode camera image {path}: {exc}") from exc
-            if frame is None or frame.dtype != np.uint8 or frame.shape != (height, width, 3):
-                actual = "no pixels" if frame is None else f"{frame.shape} {frame.dtype}"
-                raise OSError(f"Cannot decode {path} as a {width}x{height} 8-bit RGB image. Got {actual}")
+            self._check_camera_png(data, path, height, width)
         if image_count != expected_frames:
             raise OSError(f"{image_dir} has PNGs {image_count}/{expected_frames}")
+
+    @staticmethod
+    def _check_camera_png(data: bytes, path: Path, height: int, width: int) -> None:
+        header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+        if len(data) < 26 or not data.startswith(header):
+            raise OSError(f"Invalid PNG header in {path}: {data[:26]!r}")
+        w, h, depth, color = struct.unpack_from(">IIBB", data, len(header))
+        if (w, h, depth, color) != (width, height, 8, 2):
+            raise OSError(f"{path} is {w}x{h}, {depth}-bit color type {color}. Expected {width}x{height} 8-bit RGB")
+        if not data.endswith(b"\0\0\0\0IEND\xae\x42\x60\x82"):
+            raise OSError(f"Incomplete camera image: {path}")
+        try:
+            frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+        except cv2.error as exc:
+            raise OSError(f"Cannot decode camera image {path}: {exc}") from exc
+        if frame is None or frame.dtype != np.uint8 or frame.shape != (height, width, 3):
+            actual = "no pixels" if frame is None else f"{frame.shape} {frame.dtype}"
+            raise OSError(f"Cannot decode {path} as a {width}x{height} 8-bit RGB image. Got {actual}")
 
     def _check_camera_video(self, path: Path, key: str, expected_frames: int) -> np.ndarray:
         import av
@@ -1795,6 +1830,51 @@ class LeRobotRecorderManager:
             timestamps_s[key] = self._check_camera_video(video, key, expected_rows)
         self._check_episode_rows(episode_index, timestamps_s)
 
+    def _check_embedded_images(self, meta: LeRobotDatasetMetadata, episode_index: int) -> None:
+        image_keys = meta.image_keys
+        if not image_keys:
+            return
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from lerobot.common.datasets.utils import DEFAULT_IMAGE_PATH
+
+        path = self._require_episode_table(meta, episode_index)
+        self._require_unlinked_path(path)
+        rows = 0
+        try:
+            with _open_regular_file(path) as source, pq.ParquetFile(source) as table:
+                for batch in table.iter_batches(columns=image_keys, batch_size=16):
+                    for key in image_keys:
+                        height, width = meta.features[key]["shape"][:2]
+                        for frame, image in enumerate(batch.column(key), rows):
+                            png = self.root / DEFAULT_IMAGE_PATH.format(
+                                episode_index=episode_index, image_key=key, frame_index=frame,
+                            )
+                            data = image["bytes"].as_py() if image.is_valid else None
+                            if not data:
+                                raise ValueError(f"Missing embedded image bytes for {png}")
+                            self._check_camera_png(data, png, height, width)
+                            try:
+                                with _open_regular_file(png) as source_png:
+                                    if source_png.read() != data:
+                                        raise ValueError(f"Embedded image differs from {png}")
+                            except FileNotFoundError:
+                                continue
+                    rows += batch.num_rows
+        except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+            raise ValueError(f"Cannot read embedded images from {path}: {exc}") from exc
+
+    @staticmethod
+    def _check_rows(
+        detail: str, start: int, actual: np.ndarray, expected: int | float | np.ndarray, matches: np.ndarray,
+    ) -> None:
+        if matches.all():
+            return
+        first = int(matches.argmin())
+        target = expected[first] if isinstance(expected, np.ndarray) else expected
+        raise ValueError(f"row {start + first}: {actual[first]}, expected {target}. {detail}")
+
     def _check_episode_rows(self, episode_index: int, timestamps_s: dict[str, np.ndarray]) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -1806,39 +1886,43 @@ class LeRobotRecorderManager:
         rows = 0
         previous_s = np.empty(0, dtype=np.float32)
         tolerance_s = self.dataset.tolerance_s
-        image_keys = meta.image_keys
-        columns = ["episode_index", "frame_index", "timestamp", *image_keys]
+        columns = ["episode_index", "frame_index", "timestamp"]
         try:
             with _open_regular_file(path) as source, pq.ParquetFile(source) as table:
                 self._check_table_schema(meta, path, table.schema_arrow)
-                batches = table.iter_batches(columns=columns, batch_size=16 if image_keys else 65536)
-                for batch in batches:
+                for batch in table.iter_batches(columns=columns):
                     frames = np.arange(rows, rows + batch.num_rows)
-                    if not np.all(batch.column("episode_index").to_numpy() == episode_index):
-                        raise ValueError(f"Wrong episode_index for episode {episode_index}")
-                    if not np.array_equal(batch.column("frame_index").to_numpy(), frames):
-                        raise ValueError(f"Wrong frame_index for episode {episode_index}")
+                    episodes = batch.column("episode_index").to_numpy()
+                    self._check_rows(
+                        f"Wrong episode_index for episode {episode_index}",
+                        rows, episodes, episode_index, episodes == episode_index,
+                    )
+                    indices = batch.column("frame_index").to_numpy()
+                    self._check_rows(
+                        f"Wrong frame_index for episode {episode_index}",
+                        rows, indices, frames, indices == frames,
+                    )
                     times_s = batch.column("timestamp").to_numpy()
                     expected_s = (frames / self.dataset.fps).astype(np.float32)
-                    if not np.allclose(times_s, expected_s, rtol=0, atol=tolerance_s):
-                        raise ValueError(f"Wrong timestamp for episode {episode_index}")
+                    matches = np.isclose(times_s, expected_s, rtol=0, atol=tolerance_s)
+                    self._check_rows(
+                        f"Wrong timestamp for episode {episode_index}",
+                        rows, times_s, expected_s, matches,
+                    )
                     gaps_s = np.diff(np.concatenate((previous_s, times_s)))
-                    if not np.all(np.abs(gaps_s - 1 / self.dataset.fps) <= tolerance_s):
-                        raise ValueError(f"Wrong timestamp spacing for episode {episode_index}")
+                    step_s = 1 / self.dataset.fps
+                    self._check_rows(
+                        f"Wrong timestamp spacing for episode {episode_index}",
+                        max(1, rows), gaps_s, step_s,
+                        np.abs(gaps_s - step_s) <= tolerance_s,
+                    )
                     previous_s = times_s[-1:]
                     for key, video_s in timestamps_s.items():
                         pts_s = video_s[rows:rows + batch.num_rows]
-                        if len(pts_s) != len(times_s) or not np.all(np.abs(pts_s - times_s) < tolerance_s):
-                            raise ValueError(f"Video timestamp mismatch for episode {episode_index} camera {key}")
-                    for key in image_keys:
-                        for frame, data in enumerate(batch.column(key).field("bytes"), rows):
-                            png = self.dataset._get_image_file_path(episode_index, key, frame)
-                            try:
-                                with _open_regular_file(png) as source_png:
-                                    if source_png.read() != data.as_py():
-                                        raise ValueError(f"Embedded image differs from {png}")
-                            except FileNotFoundError:
-                                continue
+                        detail = f"Video timestamp mismatch for episode {episode_index} camera {key}"
+                        if len(pts_s) != len(times_s):
+                            raise ValueError(f"{len(video_s)} timestamps for {table.metadata.num_rows} rows. {detail}")
+                        self._check_rows(detail, rows, pts_s, times_s, np.abs(pts_s - times_s) < tolerance_s)
                     rows += batch.num_rows
         except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
             raise ValueError(f"Cannot read dataset media {path}: {exc}") from exc
@@ -1867,9 +1951,18 @@ class LeRobotRecorderManager:
             else:
                 folder.rmdir()
 
+    def _check_encoding_sources(self, episode_index: int) -> None:
+        meta = self.dataset.meta
+        self._check_embedded_images(meta, episode_index)
+        for key in meta.video_keys:
+            video = self.root / meta.get_video_file_path(episode_index, key)
+            if not video.is_file():
+                self._check_camera_sequence(episode_index, key, meta.episodes[episode_index]["length"])
+
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
         if not 0 <= episode_index < self.dataset.meta.total_episodes:
             raise ValueError(f"Unknown replay episode: {episode_index}")
+        self._check_encoding_sources(episode_index)
         with working_video_tools_on_path(), self._encoding_targets(episode_index):
             self.dataset.encode_episode_videos(episode_index)
         self._cleanup_verified_images(range(episode_index, episode_index + 1))
@@ -1988,9 +2081,8 @@ class LeRobotRecorderManager:
                 with np.errstate(over="ignore"):
                     values = np.asarray(frame[key], dtype=self.features[key]["dtype"])
                 if not np.isfinite(values).all():
-                    raise ValueError(
-                        f"Nonfinite value in {key} for episode {buffer['episode_index']} frame {buffer['size']}"
-                    )
+                    location = f"episode {buffer['episode_index']} frame {buffer['size']}"
+                    raise ValueError(f"Nonfinite value in {key} for {location}")
         for key in self.dataset.meta.camera_keys:
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
@@ -2007,12 +2099,11 @@ class LeRobotRecorderManager:
             if len(paths) != buffer["size"]:
                 raise ValueError(f"Camera {key} has {len(paths)} frames, expected {buffer['size']}")
         check = partial(self._check_camera_sequence, buffer["episode_index"], expected_frames=buffer["size"])
-        if len(keys) < 2:
-            for key in keys:
-                check(key)
-            return
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(check, keys))
+        if len(keys) == 1:
+            check(keys[0])
+        elif keys:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(check, keys))
 
     def _video_targets(self, episode_index: int) -> list[Path]:
         root = self.root.resolve()
@@ -2073,8 +2164,8 @@ class LeRobotRecorderManager:
                         self.dataset._wait_image_writer()
             self.dataset._wait_image_writer()
             self._check_camera_images()
-            episode_index = int(self.dataset.episode_buffer["episode_index"])
-            self._save_checked_episode(episode_index, encode_videos=encode_videos)
+            episode_index = self.dataset.episode_buffer["episode_index"]
+            self._save_checked_episode(int(episode_index), encode_videos=encode_videos)
             print(f"[LeRobotRecorder] Saved episode {episode_index} ({len(frames)} frames)")
         except BaseException as error:
             self._save_error = error
@@ -2124,11 +2215,8 @@ class LeRobotRecorderManager:
 
         meta = self.dataset.meta
         self._check_live_media(meta)
-        for index, episode in enumerate(meta.episodes):
-            for key in meta.video_keys:
-                video = self.root / meta.get_video_file_path(index, key)
-                if not video.is_file():
-                    self._check_camera_sequence(index, key, episode["length"])
+        for index in range(meta.total_episodes):
+            self._check_encoding_sources(index)
 
         print("[LeRobotRecorder] Consolidating dataset...")
         for key in meta.video_keys:
