@@ -938,8 +938,8 @@ class LeRobotRecorderManager:
                         raise ValueError(f"{owner} is not a canonical relative path: {relative}")
                     path = root / relative
                     suffix = ".mp4" if kind == "video_path" else ".parquet"
-                    if path.suffix != suffix:
-                        raise ValueError(f"{owner} must end in {suffix}: {path}")
+                    if path.suffix != suffix or any(part.endswith((".mp4", ".parquet")) for part in relative.parts[:-1]):
+                        raise ValueError(f"{owner} must end in {suffix} and folders cannot end in .mp4 or .parquet: {path}")
                     if any(path.is_relative_to(folder) for folder in reserved):
                         raise ValueError(f"{owner} is inside a reserved folder: {path}")
                     if path.resolve() != path:
