@@ -1752,6 +1752,9 @@ def test_replay_cleanup_requires_valid_timing(
         if error is None:
             recorder.encode_replay_episode_and_cleanup(0)
             assert not list(root.rglob("*.png"))
+            for path in (root / FRONT_VIDEO, root / REAR_VIDEO):
+                with av.open(str(path)) as video:
+                    assert sum(1 for _ in video.decode(video=0)) == frames
             return
 
         with pytest.raises(ValueError, match=rf"{error}$"):
@@ -1760,6 +1763,10 @@ def test_replay_cleanup_requires_valid_timing(
     assert _png_contents(root) == original
 
 
+VECTOR_POSITIONS = ((0, 0), (1, -1))
+
+
+@pytest.mark.parametrize("frame,component", VECTOR_POSITIONS)
 @pytest.mark.parametrize("column", ["action", "observation.state"])
 @pytest.mark.parametrize(
     "bad,reason",
@@ -1771,13 +1778,18 @@ def test_replay_cleanup_requires_valid_timing(
     ],
 )
 def test_invalid_saved_vector_keeps_camera_sources(
-    tmp_path: Path, column: str, bad: float | None, reason: str
+    tmp_path: Path,
+    column: str,
+    bad: float | None,
+    reason: str,
+    frame: int,
+    component: int,
 ) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
         with _edit_episode_table(root) as columns:
-            columns[column][0][0] = bad
+            columns[column][frame][component] = bad
         if bad is None:
             parquet = import_module("pyarrow.parquet")
             path = root / "data/chunk-000/episode_000000.parquet"
@@ -1795,29 +1807,32 @@ def test_invalid_saved_vector_keeps_camera_sources(
     assert _png_contents(root) == original
 
 
-def _record_nonfinite_vector(recorder: Recorder, key: str, bad: float) -> None:
-    recorder.start_recording()
-    row = torch.arange(14, dtype=torch.float32).unsqueeze(0)
+def _record_nonfinite_vector(
+    recorder: Recorder, key: str, bad: float, frame: int, component: int
+) -> None:
+    _record_frames(recorder, n=frame)
+    state = torch.arange(14, dtype=torch.float32).unsqueeze(0)
+    action = state.clone()
+    if key == "action":
+        action[0, component] = bad
+    else:
+        state[0, component] = bad
     pixels = torch.zeros((1, 12, 16, 3), dtype=torch.uint8)
     observation = {
         "rgb1_camera_rgb": pixels,
         "rgb2_camera_rgb": pixels,
-        "left_arm_joint_pos": row[:, :7],
-        "right_arm_joint_pos": row[:, 7:],
+        "left_arm_joint_pos": state[:, :7],
+        "right_arm_joint_pos": state[:, 7:],
     }
-    action = row.clone()
-    if key == "action":
-        action[0, 0] = bad
-    else:
-        observation["left_arm_joint_pos"][0, 0] = bad
     recorder.record_frame(observation, action)
 
 
+@pytest.mark.parametrize("frame,component", VECTOR_POSITIONS)
 @pytest.mark.parametrize("mode", ["generation", "replay"])
 @pytest.mark.parametrize("key", ["action", "observation.state"])
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_vector_is_not_published(
-    tmp_path: Path, mode: str, key: str, bad: float
+    tmp_path: Path, mode: str, key: str, bad: float, frame: int, component: int
 ) -> None:
     root = tmp_path / "recording"
     recorder = _recorder(root, resume=False)
@@ -1826,10 +1841,9 @@ def test_nonfinite_vector_is_not_published(
         "save_episode",
         wraps=_bind_episode_publisher(recorder.dataset),
     ) as publish, closing(recorder):
-        _record_nonfinite_vector(recorder, key, bad)
-        with pytest.raises(
-            ValueError, match=rf"Nonfinite value in {re.escape(key)}\b"
-        ):
+        _record_nonfinite_vector(recorder, key, bad, frame, component)
+        error = f"Nonfinite value in {key} for episode 0 frame {frame}"
+        with pytest.raises(ValueError, match=rf"^{re.escape(error)}$"):
             if mode == "replay":
                 recorder.save_streamed_replay_episode()
             else:
