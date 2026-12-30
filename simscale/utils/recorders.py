@@ -691,6 +691,26 @@ def _open_regular_file(path: Path) -> Iterator[BinaryIO]:
         yield source
 
 
+def _check_camera_png(path: Path, data: bytes | None, width: int, height: int) -> None:
+    if data is None:
+        raise ValueError(f"Missing embedded image for {path}")
+    header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+    if len(data) < 26 or not data.startswith(header):
+        raise ValueError(f"Invalid PNG header in {path}: {data[:26]!r}")
+    w, h, depth, color = struct.unpack_from(">IIBB", data, len(header))
+    if (w, h, depth, color) != (width, height, 8, 2):
+        raise ValueError(f"{path} is {w}x{h}, {depth}-bit color type {color}. Expected {width}x{height} 8-bit RGB")
+    if not data.endswith(b"\0\0\0\0IEND\xae\x42\x60\x82"):
+        raise ValueError(f"Incomplete camera image: {path}")
+    try:
+        frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+    except cv2.error as exc:
+        raise ValueError(f"Cannot decode camera image {path}: {exc}") from exc
+    if frame is None or frame.dtype != np.uint8 or frame.shape != (height, width, 3):
+        actual = "no pixels" if frame is None else f"{frame.shape} {frame.dtype}"
+        raise ValueError(f"Cannot decode {path} as a {width}x{height} 8-bit RGB image. Got {actual}")
+
+
 def _numeric_stat(value: object) -> bool:
     return all(map(_numeric_stat, value)) if isinstance(value, list) else type(value) in (int, float)
 
@@ -701,7 +721,7 @@ def _same_json(saved: object, expected: object) -> bool:
 
 def _metadata_record(path: Path, data: bytes, line: int = 1) -> dict:
     try:
-        record = json.loads(data)
+        record = json.loads(data.decode("utf-8"))
     except ValueError as exc:
         raise ValueError(f"Invalid JSON in {path} at record {line}: {exc}") from exc
     if not isinstance(record, dict):
@@ -728,6 +748,14 @@ def _check_camera_key(key: str) -> None:
         or Path(key).name != key or key.endswith(_CLEANUP_SUFFIXES + _MEDIA_SUFFIXES)
     ):
         raise ValueError(f"Unsafe camera key: {key!r}")
+
+
+def _register_video(
+    videos: dict[tuple[int, int], Path], path: Path, saved: os.stat_result,
+) -> None:
+    other = videos.setdefault((saved.st_dev, saved.st_ino), path)
+    if other != path:
+        raise ValueError(f"Camera video {path} shares a file with {other}")
 
 
 def _video_link_state(saved: os.stat_result) -> tuple[int, int, int, int]:
@@ -811,6 +839,7 @@ class LeRobotRecorderManager:
         self.root = Path(root)
         self._sync_marker = self.root / "meta/.cleanup-sync-failed"
         self._sync_failed = False
+        self._last_replay_media: dict[Path, os.stat_result] = {}
         self.fps = fps
         self.task_name = task_name
         self.use_videos = use_videos
@@ -1184,10 +1213,7 @@ class LeRobotRecorderManager:
                         saved = entry.stat(follow_symlinks=False)
                         if saved.st_nlink > 1:
                             checked_links[path] = _video_link_state(saved)
-                        inode = (saved.st_dev, saved.st_ino)
-                        other = videos.setdefault(inode, path)
-                        if other != path:
-                            raise ValueError(f"Camera video {path} shares a file with {other}")
+                        _register_video(videos, path, saved)
 
         self._validate_media_paths(meta, committed)
         with self._media_paths_lock:
@@ -1771,7 +1797,6 @@ class LeRobotRecorderManager:
         image_dir = self.dataset._get_image_file_path(episode_index, key, 0).parent
         self._require_unlinked_path(image_dir)
         image_count = sum(1 for _ in image_dir.glob("frame_*.png"))
-        header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
         for frame_index in range(expected_frames):
             path = self.dataset._get_image_file_path(episode_index, key, frame_index)
             if path.is_symlink():
@@ -1779,21 +1804,12 @@ class LeRobotRecorderManager:
             try:
                 with _open_regular_file(path) as image:
                     data = image.read()
-                if len(data) < 26 or not data.startswith(header):
-                    raise OSError(f"Invalid PNG header in {path}: {data[:26]!r}")
-                w, h, depth, color = struct.unpack_from(">IIBB", data, len(header))
-                if (w, h, depth, color) != (width, height, 8, 2):
-                    raise OSError(f"{path} is {w}x{h}, {depth}-bit color type {color}. Expected {width}x{height} 8-bit RGB")
-                if not data.endswith(b"\0\0\0\0IEND\xae\x42\x60\x82"):
-                    raise OSError(f"Incomplete camera image: {path}")
-                frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
             except FileNotFoundError as exc:
                 raise OSError(f"Missing {path}, PNGs {image_count}/{expected_frames}") from exc
-            except cv2.error as exc:
-                raise OSError(f"Cannot decode camera image {path}: {exc}") from exc
-            if frame is None or frame.dtype != np.uint8 or frame.shape != (height, width, 3):
-                actual = "no pixels" if frame is None else f"{frame.shape} {frame.dtype}"
-                raise OSError(f"Cannot decode {path} as a {width}x{height} 8-bit RGB image. Got {actual}")
+            try:
+                _check_camera_png(path, data, width, height)
+            except ValueError as exc:
+                raise OSError(str(exc)) from exc
         if image_count != expected_frames:
             raise OSError(f"{image_dir} has PNGs {image_count}/{expected_frames}")
 
@@ -1926,11 +1942,14 @@ class LeRobotRecorderManager:
                         ):
                             raise ValueError(f"Video timestamp mismatch for episode {episode_index} camera {key}")
                     for key in image_keys:
+                        height, width = meta.features[key]["shape"][:2]
                         for frame, data in enumerate(batch.column(key).field("bytes"), rows):
                             png = self.dataset._get_image_file_path(episode_index, key, frame)
+                            embedded = data.as_py()
+                            _check_camera_png(png, embedded, width, height)
                             try:
                                 with _open_regular_file(png) as source_png:
-                                    if source_png.read() != data.as_py():
+                                    if source_png.read() != embedded:
                                         raise ValueError(f"Embedded image differs from {png}")
                             except FileNotFoundError:
                                 continue
@@ -1939,7 +1958,7 @@ class LeRobotRecorderManager:
             if exc.errno is not None:
                 exc.filename = exc.filename or str(path)
                 raise
-            if "TProtocolException" in str(exc):
+            if "TProtocolException" in str(exc) or "Corrupt snappy compressed data" in str(exc):
                 raise ValueError(f"Invalid dataset media {path}: {exc}") from exc
             raise OSError(f"Cannot read dataset media {path}: {exc}") from exc
         except (ValueError, KeyError, pa.ArrowException) as exc:
@@ -1977,6 +1996,8 @@ class LeRobotRecorderManager:
                         if not _numeric_stat(saved[key]):
                             raise ValueError("Expected numeric values")
                         actual = torch.tensor(saved[key])
+                        if not torch.isfinite(actual).all():
+                            raise ValueError("Expected finite values")
                     except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
                         raise ValueError(f"Invalid statistic {key} in {stats}: {exc}") from exc
                     if not torch.equal(actual, value):
@@ -2018,6 +2039,15 @@ class LeRobotRecorderManager:
             return
         meta = self.dataset.meta
         self._check_cleanup_markers(*sources)
+        for index, key, _ in sources.values():
+            for frame in range(meta.episodes[index]["length"]):
+                path = self.dataset._get_image_file_path(index, key, frame)
+                try:
+                    mode = path.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(mode):
+                    raise ValueError(f"Expected a regular camera image: {path}")
         root = self.root.resolve()
         directories = {root.parent, root, root / "meta"}
         for path, before in media.items():
@@ -2039,7 +2069,7 @@ class LeRobotRecorderManager:
                 finally:
                     os.close(descriptor)
             if replay:
-                self._check_write_target(self.root / meta.get_data_file_path(meta.total_episodes))
+                self._check_replay_media()
             else:
                 self._check_live_media(meta)
             stats = self.root / "meta/stats.json"
@@ -2048,7 +2078,7 @@ class LeRobotRecorderManager:
             for path, before in (media | metadata).items():
                 self._require_unlinked_path(path)
                 if not _same_file_state(before, path.lstat()):
-                    kind = "Camera video" if path.suffix == ".mp4" else "Dataset file"
+                    kind = "Camera video" if path.suffix == ".mp4" else "Dataset media"
                     raise ValueError(f"{kind} changed after validation: {path}")
             for folder, (_, _, before) in sources.items():
                 self._require_unlinked_path(folder)
@@ -2062,24 +2092,58 @@ class LeRobotRecorderManager:
                 else:
                     folder.rmdir()
 
+    def _video_file_state(self, path: Path) -> os.stat_result | None:
+        self._require_unlinked_path(path)
+        try:
+            saved = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(saved.st_mode):
+            raise ValueError(f"Camera video must be a regular file: {path}")
+        return saved
+
+    def _check_replay_media(self) -> None:
+        meta = self.dataset.meta
+        videos: dict[tuple[int, int], Path] = {}
+        for index in range(meta.total_episodes):
+            table = self._require_episode_table(meta, index)
+            if table.resolve() != self._validated_media_owners[f"data_path for episode {index}"]:
+                raise ValueError(f"Episode media path changed: {table}")
+            for video in self._video_targets(index):
+                saved = self._video_file_state(video)
+                if saved is not None and saved.st_nlink > 1:
+                    _register_video(videos, video, saved)
+        self._check_write_target(self.root / meta.get_data_file_path(meta.total_episodes))
+
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
         self._check_sync_failure()
         meta = self.dataset.meta
         if not 0 <= episode_index < meta.total_episodes:
             raise ValueError(f"Unknown replay episode: {episode_index}")
-        self._require_episode_table(meta, episode_index)
+        table = self._require_episode_table(meta, episode_index)
+        if table.resolve() != self._validated_media_owners[f"data_path for episode {episode_index}"]:
+            raise ValueError(f"Episode media path changed: {table}")
         sources = self._episode_sources(episode_index)
-        if not sources:
-            return
         for key in meta.video_keys:
-            if not (self.root / meta.get_video_file_path(episode_index, key)).is_file():
-                self._check_camera_sequence(episode_index, key, meta.episodes[episode_index]["length"])
-        first = sum(ep["length"] for ep in meta.episodes[:episode_index])
-        with working_video_tools_on_path(), self._encoding_targets(episode_index):
-            self.dataset.encode_episode_videos(episode_index)
-            media = self._check_episode_for_cleanup(episode_index, first)
+            video = self.root / meta.get_video_file_path(episode_index, key)
+            if self._video_file_state(video) is None:
+                try:
+                    self._check_camera_sequence(episode_index, key, meta.episodes[episode_index]["length"])
+                except OSError as exc:
+                    if exc.errno is not None:
+                        raise
+                    raise ValueError(f"Cannot encode camera {key} for episode {episode_index}: {exc}") from exc
+        media = self._last_replay_media
+        if sources or table not in media or any(
+            not _same_file_state(before, path.lstat()) for path, before in media.items()
+        ):
+            first = sum(ep["length"] for ep in meta.episodes[:episode_index])
+            with working_video_tools_on_path(), self._encoding_targets(episode_index):
+                self.dataset.encode_episode_videos(episode_index)
+                media = self._check_episode_for_cleanup(episode_index, first)
         self._cleanup_verified_images(media, sources, replay=True)
-        print(f"[LeRobotRecorder] Encoded replay episode {episode_index} and removed PNGs")
+        self._last_replay_media = media
+        print(f"[LeRobotRecorder] Verified replay episode {episode_index}")
 
     def _reap_completed_replay_encodes(self) -> None:
         pending = []
@@ -2235,13 +2299,13 @@ class LeRobotRecorderManager:
         paths = self._video_targets(episode_index)
         with self._metadata_write_lock:
             targets = self._pending_video_targets.intersection(paths)
+        missing = []
         for path in paths:
-            self._require_unlinked_path(path)
             if path in targets:
                 self._check_write_target(path)
-            elif path.exists() and not path.is_file():
-                raise ValueError(f"Camera video must be a regular file: {path}")
-        missing = [path for path in paths if not path.exists()]
+                missing.append(path)
+            elif self._video_file_state(path) is None:
+                missing.append(path)
         if missing and len(missing) != len(paths):
             meta = self.dataset.meta
             for key, path in zip(meta.video_keys, paths, strict=True):
@@ -2380,7 +2444,7 @@ class LeRobotRecorderManager:
                 try:
                     self._require_unlinked_path(info)
                     with _open_regular_file(info) as source:
-                        if _same_json(json.load(source), updated):
+                        if _same_json(_metadata_record(info, source.read()), updated):
                             meta.info = updated
                 except (OSError, ValueError) as check_error:
                     error.add_note(f"Could not check {info}: {check_error}")
