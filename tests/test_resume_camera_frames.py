@@ -2230,3 +2230,84 @@ def test_consolidation_interrupted_after_replace(tmp_path: Path) -> None:
         assert _png_contents(root) == original
         rec.consolidate()
     assert not list(root.rglob("*.png"))
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_finish_resumed_replay_together(
+    tmp_path: Path, damaged: bool,
+) -> None:
+    root = _saved_root(tmp_path, 3)
+    original = _png_contents(root)
+    history = root / "meta/episodes.jsonl"
+    tables = sorted(root.rglob("*.parquet"))
+    sync = os.fsync
+    flushes: list[Path] = []
+
+    def record(fd: int) -> None:
+        sync(fd)
+        flushes.append(Path(f"/proc/self/fd/{fd}").readlink())
+
+    with closing(_recorder(root, resume=True)) as rec:
+        if damaged:
+            saved = tables[-1].read_bytes()
+            tables[-1].write_bytes(tables[0].read_bytes())
+            with pytest.raises(ValueError, match="episode_index"):
+                rec.finish_replay_resume()
+            assert _png_contents(root) == original
+            tables[-1].write_bytes(saved)
+        with patch("os.fsync", record):
+            rec.finish_replay_resume()
+        assert not list(root.rglob("*.png"))
+        assert flushes.count(history) == 1
+        assert all(path in flushes for path in tables)
+        assert len(list(root.rglob("*.mp4"))) == 6
+        _record_frames(rec)
+        assert rec.save_streamed_replay_episode()
+        rec.wait_for_pending_replay_encodes()
+        assert not list(root.rglob("*.png"))
+        rec.consolidate()
+    assert len(list(root.rglob("*.mp4"))) == 8
+
+
+@pytest.mark.parametrize("event", ["quiet", "changed", "unavailable"])
+def test_replay_reuses_only_watched_media(
+    tmp_path: Path, event: str,
+) -> None:
+    root = _saved_root(tmp_path)
+    watcher = Mock()
+    watcher.read.return_value = []
+    if event == "unavailable":
+        watcher.add_watch.side_effect = OSError(28, "No watches available")
+    with (
+        patch(
+            "simscale.utils.recorders._local_replay_mount",
+            return_value=True, create=True,
+        ),
+        patch("inotify_simple.INotify", return_value=watcher),
+        closing(_recorder(root, resume=True)) as rec,
+    ):
+        rec.encode_replay_episode_and_cleanup(0)
+        old = root / FRONT_VIDEO
+        _record_frames(rec)
+        assert rec.save_episode()
+        rec.wait_for_pending_saves()
+        if event == "quiet":
+            seen: list[Path] = []
+            lstat = Path.lstat
+
+            def inspect(path: Path) -> os.stat_result:
+                seen.append(path)
+                return lstat(path)
+
+            with patch.object(Path, "lstat", inspect):
+                rec.encode_replay_episode_and_cleanup(1)
+            assert old not in seen
+            assert not list(root.rglob("*.png"))
+        else:
+            original = _png_contents(root)
+            old.unlink()
+            watcher.read.return_value = [Mock()]
+            with pytest.raises(ValueError, match="episode_000000"):
+                rec.encode_replay_episode_and_cleanup(1)
+            assert _png_contents(root) == original
+    watcher.close.assert_called_once()
