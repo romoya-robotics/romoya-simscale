@@ -2220,3 +2220,30 @@ def test_manifest_rejects_linked_parent(tmp_path: Path) -> None:
             env, Mock(), Mock(), [], [], [], Mock(), manifest_path=manifest
         )
     assert not manifest.exists()
+
+
+@pytest.mark.parametrize("state", ["complete", "no_row", "no_newline"])
+def test_resume_preserves_manifest(tmp_path: Path, state: str) -> None:
+    root = _saved_root(tmp_path)
+    manifest = root / "meta/replay_sources.jsonl"
+    source = Mock()
+    source.load_episode.return_value.data = {
+        "actions": torch.arange(14, dtype=torch.float32).repeat(2, 1),
+    }
+    row = json.dumps({
+        "episode_index": 0, "source_episode_id": 0,
+        "source_episode_name": "demo_0", "rendered_frames": 2,
+        "retained_frames": 2,
+    })
+    contents = {"complete": row + "\n", "no_row": "", "no_newline": row}
+    manifest.write_text(contents[state])
+    manifest.chmod(0o660 if state == "no_newline" else 0o600)
+    before = manifest.stat()
+
+    validate_replay_prefix(root, source, ["demo_0"], [0], 1, 0, 0)
+
+    if state == "complete":
+        assert os.path.samestat(before, manifest.stat())
+    assert manifest.stat().st_mode == before.st_mode
+    assert manifest.read_bytes().endswith(b"\n")
+    assert json.loads(manifest.read_text())["source_episode_id"] == 0
