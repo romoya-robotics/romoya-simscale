@@ -2186,8 +2186,8 @@ class LeRobotRecorderManager:
         valid = (error32_s <= self.dataset.tolerance_s) & (error64_s <= self.dataset.tolerance_s)
         if not valid.all():
             i = int(valid.argmin())
-            raise ValueError(f"row {start + i + 1}: Wrong timestamp spacing for episode {episode_index}. "
-                             f"Deviation: float32 {error32_s[i]} s, float64 {error64_s[i]} s, limit {self.dataset.tolerance_s} s")
+            raise ValueError(f"row {start + i + 1}: deviation in float32 {error32_s[i]} s, float64 {error64_s[i]} s, "
+                             f"limit {self.dataset.tolerance_s} s. Wrong timestamp spacing for episode {episode_index}")
 
     def _check_episode_rows(
         self, episode_index: int, timestamps_s: dict[str, list[Fraction]], first_index: int, *, rebuilding: bool = False,
@@ -2243,7 +2243,7 @@ class LeRobotRecorderManager:
                         raise ValueError(f"Wrong index for episode {episode_index}")
                     seen_tasks.update(np.unique(batch.column("task_index").to_numpy()).tolist())
                     if not seen_tasks <= expected_tasks:
-                        raise ValueError(f"Wrong task_index for episode {episode_index}: {seen_tasks - expected_tasks}")
+                        raise ValueError(f"Unexpected IDs {seen_tasks - expected_tasks}. Wrong task_index for episode {episode_index}")
                     times_s = batch.column("timestamp").to_numpy()
                     self._check_frame_timestamps(episode_index, rows, times_s)
                     self._check_timestamp_spacing(
@@ -2259,9 +2259,9 @@ class LeRobotRecorderManager:
                             raise ValueError(f"{len(video_s)} timestamps for {table.metadata.num_rows} rows. {detail}")
                         for row, (stamp_s, value) in enumerate(zip(pts_s, times_s, strict=True), rows):
                             if abs(stamp_s - Fraction(float(value))) >= exact_tolerance_s:
-                                raise ValueError(f"{detail} row {row}: video {float(stamp_s)} s, table {value} s")
+                                raise ValueError(f"row {row}: video {float(stamp_s)} s, table {value} s. {detail}")
                         pts_s = np.asarray(pts_s, dtype=np.float32)
-                        detail += " in float32"
+                        detail = f"Compared in float32. {detail}"
                         self._check_rows(detail, rows, pts_s, times_s, np.abs(pts_s - times_s) < tolerance_s)
                     rows += batch.num_rows
         except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
