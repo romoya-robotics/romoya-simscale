@@ -2247,7 +2247,6 @@ class LeRobotRecorderManager:
                             if path.name in non_files:
                                 raise ValueError(f"Expected a regular camera image: {path}")
                     image_dirs[folder] = (index, key, folder.lstat())
-            self._check_encoding_sources(index)
         return image_dirs
 
     def _cleanup_verified_images(
@@ -2316,12 +2315,13 @@ class LeRobotRecorderManager:
         if not 0 <= episode_index < self.dataset.meta.total_episodes:
             raise ValueError(f"Unknown replay episode: {episode_index}")
         sources = self._episode_sources(range(episode_index, episode_index + 1))
+        self._check_encoding_sources(episode_index)
         first = sum(ep["length"] for ep in self.dataset.meta.episodes[:episode_index])
-        if not sources:
-            self._check_episode_rows(episode_index, {}, first)
-            return
-        self._require_episode_table(self.dataset.meta, episode_index)
         with working_video_tools_on_path(), self._encoding_targets(episode_index):
+            if not sources:
+                self._check_episode_rows(episode_index, {}, first)
+                return
+            self._require_episode_table(self.dataset.meta, episode_index)
             self.dataset.encode_episode_videos(episode_index)
             media = self._check_episode_for_cleanup(episode_index, first)
         self._cleanup_verified_images(media, sources, replay=True)
@@ -2605,6 +2605,8 @@ class LeRobotRecorderManager:
         self._check_live_media(meta)
         self._check_saved_metadata(meta)
         sources = self._episode_sources(range(meta.total_episodes))
+        for index in range(meta.total_episodes):
+            self._check_encoding_sources(index)
 
         from lerobot.common.datasets.video_utils import get_video_info
 

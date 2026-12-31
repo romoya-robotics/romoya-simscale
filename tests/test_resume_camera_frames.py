@@ -422,6 +422,10 @@ def test_deferred_path_checks_are_linear(tmp_path: Path) -> None:
             recorder.consolidate()
         assert list(root.rglob("*.mp4")) == [last]
         assert len(list(root.rglob("*.png"))) == 40
+        (root / "images").rename(tmp_path / "sources")
+        _write_media((root / FRONT_VIDEO).with_name(last.name), 2)
+        with pytest.raises(ValueError, match="already exists"):
+            recorder.encode_replay_episode_and_cleanup(9)
 
 
 def test_resume_quarantines_unpublished_next_table(tmp_path: Path) -> None:
