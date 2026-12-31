@@ -2044,9 +2044,8 @@ def test_saved_backups_need_one_scan(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("no_links", [False, True])
-@pytest.mark.parametrize("collision,restart", [
-    (False, False), (True, False), (True, True),
-])
+@pytest.mark.parametrize("collision", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
 def test_retry_after_one_camera(
     tmp_path: Path, collision: bool, restart: bool, no_links: bool,
 ) -> None:
@@ -2081,12 +2080,11 @@ def test_retry_after_one_camera(
         images = _png_contents(root)
         assert len(images) == 4 and images == original
         first = front.read_bytes()
-        if collision:
-            with pytest.raises(ValueError, match=r"publication.*rgb2"):
-                _recorder(root, resume=True).close()
-            assert _png_contents(root) == images
-        else:
+        if not collision:
             rear.hardlink_to(foreign)
+        with pytest.raises(ValueError, match=r"publication.*rgb2"):
+            _recorder(root, resume=True).close()
+        assert _png_contents(root) == images
         assert (rear.stat().st_ino, rear.read_bytes()) == expected
         with pytest.raises(ValueError, match=r"already exists.*rgb2"):
             recorder.consolidate()
@@ -2308,8 +2306,8 @@ def _descriptor_matches(descriptor: int, target: Path) -> bool:
     "meta/stats.json", "meta/info.json", "meta/episodes.jsonl",
     "meta/tasks.jsonl", "meta", "videos", "videos/chunk-000", REAR_VIDEO,
     f"videos/chunk-000/{REAR_KEY}", "data", "data/chunk-000", ".", "..",
-    FIRST_TABLE, "alter_stats", "alter_mp4",
-    "interrupt", "final_meta",
+    FIRST_TABLE, "alter_stats", "alter_mp4", "interrupt",
+    "cleanup_meta", "final_meta", "before_encode", "after_publish",
 ])
 def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     root = _saved_root(tmp_path, 2)
@@ -2321,8 +2319,10 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     target = late.get(case, (root / case).resolve())
     if case == "interrupt":
         target = root / FIRST_TABLE
-    if case == "final_meta":
+    if case in ("cleanup_meta", "final_meta"):
         target = stats.parent
+    if case in ("before_encode", "after_publish"):
+        target = (root / REAR_IMAGES).parent
     marker = root / "meta/.pending-flush"
     warning = "Verify.*interrupted flush.*" + re.escape(str(marker))
     last = "episode_000000.mp4" if replay else "episode_000001.mp4"
@@ -2335,8 +2335,15 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
         if case == "interrupt" and _descriptor_matches(fd, target):
             assert marker.is_file()
             raise KeyboardInterrupt(str(target))
-        armed = case != "final_meta" or metadata_synced
+        armed = case not in ("final_meta", "after_publish") or metadata_synced
+        if case == "cleanup_meta":
+            armed = last_video.is_file()
         if armed and case not in late and _descriptor_matches(fd, target):
+            if case == "before_encode":
+                assert (target / ".publishing-0").is_dir()
+                assert not (root / REAR_VIDEO).exists()
+            if case == "after_publish":
+                assert not (target / ".publishing-0").exists()
             raise OSError(5, "Input/output error")
         sync(fd)
         metadata_synced |= _descriptor_matches(fd, root / "meta/tasks.jsonl")

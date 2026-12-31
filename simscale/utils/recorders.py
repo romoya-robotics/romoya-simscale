@@ -738,6 +738,11 @@ def _sync_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
+def _begin_flush(marker: Path) -> None:
+    marker.touch(exist_ok=False)
+    _sync_directory(marker.parent)
+
+
 def _same_info(saved: dict, current: dict) -> bool:
     normalized = json.loads(json.dumps(current))
     return json.dumps(saved, sort_keys=True) == json.dumps(normalized, sort_keys=True)
@@ -935,14 +940,17 @@ class RecordingDataset(LeRobotDataset):
             escaped = Path(str(folder).replace("%", "%%"))
             video.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=f".encoding-episode-{episode_index}-", dir=video.parent) as staging:
+                marker = self.publication_marker(episode_index, key)
+                marker.mkdir(exist_ok=True)
+                flush = self.root / PENDING_FLUSH
+                _begin_flush(flush)
+                _sync_directory(marker.parent)
+                flush.unlink()
                 candidate = Path(staging) / "video.MP4"
                 encode_video_frames(escaped, candidate, _ffmpeg_rate(self.fps), vcodec="libx264")
                 ticks, step_s = LeRobotRecorderManager.check_camera_video(self, candidate, key, len(table_s))
                 self.check_times(f"Video timestamp mismatch for episode {episode_index} camera {key}",
                                   0, table_s, ticks, step_s, video=True)
-                marker = self.publication_marker(episode_index, key)
-                marker.mkdir(exist_ok=True)
-                _sync_directory(marker.parent)
                 _publish_video(candidate, video)
                 marker.rmdir()
                 self.pending_videos.discard(video)
@@ -2369,9 +2377,8 @@ class LeRobotRecorderManager:
     ) -> None:
         self._check_cleanup_markers(*image_dirs)
         self._require_unlinked_path(self._flush_marker)
-        self._flush_marker.touch(exist_ok=False)
+        _begin_flush(self._flush_marker)
         try:
-            _sync_directory(self._flush_marker.parent)
             self._flush_and_remove_images(media, image_dirs, replay=replay)
         except ValueError:
             self._flush_marker.unlink(missing_ok=True)
@@ -2383,6 +2390,7 @@ class LeRobotRecorderManager:
         meta = self.dataset.meta
         root = self.root.resolve()
         directories = {root.parent, root, root / "meta"}
+        directories.update(folder.parent for folder in image_dirs)
         for path, before in media.items():
             self._require_unlinked_path(path)
             with _open_regular_file(path) as source:

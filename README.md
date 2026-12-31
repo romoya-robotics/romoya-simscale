@@ -500,7 +500,7 @@ Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.res
 
 #### Recovering an interrupted recording
 
-If publication stops with an occupied destination, keep both the video and the source PNGs. A directory named `.publishing-<episode_index>` under the camera folder in `images/` marks an interrupted publication. If the video also exists, resume stops. Back up the recording, verify the complete PNG sequence, then move the disputed video outside the dataset. Resume and consolidate to rebuild it. The recorder removes the marker on success.
+Before encoding, the recorder creates `.publishing-<episode_index>` in the camera folder under `images/`. It removes this directory after publishing the video. If only the marker remains, resume and consolidate to retry the encode. If both the marker and video exist, resume stops. Back up the recording and verify the complete PNG sequence before moving the disputed video outside the dataset. Resume and consolidate to rebuild it.
 
 If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. If a camera folder changed, verify that the folder and frames belong to the episode before restoring them.
 
@@ -510,7 +510,7 @@ If a video is missing or resume moved it to `.resume_quarantine/`, check the PNG
 
 Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the source frames are gone, repeating cleanup still validates the saved table rows, even if notes remain in the camera folders. It skips the next table path check and does not encode or decode the videos again.
 
-If `meta/.pending-flush` exists, resume and cleanup stop. Generation with `--resume --save_lerobot` checks the marker before changing the paired HDF5 file or clearing the completion flag. The recorder creates this marker before flushing the files and removes it before deleting PNGs. A disk error or interruption can leave the marker in place. A second flush can succeed even after data loss.
+If `meta/.pending-flush` exists, resume and cleanup stop. Generation with `--resume --save_lerobot` checks the marker before changing the paired HDF5 file or clearing the completion flag. The recorder uses this marker while it flushes the publication marker to disk and again while it flushes the recording before PNG cleanup. A disk error or interruption can leave the marker in place. A second flush can succeed even after data loss.
 
 Stop the writer and back up the recording. Repair the storage and verify affected files against a matching backup. If the failed path is unknown, check the entire recording. Restore damaged files. For a suspect video, you can instead verify every source PNG and move the video outside the dataset. Remove the marker only after verification and repairs. Reopen the recording and run `consolidate()` to rebuild missing videos.
 
