@@ -482,15 +482,27 @@ Resume rejects conflicting paths in `meta/info.json` before loading the dataset.
 
 Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. The decoded dimensions must still match after applying EXIF orientation. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
 
-Resume and consolidation check the episode and frame numbers in every Parquet table, even after PNG cleanup. They check that timestamps start at zero and agree with any videos they decode. Consolidation checks every episode with a source folder before deleting any PNGs. Streamed replay checks one episode at a time. Both leave unrelated files in place.
+Resume and consolidation check every Parquet table, even after PNG cleanup. They check episode and frame numbers, global row indices, task indices, nulls and nonfinite values. The recorder allows a 100-microsecond tolerance when checking that timestamps start at zero and match the videos. When a video needs rebuilding, resume also checks the table against the expected video timestamps.
 
-If a table or video check fails, preserve the PNGs and restore the matching table or video from the same run.
+Streamed replay checks one episode at a time. Consolidation checks the entire recording before removing any PNGs. Each run decodes every video again to catch damage after cleanup. This can take time on long recordings. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
 
 If a verified video exists, cleanup tolerates missing PNGs from an earlier cleanup. A directory, symbolic link or other nonregular entry at an expected frame path stops cleanup before it removes any images in that batch. Move the unexpected entry outside the recording and retry.
 
 Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.resume_quarantine/` before consolidation. LeRobot counts those names across the dataset.
 
 #### Recovering an interrupted recording
+
+If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. If a camera folder changed, verify that the folder and frames belong to the episode before restoring them.
+
+If resume reports a timestamp mismatch between a video and its Parquet table, it leaves the video in place. Compare both files with a matching backup. Restore the damaged file before retrying.
+
+If a video is missing or resume moved it to `.resume_quarantine/`, check the PNGs for that camera and episode. With a complete set of valid PNGs, run consolidation after resuming to rebuild the video. If any frames are missing or damaged, restore the video or its source frames from a matching backup before resuming.
+
+Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the episode's camera folders are gone, repeating cleanup still validates the saved table rows. It skips the next table path check and does not decode the videos again.
+
+After a disk flush error, repair the storage and verify the affected files against a backup before you retry. A successful second flush cannot recover lost writes.
+
+For saved episodes, `meta/tasks.jsonl` must contain at least one task. Each task name and each index must appear exactly once. Indices must be consecutive integers starting at zero. The task count must match `total_tasks` in `meta/info.json`. Resume checks these requirements before moving files.
 
 For datasets with saved episodes, `total_videos` in `meta/info.json` must equal the episode count times the number of video cameras. This counts videos that still need encoding. If the count is wrong, restore the matching metadata from a backup.
 
