@@ -422,23 +422,29 @@ For custom video features, specify the final RGB shape as a list or tuple of Pyt
 
 For embedded RGB images, use positive dimensions in the same order. For channels first, declare `(3, height, width)` with axis names `["channels", "height", "width"]`. Both layouts accept `channel` as an alias for `channels`. If you omit axis names or leave them empty, the recorder uses height, width, channel order. New datasets store axis names as a list so LeRobot can load the camera layout. The input pixels still use height, width, channel order. Only video dimensions must be even. On resume, keep the same channel order even if both layouts have the same shape.
 
+The `processing` section of `meta/metadata.json` includes `rgb_encoding` only for datasets with video.
+
 LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. The CI probe also checks the `lavfi` input, MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `png`, `jpeg2000` and `libx264rgb` encoders.
 
 Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
 
 Episode saves reject occupied frame, table and video destinations and symlinks in those paths inside the dataset. Table and video folders inside the dataset must not end in `.mp4` or `.parquet` because LeRobot counts matching folders as files during consolidation. Episode saves and consolidation reject hard links to metadata files.
 
-Before calling `LeRobotDataset.add_frame`, the recorder checks each available RGB array against the declared dimensions after downsampling. It also checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
+Before calling `LeRobotDataset.add_frame`, the recorder checks each available RGB array against the declared dimensions after downsampling. It checks every frame destination and tests camera folder access at the start of each generation save and each streamed flush. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. If either check fails, Python callers can fix the problem and retry the streamed replay flush or save on the same recorder. A write can still fail after these checks.
 
-The open dataset determines which numeric columns to save. The recorder skips unused joint, gripper and camera tensors before converting observations to NumPy. A state-only dataset uses the action shape to count environments and ignores the action values. If the dataset includes both action and state, each retained frame must supply both, even if the resume request lists only one. The default bimanual schema stores two flat arrays of 14 values each. The recorder builds the state array from the left and right joint and gripper observations.
+On resume, the open dataset determines which cameras and numeric columns to save. Listing only a subset in `features` does not remove the others. Supply the pixels for each stored camera using the original robot camera mapping.
+
+The recorder skips unused joint, gripper and camera tensors before converting observations to NumPy. A state-only dataset uses the action shape to count environments and ignores the action values. If the dataset includes both action and state, each retained frame must supply both, even if the resume request lists only one. The default bimanual schema stores two flat arrays of 14 values each. For each arm, provide six joint values and one separate gripper value. Alternatively, provide seven values per arm with the gripper last and omit both separate gripper observations. The recorder checks the layout of retained rows before saving them.
 
 Consolidation uses the full dataset schema for modality mappings. Both `meta/modality.json` and `meta/metadata.json` list every video camera by its saved name. For example, `observation.images.front` appears as `front`.
 
-A finite value can overflow the storage type. Integer columns reject fractional values. Boolean columns accept only zero and one. For integer state columns, the recorder preserves exact joint and gripper values even when the input types differ. It converts each valid row to the column type before combining frames. A numeric conversion error identifies the element, source value and storage type. Retrying sends the same invalid frame. Correct the source data and replay into a new folder.
+A finite value can overflow the storage type. Integer columns reject fractional values. Boolean columns accept only zero and one. For integer state columns, the recorder preserves exact joint and gripper values even when the input types differ. It converts each valid row to the column type before combining frames. A numeric conversion error identifies the element, source value and storage type. Retrying a streamed replay sends the same invalid frame. A numeric conversion error during generation blocks further saves on that recorder.
 
 For custom numeric columns, check how LeRobot reads the saved values. Parquet preserves `uint64` values of `2**63` or larger, but the pinned LeRobot reader converts integers to signed 64-bit tensors and consolidation can fail. With PyTorch’s default settings, the reader converts `double` values to 32-bit floats. For example, `1e40` is finite in Parquet and becomes infinity in the tensor.
 
-If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
+If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output and correct the cause.
+
+For generation, follow the `--resume` checks above to keep paired episodes when the settings are unchanged. Use a separate folder if the fix changes the settings or dataset schema, or if you cannot verify the pairing.
 
 The replay CLI exits on these errors. After correcting the cause, rerun the command with a fresh `--output_root`.
 
