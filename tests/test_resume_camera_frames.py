@@ -10,7 +10,6 @@ from contextlib import closing, nullcontext
 from importlib import import_module
 from pathlib import Path
 from threading import Event, Lock
-from typing import Protocol
 from unittest.mock import Mock, patch
 
 import av
@@ -18,6 +17,7 @@ import pytest
 import torch
 
 from simscale.utils.recorders import LeRobotRecorderManager as Recorder
+from simscale.utils.recorders import RecordingDataset
 from simscale.utils.video_tools import find_working_video_tools
 from simscale.utils.video_tools import working_video_tools_on_path as on_path
 
@@ -40,11 +40,8 @@ REAR_IMAGES = f"images/{REAR_KEY}/episode_000000"
 FRONT_VIDEO = "videos/chunk-000/observation.images.rgb1/episode_000000.mp4"
 
 
-class _VideoEpisodeEncoder(Protocol):
-    def encode_episode_videos(self, episode_index: int) -> object: ...
-
-
-def _bind_video_encoder(ds: _VideoEpisodeEncoder) -> Callable[[int], object]:
+def _bind_video_encoder(ds: object) -> Callable[[int], object]:
+    assert isinstance(ds, RecordingDataset)
     return ds.encode_episode_videos
 
 
@@ -928,14 +925,17 @@ def test_camera_name_cannot_create_cleanup_marker(
     assert not root.exists()
 
 
-@pytest.mark.parametrize("ids", BAD_TASK_IDS)
-def test_resume_invalid_task_index(tmp_path: Path, ids: list[object]) -> None:
+@pytest.mark.parametrize("ids", [*BAD_TASK_IDS, [], [0, 1]])
+def test_resume_invalid_tasks(tmp_path: Path, ids: list[object]) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
     tasks = root / "meta/tasks.jsonl"
     task = json.loads(tasks.read_text())
-    rows = [json.dumps(task | {"task_index": index}) for index in ids]
-    tasks.write_text("\n".join(rows) + "\n")
+    rows = [json.dumps(task | {"task_index": i}) + "\n" for i in ids]
+    tasks.write_text("".join(rows))
+    info = root / "meta/info.json"
+    data = json.loads(info.read_text())
+    info.write_text(json.dumps(data | {"total_tasks": len(ids)}))
     orphan = root / "data/chunk-000/episode_000001.parquet"
     orphan.write_bytes(b"partial")
     with pytest.raises(ValueError, match=r"tasks\.jsonl.*task_index"):
@@ -1333,7 +1333,7 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
         real_encode = _bind_video_encoder(recorder.dataset)
         injected = False
 
-        def encode_with_test_video(index: int) -> object:
+        def encode(index: int) -> object:
             nonlocal injected
             paths = real_encode(index)
             if mode != "after_cleanup" and not injected:
@@ -1341,10 +1341,7 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
                 injected = True
             return paths
 
-        with patch.object(
-            recorder.dataset, "encode_episode_videos",
-            side_effect=encode_with_test_video,
-        ):
+        with patch.object(recorder.dataset, "encode_episode_videos", encode):
             if mode == "generation":
                 assert recorder.save_episode()
             else:
