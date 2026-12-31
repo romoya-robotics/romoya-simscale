@@ -430,11 +430,13 @@ Episode saves reject occupied frame, table and video destinations and symlinks i
 
 Before calling `LeRobotDataset.add_frame`, the recorder checks each available RGB array against the declared dimensions after downsampling. It also checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
 
-The open dataset determines which numeric columns to save. An action-only dataset ignores joint observations. If the dataset includes both action and state, each retained frame must supply both, even if the resume request lists only one. The default bimanual schema stores two flat arrays of 14 values each. The recorder builds the state array from the left and right joint and gripper observations.
+The open dataset determines which numeric columns to save. The recorder skips unused joint, gripper and camera tensors before converting observations to NumPy. A state-only dataset uses the action shape to count environments and ignores the action values. If the dataset includes both action and state, each retained frame must supply both, even if the resume request lists only one. The default bimanual schema stores two flat arrays of 14 values each. The recorder builds the state array from the left and right joint and gripper observations.
 
 Consolidation uses the full dataset schema for modality mappings. Both `meta/modality.json` and `meta/metadata.json` list every video camera by its saved name. For example, `observation.images.front` appears as `front`.
 
 A finite value can overflow the storage type. Integer columns reject fractional values. Boolean columns accept only zero and one. For integer state columns, the recorder preserves exact joint and gripper values even when the input types differ. It converts each valid row to the column type before combining frames. A numeric conversion error identifies the element, source value and storage type. Retrying sends the same invalid frame. Correct the source data and replay into a new folder.
+
+For custom numeric columns, check how LeRobot reads the saved values. Parquet preserves `uint64` values of `2**63` or larger, but the pinned LeRobot reader converts integers to signed 64-bit tensors and consolidation can fail. With PyTorch’s default settings, the reader converts `double` values to 32-bit floats. For example, `1e40` is finite in Parquet and becomes infinity in the tensor.
 
 If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
 

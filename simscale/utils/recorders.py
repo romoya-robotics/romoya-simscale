@@ -883,6 +883,14 @@ class LeRobotRecorderManager:
 
         self._storage_dtypes = {key: np.dtype(getattr(column, "feature", column).dtype)
                                 for key, column in self.dataset.hf_features.items() if key in ("action", "observation.state")}
+        self._image_keys = {
+            f"{name}_camera_rgb": f"observation.images.{self._robot_spec.camera_lerobot_key(name)}"
+            for name in self._robot_spec.camera_names
+        }
+        self._observation_keys = {src for src, dst in self._image_keys.items() if dst in self._camera_sizes}
+        if "observation.state" in self._storage_dtypes:
+            self._observation_keys.update(("left_arm_joint_pos", "right_arm_joint_pos",
+                                           "left_gripper_state", "right_gripper_state"))
         print(f"[LeRobotRecorder] Initialized with {len(features)} features")
 
     def _validate_resume_compatibility(self, features: dict, robot_type: str) -> None:
@@ -1259,16 +1267,15 @@ class LeRobotRecorderManager:
         # Transfer each observation batch once, independently of the slot count.
         policy_obs = {
             key: value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
-            for key, value in policy_obs.items()
+            for key, value in policy_obs.items() if key in self._observation_keys
         }
 
-        if isinstance(action, torch.Tensor):
-            actions_np = action.detach().cpu().numpy()
-        else:
-            actions_np = np.asarray(action)
-        if actions_np.ndim == 1:
-            actions_np = actions_np[None, :]
-        num_envs = actions_np.shape[0]
+        shape = np.shape(action)
+        num_envs = 1 if len(shape) == 1 else shape[0]
+        actions_np = None
+        if "action" in self.dataset.features:
+            values = action.detach().cpu().numpy() if isinstance(action, torch.Tensor) else np.asarray(action)
+            actions_np = values[None, :] if values.ndim == 1 else values
 
         for env_id in range(num_envs) if env_ids is None else env_ids:
             self._ensure_env_buffer(env_id)
@@ -1279,12 +1286,12 @@ class LeRobotRecorderManager:
             self._episode_frames[env_id].append(self._build_frame(policy_obs, actions_np, env_id))
             self._episode_frame_index[env_id] += 1
 
-    def _build_frame(self, policy_obs: dict, actions_np: np.ndarray, env_id: int) -> dict:
+    def _build_frame(self, policy_obs: dict, actions_np: np.ndarray | None, env_id: int) -> dict:
         """Build one LeRobot frame dict for a single environment.
 
         Args:
             policy_obs: The ``policy`` observation group, batched over environments.
-            actions_np: Actions as a NumPy array of shape ``(num_envs, 14)``.
+            actions_np: Actions of shape ``(num_envs, 14)``, or None if omitted.
             env_id: Environment index whose slice is extracted.
 
         Returns:
@@ -1292,7 +1299,7 @@ class LeRobotRecorderManager:
             The save path checks retained rows against the dataset schema.
         """
         frame = {}
-        if "action" in self.dataset.features:
+        if actions_np is not None:
             frame["action"] = actions_np[env_id].copy()
 
         def _env_slice(value):
@@ -1323,12 +1330,7 @@ class LeRobotRecorderManager:
                 state = np.concatenate([left_joint_pos, right_joint_pos], dtype=join_dtype)
             frame["observation.state"] = state
 
-        # Map each camera's policy RGB obs (<name>_camera_rgb) to its LeRobot key
-        # (observation.images.<lerobot_key>), both from the robot config.
-        image_keys = [
-            (f"{name}_camera_rgb", f"observation.images.{self._robot_spec.camera_lerobot_key(name)}")
-            for name in self._robot_spec.camera_names
-        ]
+        image_keys = self._image_keys.items()
 
         for src_key, dst_key in image_keys:
             if dst_key in self.features and src_key in policy_obs:

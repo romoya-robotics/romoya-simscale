@@ -289,10 +289,12 @@ def test_numeric_columns(tmp_path: Path, key: str, matrix: bool) -> None:
         row = torch.arange(14).reshape(1, 14)
         if matrix:
             row = row.unsqueeze(-1)
+        joints = row.bfloat16() if key == "action" else row
+        action = row + 1 if key == "action" else row.bfloat16()
         rec.record_frame({
-            "left_arm_joint_pos": row[:, :7],
-            "right_arm_joint_pos": row[:, 7:],
-        }, row + 1)
+            "left_arm_joint_pos": joints[:, :7],
+            "right_arm_joint_pos": joints[:, 7:],
+        }, action)
         if matrix:
             with pytest.raises(ValueError, match=key + r".*episode 0 frame 0"):
                 rec.flush_replay_frames()
@@ -308,8 +310,8 @@ def test_numeric_columns(tmp_path: Path, key: str, matrix: bool) -> None:
 def test_camera_metadata(tmp_path: Path, name: str) -> None:
     root = tmp_path / "run"
     key = f"observation.images.{name}"
-    lookup = Mock(return_value=name)
-    robot = Mock(camera_names=["top"], camera_lerobot_key=lookup)
+    lookup = {"top": name, "side": "unused"}.__getitem__
+    robot = Mock(camera_names=["top", "side"], camera_lerobot_key=lookup)
     features = {key: {"dtype": "video", "shape": (12, 16, 3)}}
     rec = Recorder(
         "local/test", str(root), features=features, robot_spec=robot
@@ -317,7 +319,10 @@ def test_camera_metadata(tmp_path: Path, name: str) -> None:
     with closing(rec):
         rec.start_recording()
         image = torch.zeros(1, 12, 16, 3, dtype=torch.uint8)
-        rec.record_frame({"top_camera_rgb": image}, torch.ones(1, 14))
+        rec.record_frame({
+            "top_camera_rgb": image,
+            "side_camera_rgb": image.bfloat16(),
+        }, torch.ones(1, 14))
         assert rec.save_streamed_replay_episode()
         rec.consolidate()
     meta = root / "meta"
