@@ -1987,26 +1987,26 @@ def test_retry_video_info(tmp_path: Path, method: str) -> None:
     assert not list(root.rglob("*.png"))
 
 
-@pytest.mark.parametrize("failure", ["flush", "late_change"])
-def test_stats_failure_keeps_pngs(tmp_path: Path, failure: str) -> None:
+@pytest.mark.parametrize("target", ["meta/stats.json", "videos", ".", None])
+def test_flush_failure_keeps_pngs(tmp_path: Path, target: str | None) -> None:
     root = _saved_root(tmp_path, 2)
     original = _png_contents(root)
-    stats = root / "meta/stats.json"
+    expected = root / (target or "meta/stats.json")
     real_fsync = os.fsync
 
     def fail_flush(descriptor: int) -> None:
         path = Path(f"/proc/self/fd/{descriptor}").readlink()
-        if failure == "flush" and path == stats:
+        if target is not None and path == expected:
             raise OSError(5, "Input/output error")
         real_fsync(descriptor)
-        if failure == "late_change" and path == stats.parent:
-            stats.write_text("{}")
+        if target is None and path == expected.parent:
+            expected.write_text("{}")
 
-    error = OSError if failure == "flush" else ValueError
+    error = OSError if target is not None else ValueError
     with (
         closing(_recorder(root, resume=True)) as recorder,
         patch("os.fsync", side_effect=fail_flush),
-        pytest.raises(error, match=r"stats\.json"),
+        pytest.raises(error, match=re.escape(str(expected))),
     ):
         recorder.consolidate(run_compute_stats=True)
     assert _png_contents(root) == original
