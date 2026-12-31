@@ -699,10 +699,6 @@ def _numeric_stat(value: object) -> bool:
     return all(map(_numeric_stat, value)) if isinstance(value, list) else type(value) in (int, float)
 
 
-def _same_json(saved: object, expected: object) -> bool:
-    return json.dumps(saved, sort_keys=True) == json.dumps(expected, sort_keys=True)
-
-
 def _metadata_record(path: Path, data: bytes, line: int = 1) -> dict:
     try:
         record = json.loads(data)
@@ -733,6 +729,7 @@ def _sync_file(descriptor: int, path: Path) -> None:
         raise OSError(exc.errno, exc.strerror or str(exc), str(path)) from exc
 
 
+_sorted_json = partial(json.dumps, sort_keys=True)
 _CLEANUP_SUFFIXES = (".pending-cleanup", ".mp_", ".parque_")
 _MEDIA_SUFFIXES = (".mp4", ".parquet")
 
@@ -2027,8 +2024,8 @@ class LeRobotRecorderManager:
                 with self._metadata_write_lock:
                     self._check_live_media(meta)
             timestamps_s[key] = self._check_camera_video(video, key, expected_rows)
-        path = self._require_episode_table(meta, episode_index)
-        media[path] = self._check_episode_rows(episode_index, timestamps_s, first_index)
+        path, state = self._check_episode_rows(episode_index, timestamps_s, first_index)
+        media[path] = state
         return media
 
     def _check_embedded_images(self, meta: LeRobotDatasetMetadata, episode_index: int) -> None:
@@ -2116,7 +2113,7 @@ class LeRobotRecorderManager:
 
     def _check_episode_rows(
         self, episode_index: int, timestamps_s: dict[str, np.ndarray], first_index: int, *, rebuilding: bool = False,
-    ) -> os.stat_result:
+    ) -> tuple[Path, os.stat_result]:
         import pyarrow as pa
         import pyarrow.parquet as pq
 
@@ -2189,7 +2186,7 @@ class LeRobotRecorderManager:
         if rows != expected_rows:
             raise ValueError(f"Dataset media {path} has {rows} rows, expected {expected_rows}")
 
-        return state
+        return path, state
 
     def _check_saved_metadata(self, meta: "LeRobotDatasetMetadata", *, sync: bool = False) -> dict[Path, os.stat_result]:
         from lerobot.common.datasets.utils import flatten_dict
@@ -2218,10 +2215,14 @@ class LeRobotRecorderManager:
                         raise ValueError(f"Invalid statistic {key} in {stats}: {exc}") from exc
                     if not torch.equal(actual, value):
                         raise ValueError(f"Statistic {key} in {stats} does not match loaded statistics")
-            if not _same_json(_metadata_record(info, files[info].read()), meta.info):
+            saved_info = _metadata_record(info, files[info].read())
+            if _sorted_json(saved_info) != _sorted_json(meta.info) or any(
+                tuple(saved_info["features"][key].get("names") or ()) != tuple(meta.features[key].get("names") or ())
+                for key in meta.camera_keys
+            ):
                 raise ValueError(f"{info} does not match loaded metadata")
             rows = [_metadata_record(episodes, data, i) for i, data in enumerate(files[episodes], 1)]
-            if not _same_json(rows, meta.episodes):
+            if _sorted_json(rows) != _sorted_json(meta.episodes):
                 raise ValueError(f"{episodes} does not match loaded episodes")
             if _read_task_map(tasks, files[tasks]) != meta.tasks:
                 raise ValueError(f"{tasks} does not match loaded tasks")
@@ -2250,11 +2251,11 @@ class LeRobotRecorderManager:
         return image_dirs
 
     def _cleanup_verified_images(
-        self, media: dict[Path, os.stat_result], sources: Mapping[Path, tuple[int, str, os.stat_result]],
+        self, media: dict[Path, os.stat_result], image_dirs: Mapping[Path, tuple[int, str, os.stat_result]],
         *, replay: bool,
     ) -> None:
         meta = self.dataset.meta
-        self._check_cleanup_markers(*sources)
+        self._check_cleanup_markers(*image_dirs)
         root = self.root.resolve()
         directories = {root.parent, root, root / "meta"}
         for path, before in media.items():
@@ -2287,17 +2288,21 @@ class LeRobotRecorderManager:
                 if _file_state(before) != _file_state(path.lstat()):
                     kind = "Camera video" if path.suffix == ".mp4" else "Dataset file"
                     raise ValueError(f"{kind} changed after validation: {path}")
-            for folder, (_, _, before) in sources.items():
+            for folder, (_, _, before) in image_dirs.items():
                 self._require_unlinked_path(folder)
                 if _file_state(before) != _file_state(folder.lstat()):
                     raise ValueError(f"Camera image directory changed after validation: {folder}")
-            for folder, (index, key, _) in sources.items():
-                for frame in range(meta.episodes[index]["length"]):
-                    self.dataset._get_image_file_path(index, key, frame).unlink(missing_ok=True)
-                if any(folder.iterdir()):
-                    print(f"[LeRobotRecorder] Kept additional files in {folder}")
-                else:
-                    folder.rmdir()
+            self._remove_verified_images(image_dirs)
+
+    def _remove_verified_images(self, image_dirs: Mapping[Path, tuple[int, str, os.stat_result]]) -> None:
+        meta = self.dataset.meta
+        for folder, (index, key, _) in image_dirs.items():
+            for frame in range(meta.episodes[index]["length"]):
+                self.dataset._get_image_file_path(index, key, frame).unlink(missing_ok=True)
+            if any(folder.iterdir()):
+                print(f"[LeRobotRecorder] Kept additional files in {folder}")
+            else:
+                folder.rmdir()
 
     def _check_encoding_sources(self, episode_index: int) -> None:
         meta = self.dataset.meta
@@ -2629,7 +2634,7 @@ class LeRobotRecorderManager:
                 try:
                     self._require_unlinked_path(info)
                     with _open_regular_file(info) as source:
-                        if _same_json(json.load(source), updated):
+                        if _sorted_json(json.load(source)) == _sorted_json(updated):
                             meta.info = updated
                 except (OSError, ValueError) as check_error:
                     error.add_note(f"Could not check {info}: {check_error}")

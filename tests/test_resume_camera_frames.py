@@ -2061,6 +2061,7 @@ def test_late_video_change_preserves_entire_batch(tmp_path: Path) -> None:
     ("meta/episodes.jsonl", b'{}\n{', r"episodes\.jsonl.*2"),
     ("meta/tasks.jsonl", b'{"task":"broken"}', r"tasks\.jsonl.*1"),
     ("meta/info.json", b"{", r"info\.json"),
+    ("meta/info.json", b"axes", r"info\.json"),
     ("meta/info.json", b"float", r"info\.json"),
     ("meta/episodes.jsonl", b"bool", r"episodes\.jsonl"),
     ("meta/stats.json", b"{", r"stats\.json"),
@@ -2077,6 +2078,12 @@ def test_replay_rejects_damaged_files(
     path = root / file
     if path.name == "stats.json":
         path.write_text('{"x":[1]}')
+    elif damage == b"axes":
+        info = json.loads(path.read_text())
+        camera = info["features"][REAR_KEY]
+        camera["names"] = dict.fromkeys(camera["names"])
+        path.write_text(json.dumps(info))
+        damage = json.dumps(info, sort_keys=True).encode()
     with closing(_recorder(root, resume=True)) as rec:
         if damage == b"float":
             info = json.loads(path.read_text())
