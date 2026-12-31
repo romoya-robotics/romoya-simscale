@@ -1985,29 +1985,57 @@ def test_retry_video_info(tmp_path: Path, method: str) -> None:
     assert not list(root.rglob("*.png"))
 
 
-@pytest.mark.parametrize("target", ["meta/stats.json", "videos", ".", None])
-def test_flush_failure_keeps_pngs(tmp_path: Path, target: str | None) -> None:
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("case", [
+    "meta/stats.json", "meta/info.json", "meta/episodes.jsonl",
+    "meta/tasks.jsonl", "meta", "videos", "videos/chunk-000", REAR_VIDEO,
+    f"videos/chunk-000/{REAR_KEY}", "data", "data/chunk-000",
+    "data/chunk-000/episode_000000.parquet", ".", "..",
+    "alter_stats", "alter_mp4",
+])
+def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     root = _saved_root(tmp_path, 2)
     original = _png_contents(root)
-    expected = root / (target or "meta/stats.json")
-    real_fsync = os.fsync
+    stats = root / "meta/stats.json"
+    if replay and case in ("meta/stats.json", "alter_stats"):
+        stats.write_text('{"x":[1]}')
+    late = {"alter_stats": stats, "alter_mp4": root / FRONT_VIDEO}
+    target = late.get(case, (root / case).resolve())
+    last = "episode_000000.mp4" if replay else "episode_000001.mp4"
+    last_video = (root / REAR_VIDEO).with_name(last)
+    sync = os.fsync
 
-    def fail_flush(descriptor: int) -> None:
-        path = Path(f"/proc/self/fd/{descriptor}").readlink()
-        if target is not None and path == expected:
+    def fail(fd: int) -> None:
+        path = Path(f"/proc/self/fd/{fd}").readlink()
+        if case not in late and path == target:
             raise OSError(5, "Input/output error")
-        real_fsync(descriptor)
-        if target is None and path == expected.parent:
-            expected.write_text("{}")
+        sync(fd)
+        if case == "alter_stats" and path == stats.parent:
+            stats.write_text("{}")
+        if case == "alter_mp4" and path == last_video:
+            target.write_bytes(b"corrupt")
 
-    error = OSError if target is not None else ValueError
+    error = ValueError if case in late else OSError
+    reason = "video changed" if case == "alter_mp4" else re.escape(str(target))
     with (
-        closing(_recorder(root, resume=True)) as recorder,
-        patch("os.fsync", side_effect=fail_flush),
-        pytest.raises(error, match=re.escape(str(expected))),
+        closing(_recorder(root, resume=True)) as rec,
+        patch("os.fsync", fail),
+        pytest.raises(error, match=reason),
     ):
-        recorder.consolidate(run_compute_stats=True)
+        if replay:
+            rec.encode_replay_episode_and_cleanup(0)
+        else:
+            rec.consolidate(run_compute_stats=True)
     assert _png_contents(root) == original
+    if case == "alter_mp4":
+        with closing(_recorder(root, resume=True)) as resumed:
+            resumed.consolidate(run_compute_stats=True)
+        assert not list(root.rglob("*.png"))
+        videos = list((root / "videos").rglob("*.mp4"))
+        assert len(videos) == 4
+        for video_path in videos:
+            with av.open(str(video_path)) as video:
+                assert len(list(video.decode(video=0))) == 2
 
 
 @pytest.mark.parametrize("column,value", [
@@ -2027,34 +2055,6 @@ def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
         with pytest.raises(ValueError, match=rf" {re.escape(column)} for "):
             recorder.consolidate(run_compute_stats=True)
     assert _png_contents(root) == original
-
-
-def test_late_video_change_preserves_entire_batch(tmp_path: Path) -> None:
-    root = _saved_root(tmp_path, 2)
-    original = _png_contents(root)
-    last = (root / REAR_VIDEO).with_name("episode_000001.mp4")
-    real_fsync = os.fsync
-
-    def damage_first_video(descriptor: int) -> None:
-        real_fsync(descriptor)
-        if Path(f"/proc/self/fd/{descriptor}").readlink() == last:
-            (root / FRONT_VIDEO).write_bytes(b"corrupt")
-
-    with (
-        closing(_recorder(root, resume=True)) as recorder,
-        patch("os.fsync", side_effect=damage_first_video),
-        pytest.raises(ValueError, match="video changed"),
-    ):
-        recorder.consolidate(run_compute_stats=True)
-    assert _png_contents(root) == original
-    with closing(_recorder(root, resume=True)) as resumed:
-        resumed.consolidate(run_compute_stats=True)
-    assert not list(root.rglob("*.png"))
-    videos = list((root / "videos").rglob("*.mp4"))
-    assert len(videos) == 4
-    for video_path in videos:
-        with av.open(str(video_path)) as video:
-            assert len(list(video.decode(video=0))) == 2
 
 
 @pytest.mark.parametrize("file,damage,reason", [
