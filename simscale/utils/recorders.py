@@ -33,7 +33,7 @@ from isaaclab.envs import ManagerBasedEnv
 from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManagerCfg
 
 from simscale.configs.schema import RecordingCfg
-from simscale.datasets.metadata import is_finalized_success
+from simscale.datasets.metadata import PENDING_FLUSH, check_lerobot_flush, is_finalized_success
 from simscale.robot.spec import get_robot
 from simscale.utils.video_tools import working_video_tools_on_path
 from simscale.utils.frame_buffer import DiskFrameBuffer
@@ -857,16 +857,6 @@ class RecordingDataset(LeRobotDataset):
         super()._save_episode_table(episode_buffer, episode_index)
         _check_training_tables(self.meta, episode_index + 1, appending=True)
 
-    @staticmethod
-    def _check_rows(
-        detail: str, start: int, actual: np.ndarray, expected: int | float | np.ndarray, matches: np.ndarray,
-    ) -> None:
-        if matches.all():
-            return
-        first = int(matches.argmin())
-        target = expected[first] if isinstance(expected, np.ndarray) else expected
-        raise ValueError(f"row {start + first}: {actual[first]}, expected {target}. {detail}")
-
     def _check_times(
         self, detail: str, start: int, table_s: np.ndarray, ticks: np.ndarray, step_s: Fraction, *, video: bool,
     ) -> None:
@@ -879,11 +869,14 @@ class RecordingDataset(LeRobotDataset):
         matches = gaps_s < limit_s
         rounding_s = 4 * np.spacing(np.abs(expected_s) + limit_s)
         for i in np.flatnonzero(np.abs(gaps_s - limit_s) <= rounding_s):
-            gap_s = abs(Fraction(float(table_s[i])) - int(ticks[i]) * step_s)
+            gap_s = abs(Fraction(table_s[i].item()) - int(ticks[i]) * step_s)
             matches[i] = gap_s < Fraction(str(limit_s)) if video else gap_s <= Fraction(str(limit_s))
         if video:
             matches &= np.abs(np.subtract(table_s, expected_s, dtype=np.float32)) < limit_s
-        self._check_rows(detail, start, table_s, expected_s, matches)
+        if not matches.all():
+            first = int(matches.argmin())
+            target_s = int(ticks[first]) * step_s
+            raise ValueError(f"row {start + first}: {table_s[first].item()} s, expected {target_s} s. {detail}")
 
     def _episode_times_s(self, episode_index: int) -> np.ndarray:
         import pyarrow as pa
@@ -901,51 +894,6 @@ class RecordingDataset(LeRobotDataset):
             raise ValueError(f"Dataset media {path} has {len(times_s)} rows, expected {length}")
         return times_s
 
-    def _check_camera_video(self, path: Path, key: str, expected_frames: int) -> tuple[np.ndarray, Fraction]:
-        import av
-
-        height, width = self.meta.features[key]["shape"][:2]
-        fps = Fraction(str(self.fps))
-        tolerance_s = Fraction(str(self.tolerance_s))
-        try:
-            with av.open(str(path)) as video:
-                streams = len(video.streams.video), len(video.streams.audio)
-                if streams != (1, 0):
-                    raise _InvalidCameraVideo(f"Video and audio stream counts {streams} in {path}, expected (1, 0)")
-                stream = video.streams.video[0]
-                if stream.codec_context is None:
-                    raise RuntimeError(f"No decoder available for {path}")
-                brand = video.metadata.get("major_brand")
-                if "mp4" not in video.format.name.split(",") or brand not in ("isom", "mp41", "mp42"):
-                    raise _InvalidCameraVideo(f"Expected MP4 in {path}, got {video.format.name} with brand {brand!r}")
-                if stream.frames != expected_frames:
-                    raise _InvalidCameraVideo(f"Video {path} reports {stream.frames}/{expected_frames} frames")
-                rate = stream.average_rate
-                if rate != _ffmpeg_rate(self.fps):
-                    raise _InvalidCameraVideo(f"Video {path} has {rate} fps, expected {self.fps}")
-                codec = stream.codec_context.name
-                stream.codec_context.options = {"err_detect": "explode"}
-                ticks: list[int] = []
-                for decoded, frame in enumerate(video.decode(stream)):
-                    if frame.is_corrupt:
-                        raise _InvalidCameraVideo(f"Corrupt frame {decoded} in {path}")
-                    if codec != "h264" or frame.format.name != "yuv420p":
-                        raise _InvalidCameraVideo(f"Unexpected {codec} {frame.format.name} in {path}, expected h264 yuv420p")
-                    if (frame.height, frame.width) != (height, width):
-                        raise _InvalidCameraVideo(f"{path} frame {decoded} is {frame.width}x{frame.height}, expected {width}x{height}")
-                    pts_s = None if frame.pts is None or frame.time_base is None else frame.pts * frame.time_base
-                    expected_s = Fraction(decoded, fps)
-                    if pts_s is None or frame.time_base != stream.time_base or abs(pts_s - expected_s) >= tolerance_s:
-                        raise _InvalidCameraVideo(f"{path} frame {decoded} timestamp {pts_s} s, expected {expected_s} s")
-                    ticks.append(frame.pts)
-                if len(ticks) != expected_frames:
-                    raise _InvalidCameraVideo(f"Decoded {len(ticks)}/{expected_frames} frames from {path}")
-                return np.asarray(ticks), stream.time_base
-        except (av.error.InvalidDataError, av.error.EOFError) as exc:
-            raise _InvalidCameraVideo(f"Cannot decode camera video {path}: {exc}") from exc
-        except (OSError, av.FFmpegError) as exc:
-            raise RuntimeError(f"Cannot read camera video {path}: {exc}") from exc
-
     def encode_episode_videos(self, episode_index: int) -> dict[str, str]:
         """Escape literal percent signs before LeRobot appends FFmpeg's frame_%06d.png pattern."""
         paths: dict[str, str] = {}
@@ -960,10 +908,10 @@ class RecordingDataset(LeRobotDataset):
             folder = self._get_image_file_path(episode_index, key, 0).parent
             escaped = Path(str(folder).replace("%", "%%"))
             video.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".encoding-", dir=video.parent) as staging:
+            with tempfile.TemporaryDirectory(prefix=f".encoding-episode-{episode_index}-", dir=video.parent) as staging:
                 candidate = Path(staging) / "video.MP4"
                 encode_video_frames(escaped, candidate, _ffmpeg_rate(self.fps), vcodec="libx264")
-                ticks, step_s = self._check_camera_video(candidate, key, len(table_s))
+                ticks, step_s = LeRobotRecorderManager.check_camera_video(self, candidate, key, len(table_s))
                 self._check_times(f"Video timestamp mismatch for episode {episode_index} camera {key}",
                                   0, table_s, ticks, step_s, video=True)
                 video.hardlink_to(candidate)
@@ -1041,7 +989,7 @@ class LeRobotRecorderManager:
         self._robot_spec = robot_spec or get_robot("yam")
         self.repo_id = repo_id
         self.root = Path(root).absolute()
-        self._flush_marker = self.root / "meta/.pending-flush"
+        self._flush_marker = self.root / PENDING_FLUSH
         for folder in (self.root, self.root.resolve()):
             if any(marker in str(folder) for marker in ("::", "$", "*", "?", "[")):
                 raise ValueError(f"Ambiguous recording root for Datasets: {folder}")
@@ -1105,7 +1053,7 @@ class LeRobotRecorderManager:
         self.features = features
 
         if resume and self.root.exists():
-            self._check_write_target(self._flush_marker)
+            check_lerobot_flush(self.root)
             self._check_metadata_targets()
             info_path = self.root / "meta" / "info.json"
             if info_path.is_file():
@@ -1533,7 +1481,7 @@ class LeRobotRecorderManager:
                 detail = f"Missing video {video_path}"
                 if video_path.is_file():
                     try:
-                        video_ticks[video_key] = self.dataset._check_camera_video(video_path, video_key, expected_frames)
+                        video_ticks[video_key] = self.check_camera_video(self.dataset, video_path, video_key, expected_frames)
                         continue
                     except _InvalidCameraVideo as exc:
                         detail = str(exc)
@@ -1995,6 +1943,7 @@ class LeRobotRecorderManager:
         buffers = self._replay_episode_buffers
         if buffers and (env_id not in buffers or buffers[env_id]["episode_index"] != self._episode_count):
             raise ValueError("Save replay slots in their reserved episode order")
+        self._check_replay_encodes(max_pending_video_encodes)
         self.flush_replay_frames(wait_for_images=True, env_ids=[env_id])
         if buffers:
             self.dataset.episode_buffer = buffers[env_id]
@@ -2010,23 +1959,23 @@ class LeRobotRecorderManager:
         self._episode_count += 1
         buffers.pop(env_id, None)
         self._reset_env_buffer(env_id)
-        self._queue_replay_episode_encode(
-            episode_index,
-            max_pending=max_pending_video_encodes,
-        )
+        self._queue_replay_episode_encode(episode_index)
         print(
             f"[LeRobotRecorder] Saved streamed replay episode {episode_index} "
             f"({count} frames); queued video encoding"
         )
         return True
 
-    def _queue_replay_episode_encode(self, episode_index: int, *, max_pending: int) -> None:
+    def _check_replay_encodes(self, max_pending: int = 1, *, wait: bool = True) -> None:
         if max_pending < 1:
             raise ValueError("max_pending_video_encodes must be at least 1")
         pending = self._pending_replay_encodes
-        while pending and (len(pending) >= max_pending or pending[0].done()):
+        while pending and (pending[0].done() or (wait and len(pending) >= max_pending)):
             pending[0].result()
             pending.popleft()
+
+    def _queue_replay_episode_encode(self, episode_index: int) -> None:
+        pending = self._pending_replay_encodes
         if self._replay_encode_executor is None:
             self._replay_encode_executor = ThreadPoolExecutor(max_workers=1)
         previous = pending[-1] if pending else None
@@ -2074,6 +2023,54 @@ class LeRobotRecorderManager:
             actual = "no pixels" if frame is None else f"{frame.shape} {frame.dtype}"
             raise OSError(f"Cannot decode {path} as a {width}x{height} 8-bit RGB image. Got {actual}")
 
+    @staticmethod
+    def check_camera_video(
+        dataset: LeRobotDataset, path: Path, key: str, expected_frames: int,
+    ) -> tuple[np.ndarray, Fraction]:
+        import av
+
+        height, width = dataset.meta.features[key]["shape"][:2]
+        fps = Fraction(str(dataset.fps))
+        tolerance_s = Fraction(str(dataset.tolerance_s))
+        try:
+            with av.open(str(path)) as video:
+                streams = len(video.streams.video), len(video.streams.audio)
+                if streams != (1, 0):
+                    raise _InvalidCameraVideo(f"Video and audio stream counts {streams} in {path}, expected (1, 0)")
+                stream = video.streams.video[0]
+                if stream.codec_context is None:
+                    raise RuntimeError(f"No decoder available for {path}")
+                brand = video.metadata.get("major_brand")
+                if "mp4" not in video.format.name.split(",") or brand not in ("isom", "mp41", "mp42"):
+                    raise _InvalidCameraVideo(f"Expected MP4 in {path}, got {video.format.name} with brand {brand!r}")
+                if stream.frames != expected_frames:
+                    raise _InvalidCameraVideo(f"Video {path} reports {stream.frames}/{expected_frames} frames")
+                rate = stream.average_rate
+                if rate != _ffmpeg_rate(dataset.fps):
+                    raise _InvalidCameraVideo(f"Video {path} has {rate} fps, expected {dataset.fps}")
+                codec = stream.codec_context.name
+                stream.codec_context.options = {"err_detect": "explode"}
+                ticks: list[int] = []
+                for decoded, frame in enumerate(video.decode(stream)):
+                    if frame.is_corrupt:
+                        raise _InvalidCameraVideo(f"Corrupt frame {decoded} in {path}")
+                    if codec != "h264" or frame.format.name != "yuv420p":
+                        raise _InvalidCameraVideo(f"Unexpected {codec} {frame.format.name} in {path}, expected h264 yuv420p")
+                    if (frame.height, frame.width) != (height, width):
+                        raise _InvalidCameraVideo(f"{path} frame {decoded} is {frame.width}x{frame.height}, expected {width}x{height}")
+                    pts_s = None if frame.pts is None or frame.time_base is None else frame.pts * frame.time_base
+                    expected_s = Fraction(decoded, fps)
+                    if pts_s is None or frame.time_base != stream.time_base or abs(pts_s - expected_s) >= tolerance_s:
+                        raise _InvalidCameraVideo(f"{path} frame {decoded} timestamp {pts_s} s, expected {expected_s} s")
+                    ticks.append(frame.pts)
+                if len(ticks) != expected_frames:
+                    raise _InvalidCameraVideo(f"Decoded {len(ticks)}/{expected_frames} frames from {path}")
+                return np.asarray(ticks), stream.time_base
+        except (av.error.InvalidDataError, av.error.EOFError) as exc:
+            raise _InvalidCameraVideo(f"Cannot decode camera video {path}: {exc}") from exc
+        except (OSError, av.FFmpegError) as exc:
+            raise RuntimeError(f"Cannot read camera video {path}: {exc}") from exc
+
     def _check_video_links(self, video: Path, saved: os.stat_result) -> None:
         if saved.st_nlink > 1 and self._checked_video_links.get(video.resolve()) != _file_state(saved):
             with self._metadata_write_lock:
@@ -2092,7 +2089,7 @@ class LeRobotRecorderManager:
             saved = video.stat()
             media[video] = saved
             self._check_video_links(video, saved)
-            video_ticks[key] = self.dataset._check_camera_video(video, key, expected_rows)
+            video_ticks[key] = self.check_camera_video(self.dataset, video, key, expected_rows)
         path, state = self._check_episode_rows(episode_index, video_ticks, first_index)
         media[path] = state
         return media
@@ -2162,18 +2159,32 @@ class LeRobotRecorderManager:
             raise ValueError(f"Cannot read embedded images from {path}: {exc}") from exc
         self._checked_image_tables[path] = state
 
+    @staticmethod
+    def _check_rows(
+        detail: str, start: int, actual: np.ndarray, expected: int | float | np.ndarray, matches: np.ndarray,
+    ) -> None:
+        if matches.all():
+            return
+        first = int(matches.argmin())
+        target = expected[first] if isinstance(expected, np.ndarray) else expected
+        raise ValueError(f"row {start + first}: {actual[first]}, expected {target}. {detail}")
+
     def _check_timestamp_spacing(self, episode_index: int, start: int, times_s: np.ndarray) -> None:
         limit_s = self.dataset.tolerance_s
         step_s = 1 / self.dataset.fps
-        gaps_s = np.diff(times_s.astype(np.float64))
+        floating = times_s.dtype.kind == "f"
+        gaps_s = np.diff(times_s.astype(np.float64 if floating else np.int64, copy=False))
         errors_s = np.abs(gaps_s - step_s)
         matches = errors_s <= limit_s
         for i in np.flatnonzero(np.abs(errors_s - limit_s) <= 4 * np.spacing(step_s + limit_s)):
-            gap_s = Fraction(float(times_s[i + 1])) - Fraction(float(times_s[i]))
+            gap_s = Fraction(times_s[i + 1].item()) - Fraction(times_s[i].item())
             matches[i] = abs(gap_s - 1 / Fraction(str(self.dataset.fps))) <= Fraction(str(limit_s))
-        matches &= np.abs(np.diff(times_s.astype(np.float32, copy=False)) - step_s) <= limit_s
-        self.dataset._check_rows(f"Wrong timestamp spacing for episode {episode_index}",
-                                 start + 1, gaps_s, step_s, matches)
+        reader_gaps_s = np.diff(times_s.astype(np.float32, copy=False)) if floating else gaps_s
+        matches &= np.abs(reader_gaps_s.astype(np.float32, copy=False) - np.float32(step_s)) <= limit_s
+        self._check_rows(
+            f"Wrong timestamp spacing for episode {episode_index}",
+            start + 1, gaps_s, step_s, matches,
+        )
 
     def _check_episode_rows(
         self, episode_index: int, video_ticks: dict[str, tuple[np.ndarray, Fraction]], first_index: int, *, rebuilding: bool = False,
@@ -2211,12 +2222,12 @@ class LeRobotRecorderManager:
                             raise ValueError(f"Nonfinite value in {name} for episode {episode_index}")
                     frames = np.arange(rows, rows + batch.num_rows)
                     episodes = batch.column("episode_index").to_numpy()
-                    self.dataset._check_rows(
+                    self._check_rows(
                         f"Wrong episode_index for episode {episode_index}",
                         rows, episodes, episode_index, episodes == episode_index,
                     )
                     indices = batch.column("frame_index").to_numpy()
-                    self.dataset._check_rows(
+                    self._check_rows(
                         f"Wrong frame_index for episode {episode_index}",
                         rows, indices, frames, indices == frames,
                     )
@@ -2229,7 +2240,7 @@ class LeRobotRecorderManager:
                     self.dataset._check_times(f"Wrong timestamp for episode {episode_index}", rows, times_s,
                                               frames, 1 / Fraction(str(meta.fps)), video=False)
                     self._check_timestamp_spacing(
-                        episode_index, rows - len(previous_s), np.concatenate((previous_s, times_s)),
+                        episode_index, rows - len(previous_s), np.concatenate((previous_s, times_s)) if rows else times_s,
                     )
                     previous_s = times_s[-1:]
                     if rate is not None:
@@ -2409,8 +2420,10 @@ class LeRobotRecorderManager:
             self._check_video_links(video, saved)
             existing[key] = video
         if existing and len(existing) < len(meta.video_keys):
-            video_ticks = {key: self.dataset._check_camera_video(video, key, meta.episodes[episode_index]["length"])
-                           for key, video in existing.items()}
+            length = meta.episodes[episode_index]["length"]
+            video_ticks = {
+                key: self.check_camera_video(self.dataset, video, key, length) for key, video in existing.items()
+            }
             self._check_episode_rows(episode_index, video_ticks, first, rebuilding=True)
 
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
@@ -2439,9 +2452,7 @@ class LeRobotRecorderManager:
 
     def wait_for_pending_replay_encodes(self) -> None:
         """Wait for outstanding video encodes and surface worker failures."""
-        while self._pending_replay_encodes:
-            self._pending_replay_encodes[0].result()
-            self._pending_replay_encodes.popleft()
+        self._check_replay_encodes()
 
     def save_episode(self, env_id: int = 0, encode_videos: bool = False) -> bool:
         """Save one environment's buffered episode to disk.
@@ -2606,6 +2617,7 @@ class LeRobotRecorderManager:
             targets = self._video_targets(episode_index)
             for target in targets:
                 self._check_write_target(target)
+            self._check_replay_encodes(wait=False)
             if episode_index == self._first_resumed_episode:
                 path = self.root / "meta/episodes.jsonl"
                 with path.open("r+b") as episodes:

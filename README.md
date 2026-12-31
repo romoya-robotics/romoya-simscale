@@ -488,7 +488,7 @@ Consolidation and streamed replay recheck the PNG sequence before encoding a mis
 
 Resume and consolidation check every Parquet table, even after PNG cleanup. They verify episode numbers, frame numbers and global row indices. They reject nulls and nonfinite values. Each episode must list exactly the tasks its rows use, once each. Each task must appear in `meta/tasks.jsonl`.
 
-Before saving and on readback, the recorder checks each timestamp against `frame_index / fps` seconds. Each timestamp and each gap between consecutive frames must be within 0.1 ms of the expected value. Gaps must also pass this check in LeRobot's 32-bit arithmetic. Video lookup requires a floating-point timestamp column. Video timestamps must differ from the table by **less than 0.1 ms**, both before and after conversion to LeRobot's 32-bit timestamps. Resume checks this limit for missing videos before rebuilding them.
+Before saving and on readback, the recorder checks each timestamp against `frame_index / fps` seconds. Each timestamp and each gap between consecutive frames must be within 0.1 ms of the expected value. The recorder also checks gaps using LeRobot's arithmetic. LeRobot rounds floating-point timestamps to 32 bits before subtracting them. For integer timestamps it subtracts first, then rounds the gap. Video lookup requires a floating-point timestamp column. Video timestamps must differ from the table by **less than 0.1 ms**, both before and after conversion to LeRobot's 32-bit timestamps. Resume checks this limit for missing videos before rebuilding them.
 
 The recorder encodes each missing video in a temporary directory beside its destination. It decodes the result before publishing it with a hard link. Use storage that supports hard links. If encoding fails, keep the PNGs and any previously verified videos. An abrupt stop can leave a `.encoding-*/video.MP4` file beside the destination. Once the recorder has stopped, move leftover staging directories outside the recording before copying or uploading it. Never use a staged file as a finished video.
 
@@ -508,9 +508,9 @@ If a video is missing or resume moved it to `.resume_quarantine/`, check the PNG
 
 Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the source frames are gone, repeating cleanup still validates the saved table rows, even if notes remain in the camera folders. It skips the next table path check and does not encode or decode the videos again.
 
-After a background replay failure, later queued episodes keep their PNGs. Waiting for replay or closing the recorder reports the original error.
+Streamed replay checks for background failures before flushing images for a save and again before writing episode metadata. If a worker has failed at either check, the save raises the original error. Episodes already queued keep their PNGs. Waiting for replay or closing the recorder also reports the error.
 
-If `meta/.pending-flush` exists, resume and cleanup stop. The recorder creates this marker before flushing the files and removes it before deleting PNGs. A disk error or interruption can leave the marker in place. A second flush can succeed even after data loss.
+If `meta/.pending-flush` exists, resume and cleanup stop. Generation with `--resume --save_lerobot` checks the marker before changing the paired HDF5 file or clearing the completion flag. The recorder creates this marker before flushing the files and removes it before deleting PNGs. A disk error or interruption can leave the marker in place. A second flush can succeed even after data loss.
 
 Stop the writer and back up the recording. Repair the storage and verify affected files against a matching backup. If the failed path is unknown, check the entire recording. Restore damaged files. For a suspect video, you can instead verify every source PNG and move the video outside the dataset. Remove the marker only after verification and repairs. Reopen the recording and run `consolidate()` to rebuild missing videos.
 

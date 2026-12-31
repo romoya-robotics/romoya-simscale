@@ -1,6 +1,8 @@
 import gc
 import json
 import os
+import runpy
+import sys
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
@@ -53,6 +55,43 @@ def _episode(*steps: int, **fields: object) -> EpisodeData:
     episode.seed = 42
     episode.success = True
     return episode
+
+
+def test_paired_resume_after_flush_error(tmp_path: Path) -> None:
+    root = tmp_path / "job"
+    meta = root / "lerobot_mimic_job/meta"
+    meta.mkdir(parents=True)
+    (meta / ".pending-flush").touch()
+    (meta / "info.json").write_text('{"total_episodes":0}')
+    flag = root / ".generation_complete"
+    flag.write_text("complete")
+    state = root / "mimic_state_job.hdf5"
+    with closing(_open(state)) as writer:
+        episode = _episode(7, processed_actions=torch.tensor([7]),
+                           initial_state={"x": torch.zeros(1)})
+        writer.write_episode(episode, StreamWriteMode.LAST)
+    before = state.read_bytes()
+    source = tmp_path / "source.hdf5"
+    with h5py.File(source, "w") as file:
+        for key in ("eef_pose", "object_pose", "target_eef_pose",
+                    "subtask_term_signals"):
+            file[f"data/demo_0/obs/datagen_info/{key}"] = [1]
+    script = Path(__file__).parents[1] / "scripts/mimic/generate_dataset.py"
+    args = [str(script), "--seed", "42", "--device", "cpu", "--asset", "pot=.",
+            "--resume", "--save_lerobot", "--task", "PutPotOnCooktop-Mimic-v0",
+            "--input_file", str(source), "--output_root", str(root)]
+    stubs = {name: Mock() for name in (
+        "simscale.envs.tasks", "simscale.envs.mimic",
+        "simscale.utils.task_creation", "isaaclab_mimic.datagen.generation",
+    )}
+    with (
+        patch.object(sys, "argv", args), patch.dict(sys.modules, stubs),
+        patch("simscale.envs.launcher.launch_app"),
+        pytest.raises(ValueError, match=r"meta/\.pending-flush"),
+    ):
+        runpy.run_path(str(script))["main"]()
+    assert flag.read_text() == "complete"
+    assert state.read_bytes() == before
 
 
 def _exit_before_first_episode(path: Path, source: Path) -> None:
