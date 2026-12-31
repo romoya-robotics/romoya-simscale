@@ -701,7 +701,7 @@ _MEDIA_SUFFIXES = (".mp4", ".parquet")
 
 def _check_camera_key(key: str) -> None:
     if (
-        not isinstance(key, str) or key in ("", ".", "..") or "::" in key
+        not isinstance(key, str) or key in ("", ".", "..") or "\x00" in key or "::" in key
         or Path(key).name != key or key.endswith(_CLEANUP_SUFFIXES + _MEDIA_SUFFIXES)
     ):
         raise ValueError(f"Unsafe camera key: {key!r}")
@@ -1060,6 +1060,7 @@ class LeRobotRecorderManager:
         }
         self._observation_keys = {src for src, dst in self._image_keys.items() if dst in self._camera_sizes}
         if "observation.state" in self._storage_dtypes:
+            self._bimanual_state = tuple(self.dataset.meta.features["observation.state"]["shape"]) == (14,)
             self._observation_keys.update(("left_arm_joint_pos", "right_arm_joint_pos",
                                            "left_gripper_state", "right_gripper_state"))
         print(f"[LeRobotRecorder] Initialized with {len(features)} features")
@@ -1645,7 +1646,7 @@ class LeRobotRecorderManager:
                 (``left_arm_joint_pos``, ``right_arm_joint_pos``, the gripper states,
                 and the camera RGB tensors) are batched with a leading environment
                 dimension, i.e. shape ``(num_envs, ...)``.
-            action: Action tensor of shape ``(num_envs, 14)``. A 1-D ``(14,)`` action
+            action: Action tensor of shape ``(num_envs, width)`` (default width 14). A flat action
                 is treated as a single environment.
             env_ids (Sequence[int] | None): Slots to record from the full observation
                 and action batches. None records all slots.
@@ -1681,12 +1682,11 @@ class LeRobotRecorderManager:
 
         Args:
             policy_obs: The ``policy`` observation group, batched over environments.
-            actions_np: Actions of shape ``(num_envs, 14)``, or None if omitted.
+            actions_np: Batched actions, or None if the dataset omits actions.
             env_id: Environment index whose slice is extracted.
 
         Returns:
             The numeric columns and available RGB observations for this environment.
-            The save path checks retained rows against the dataset schema.
         """
         frame = {}
         if actions_np is not None:
@@ -1708,6 +1708,18 @@ class LeRobotRecorderManager:
 
         target = self._storage_dtypes.get("observation.state")
         if target is not None and left_joint_pos is not None and right_joint_pos is not None:
+            if self._bimanual_state:
+                arms = left_joint_pos.shape, right_joint_pos.shape
+                grippers = getattr(left_gripper, "shape", None), getattr(right_gripper, "shape", None)
+                if not (
+                    arms == ((7,), (7,)) and grippers == (None, None)
+                    or arms == ((6,), (6,)) and grippers[0] in ((), (1,)) and grippers[1] in ((), (1,))
+                ):
+                    frame["_shape_error"] = (
+                        "observation.state", f"has arms {arms} and grippers {grippers}. "
+                        "Expected two (7,) arms or two (6,) arms with one scalar or (1,) gripper each",
+                    )
+                    return frame
             join_dtype = object if target.kind in "iu" else None
             if left_gripper is not None and right_gripper is not None:
                 state = np.concatenate([
@@ -1731,6 +1743,13 @@ class LeRobotRecorderManager:
                     img = np.asarray(img)
                 if img.ndim == 4:
                     img = img[env_id]
+                factor = self._image_downsample_factor
+                if img.ndim != 3 or img.shape[2] != 3 or min(img.shape[:2]) < factor:
+                    height, width = self._camera_sizes[dst_key]
+                    frame["_shape_error"] = (
+                        dst_key, f"has input shape {img.shape}. Expected {width}x{height} RGB after downsampling by {factor}",
+                    )
+                    return frame
                 if img.dtype != np.uint8:
                     if img.max() <= 1.0:
                         img = (img * 255).astype(np.uint8)
@@ -1796,7 +1815,7 @@ class LeRobotRecorderManager:
                             full = True
                         if full:
                             self.dataset._wait_image_writer()
-                    self._add_checked_frame(frames[index])
+                    self._add_checked_frame(frames[index], first_in_flush=index == 0)
             finally:
                 self.dataset.episode_buffer = previous_buffer
                 del frames[:buffer["size"] - initial_size]
@@ -2261,8 +2280,11 @@ class LeRobotRecorderManager:
         if self._save_interrupted:
             raise RuntimeError("LeRobot save interrupted. Close and reopen the dataset before continuing.")
 
-    def _add_checked_frame(self, frame: dict) -> None:
+    def _add_checked_frame(self, frame: dict, *, first_in_flush: bool = False) -> None:
         buffer = self.dataset.episode_buffer
+        if "_shape_error" in frame:
+            key, detail = frame["_shape_error"]
+            raise ValueError(f"{key} episode {buffer['episode_index']} frame {buffer['size']} {detail}")
         for key, dtype in self._storage_dtypes.items():
             if (values := frame.get(key)) is None:
                 raise ValueError(f"Missing {key} for episode {buffer['episode_index']} frame {buffer['size']}")
@@ -2294,7 +2316,7 @@ class LeRobotRecorderManager:
                     frame = {**frame, key: Image.fromarray(image)}
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
-            if buffer["size"] == 0:
+            if first_in_flush or buffer["size"] == 0:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tempfile.NamedTemporaryFile(dir=path.parent).close()
         self.dataset.add_frame(frame)
@@ -2510,7 +2532,7 @@ class LeRobotRecorderManager:
             "dataset_statistics": {},
             "modalities": {},
             "embodiment": embodiment,
-            "processing": {"rgb_encoding": "h264_video"},
+            "processing": {"rgb_encoding": "h264_video"} if modality["video"] else {},
             "version": "1.0"
         }
 

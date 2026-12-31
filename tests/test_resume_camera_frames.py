@@ -113,6 +113,10 @@ def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
         assert blocked.read_bytes() == b"occupied"
         assert not (root / "meta/episodes.jsonl").exists()
         blocked.rename(tmp_path / "previous.png")
+        probe = "tempfile.NamedTemporaryFile"
+        denied = patch(probe, side_effect=PermissionError)
+        with denied, pytest.raises(PermissionError):
+            recorder.flush_replay_frames(env_ids=[0])
         rows = [[10, 20], [70, 80]] if batched else [[10, 20]]
         for slot in range(len(rows)):
             assert recorder.save_streamed_replay_episode(env_id=slot)
@@ -1380,7 +1384,9 @@ def test_uppercase_media_folder(tmp_path: Path, parent: str) -> None:
     assert len(list((root / parent).rglob("*.mp4"))) == 2
 
 
-@pytest.mark.parametrize("name", ["front.mp4", "side.parquet", "front::left"])
+@pytest.mark.parametrize("name", [
+    "front.mp4", "side.parquet", "front::left", "front\x00left",
+])
 def test_rejects_ambiguous_camera_key(tmp_path: Path, name: str) -> None:
     root = tmp_path / "recording"
     key = f"observation.images.{name}"
@@ -1822,7 +1828,38 @@ def test_bad_camera_input(tmp_path: Path, dtype: str) -> None:
         assert not list(root.rglob("*.png"))
 
 
-@pytest.mark.parametrize("case", ["joints", "grippers", "missing", "metadata"])
+@pytest.mark.parametrize("trim", [0, 1])
+@pytest.mark.parametrize("height,width", [(1, 32), (24, 1), (0, 32)])
+def test_undersized_rgb(
+    tmp_path: Path, height: int, width: int, trim: int,
+) -> None:
+    root = tmp_path / "run"
+    robot = Mock(camera_names=["rgb2"], camera_lerobot_key=str)
+    camera = {"dtype": "image", "shape": (12, 16, 3)}
+    rec = Recorder(
+        "local/test", str(root), features={REAR_KEY: camera}, robot_spec=robot,
+        image_downsample_factor=2, discard_last_n_frames=trim,
+    )
+    with closing(rec):
+        rec.start_recording()
+        for h, w in [(24, 32), (height, width)]:
+            rgb = torch.zeros(1, h, w, 3)
+            rec.record_frame({"rgb2_camera_rgb": rgb}, torch.zeros(1, 14))
+        if trim:
+            assert rec.save_streamed_replay_episode()
+            table = import_module("pyarrow.parquet").read_table(root / "data")
+            assert table.num_rows == 1
+        else:
+            error = r"rgb2.*episode 0 frame 1.*Expected 16x12"
+            with pytest.raises(ValueError, match=error):
+                rec.save_streamed_replay_episode()
+            assert not list(root.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("case", [
+    "joints", "grippers", "missing", "metadata",
+    "unequal", "shifted", "partial",
+])
 def test_resume_state(tmp_path: Path, case: str) -> None:
     root = tmp_path / "run"
     column = {"shape": (14,), "names": None, "dtype": "int64"}
@@ -1841,8 +1878,18 @@ def test_resume_state(tmp_path: Path, case: str) -> None:
                 obs["left_gripper_state"] = torch.tensor([2**63 - 1])
                 obs["right_gripper_state"] = torch.zeros(1)
                 expected[6] = 2**63 - 1
-            if resume and case == "missing":
-                del obs["left_arm_joint_pos"]
+            if resume and case in {"missing", "unequal", "shifted", "partial"}:
+                if case == "missing":
+                    del obs["left_arm_joint_pos"]
+                elif case == "partial":
+                    obs["left_gripper_state"] = torch.ones(1)
+                elif case == "unequal":
+                    obs["left_arm_joint_pos"] = torch.zeros(1, 6)
+                    obs["right_arm_joint_pos"] = torch.zeros(1, 8)
+                else:
+                    obs["left_arm_joint_pos"] = torch.zeros(1, 5)
+                    obs["left_gripper_state"] = torch.ones(1)
+                    obs["right_gripper_state"] = torch.ones(1)
                 rec.record_frame(obs, torch.zeros(1, 14))
                 error = r"observation.state.*episode 1 frame 0"
                 reject = patch.object(rec.dataset, "add_frame")
@@ -1857,6 +1904,7 @@ def test_resume_state(tmp_path: Path, case: str) -> None:
         assert table["observation.state"].to_pylist()[-1] == expected
         mapping = json.loads((root / "meta/modality.json").read_text())
         metadata = json.loads((root / "meta/metadata.json").read_text())
+        assert "rgb_encoding" not in metadata["processing"]
         for key in ("action", "state"):
             assert mapping[key]["left_arm"]["end"] == 6
             assert metadata["modalities"][key]["right_gripper"]["shape"] == [1]
@@ -1895,10 +1943,8 @@ def test_camera_metadata(tmp_path: Path, name: str) -> None:
     key = f"observation.images.{name}"
     lookup = {"top": name, "side": "unused"}.__getitem__
     robot = Mock(camera_names=["top", "side"], camera_lerobot_key=lookup)
-    features = {key: {"dtype": "video", "shape": (12, 16, 3)}}
-    rec = Recorder(
-        "local/test", str(root), features=features, robot_spec=robot
-    )
+    schema = {key: {"dtype": "video", "shape": (12, 16, 3)}}
+    rec = Recorder("local/test", str(root), features=schema, robot_spec=robot)
     with closing(rec):
         rec.start_recording()
         image = torch.zeros(1, 12, 16, 3, dtype=torch.uint8)
@@ -1909,7 +1955,7 @@ def test_camera_metadata(tmp_path: Path, name: str) -> None:
         assert rec.save_streamed_replay_episode()
         rec.consolidate()
     meta = root / "meta"
-    assert "names" not in features[key]
+    assert "names" not in schema[key]
     saved = json.loads((meta / "info.json").read_text())["features"][key]
     assert saved["names"] == ["height", "width", "channels"]
     mapping = json.loads((meta / "modality.json").read_text())["video"]
@@ -1920,6 +1966,17 @@ def test_camera_metadata(tmp_path: Path, name: str) -> None:
     assert path.parent.name == key
     with av.open(str(path)) as video:
         assert len(list(video.decode())) == 1
+    rec = Recorder(
+        "local/test", str(root), features={}, robot_spec=robot, resume=True
+    )
+    with closing(rec):
+        rec.start_recording()
+        rec.record_frame({"top_camera_rgb": 255 - image}, torch.ones(1, 14))
+        assert rec.save_streamed_replay_episode()
+        rec.consolidate()
+    with av.open(str(path.with_name("episode_000001.mp4"))) as video:
+        (frame,) = video.decode()
+        assert frame.to_rgb().to_ndarray().mean() > 250
 
 
 @pytest.mark.parametrize("dtype", ["image", "video"])
