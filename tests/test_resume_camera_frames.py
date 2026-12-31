@@ -2486,9 +2486,8 @@ def test_replay_rejects_indices_changed_after_resume(
             columns[column] = values
         for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
             _write_media(video, 2)
-        with pytest.raises(
-            ValueError, match=rf"Wrong {column} for episode 0$"
-        ):
+        error = rf"Wrong {column} for episode 0$"
+        with pytest.raises(ValueError, match=error):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
@@ -2625,16 +2624,14 @@ def test_invalid_saved_vector_keeps_camera_sources(
             columns[column][frame][component] = bad
         if bad is None:
             parquet = import_module("pyarrow.parquet")
-            path = root / FIRST_TABLE
-            with parquet.ParquetFile(path) as source:
+            with parquet.ParquetFile(root / FIRST_TABLE) as source:
                 vector = source.read(columns=[column])[column].combine_chunks()
             assert vector.null_count == 0
             assert vector.values.null_count == 1
         for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
             _write_media(video, 2)
-        with pytest.raises(
-            ValueError, match=rf"{reason} value in {re.escape(column)}\b"
-        ):
+        error = rf"{reason} value in {re.escape(column)}\b"
+        with pytest.raises(ValueError, match=error):
             recorder.encode_replay_episode_and_cleanup(0)
 
     assert _png_contents(root) == original
@@ -2698,6 +2695,9 @@ def test_nonfinite_vector_is_not_published(
             with pytest.raises(ValueError, match=match):
                 assert rec.save_episode()
                 rec.wait_for_pending_saves()
+            with pytest.raises(RuntimeError, match="Cannot continue"):
+                rec.save_episode()
+            _record_vector_frame(rec, key, 0.0, component, dtype)
             with pytest.raises(RuntimeError, match="Cannot continue"):
                 rec.save_episode()
 
