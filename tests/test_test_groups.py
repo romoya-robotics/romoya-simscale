@@ -24,7 +24,9 @@ def suite(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
 def _collect(pytester: pytest.Pytester, *args: str) -> list[str]:
     result = pytester.runpytest("--collect-only", "-q", "-k", "not 3", *args)
     assert result.ret == pytest.ExitCode.OK
-    return [line for line in result.outlines if "::" in line]
+    node_ids = [line for line in result.outlines if "::" in line]
+    result.assert_outcomes(deselected=8 - len(node_ids))
+    return node_ids
 
 
 def test_groups_split_the_selected_tests(pytester: pytest.Pytester) -> None:
