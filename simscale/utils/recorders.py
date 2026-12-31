@@ -734,6 +734,7 @@ def _same_info(saved: dict, current: dict) -> bool:
     return json.dumps(saved, sort_keys=True) == json.dumps(normalized, sort_keys=True)
 
 
+_FRAME_NAME = re.compile(r"frame_([0-9]{6}|[1-9][0-9]{6,})\.png")
 _CLEANUP_SUFFIXES = (".pending-cleanup", ".mp_", ".parque_")
 _MEDIA_SUFFIXES = (".mp4", ".parquet")
 
@@ -2012,6 +2013,11 @@ class LeRobotRecorderManager:
         except (OSError, av.FFmpegError) as exc:
             raise RuntimeError(f"Cannot read camera video {path}: {exc}") from exc
 
+    def _check_video_links(self, video: Path, saved: os.stat_result) -> None:
+        if saved.st_nlink > 1 and self._checked_video_links.get(video.resolve()) != _file_state(saved):
+            with self._metadata_write_lock:
+                self._check_live_media(self.dataset.meta)
+
     def _check_episode_for_cleanup(self, episode_index: int, first_index: int) -> dict[Path, os.stat_result]:
         media = {}
         meta = self.dataset.meta
@@ -2024,9 +2030,7 @@ class LeRobotRecorderManager:
                 raise ValueError(f"Missing or invalid camera video: {video}")
             saved = video.stat()
             media[video] = saved
-            if saved.st_nlink > 1 and self._checked_video_links.get(video.resolve()) != _file_state(saved):
-                with self._metadata_write_lock:
-                    self._check_live_media(meta)
+            self._check_video_links(video, saved)
             timestamps_s[key] = self._check_camera_video(video, key, expected_rows)
         path, state = self._check_episode_rows(episode_index, timestamps_s, first_index)
         media[path] = state
@@ -2310,8 +2314,19 @@ class LeRobotRecorderManager:
         self._check_embedded_images(meta, episode_index)
         for key in meta.video_keys:
             video = self.root / meta.get_video_file_path(episode_index, key)
-            if not video.is_file():
+            self._require_unlinked_path(video)
+            try:
+                saved = video.lstat()
+            except FileNotFoundError:
+                video.parent.mkdir(parents=True, exist_ok=True)
+                self._check_write_target(video)
+                if not os.access(video.parent, os.W_OK | os.X_OK):
+                    raise PermissionError(f"Cannot create camera video {video}")
                 self._check_camera_sequence(episode_index, key, meta.episodes[episode_index]["length"])
+                continue
+            if not stat.S_ISREG(saved.st_mode):
+                raise ValueError(f"Camera video must be a regular file: {video}")
+            self._check_video_links(video, saved)
 
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
         if not 0 <= episode_index < self.dataset.meta.total_episodes:
@@ -2320,7 +2335,14 @@ class LeRobotRecorderManager:
         self._check_encoding_sources(episode_index)
         first = sum(ep["length"] for ep in self.dataset.meta.episodes[:episode_index])
         with working_video_tools_on_path(), self._encoding_targets(episode_index):
-            if not sources:
+            length = self.dataset.meta.episodes[episode_index]["length"]
+            for folder in sources:
+                with os.scandir(folder) as entries:
+                    matches = (_FRAME_NAME.fullmatch(entry.name) for entry in entries)
+                    if any(match and int(match[1]) < length for match in matches):
+                        break
+            else:
+                self._check_cleanup_markers(*sources)
                 self._check_episode_rows(episode_index, {}, first)
                 return
             self._require_episode_table(self.dataset.meta, episode_index)

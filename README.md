@@ -478,13 +478,15 @@ Use a distinct path inside the dataset for each camera and episode. Camera featu
 
 Resume rejects conflicting paths in `meta/info.json` before loading the dataset. Resume and cleanup both reject camera videos that share a file through hard links. A hard link to a backup outside the dataset is fine.
 
+Before encoding, streamed replay checks the video paths for the current episode. Consolidation checks the paths for all saved episodes. These checks create missing output directories, which can remain empty if a later check fails. If a file blocks a camera directory, move it outside the dataset. If the recorder cannot create a video, check write and search (execute) permissions on its parent directory. Keep the source PNGs in place while you fix the problem and retry.
+
 #### Checks before removing source images
 
 Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. The decoded dimensions must still match after applying EXIF orientation. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
 
 Resume and consolidation check every Parquet table, even after PNG cleanup. They check episode and frame numbers, global row indices, task indices, nulls and nonfinite values. The recorder allows a 100-microsecond tolerance when checking that timestamps start at zero and match the videos. When a video needs rebuilding, resume also checks the table against the expected video timestamps.
 
-Streamed replay checks one episode at a time. Consolidation checks the entire recording before removing any PNGs. Each run decodes every video again to catch damage after cleanup. This can take time on long recordings. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
+Streamed replay checks one episode at a time. Consolidation checks the entire recording before removing any PNGs. Resume and consolidation decode every video again to catch damage after cleanup. This can take time on long recordings. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
 
 If a verified video exists, cleanup tolerates missing PNGs from an earlier cleanup. A directory, symbolic link or other nonregular entry at an expected frame path stops cleanup before it removes any images in that batch. Move the unexpected entry outside the recording and retry.
 
@@ -498,7 +500,7 @@ If resume reports a timestamp mismatch between a video and its Parquet table, it
 
 If a video is missing or resume moved it to `.resume_quarantine/`, check the PNGs for that camera and episode. With a complete set of valid PNGs, run consolidation after resuming to rebuild the video. If any frames are missing or damaged, restore the video or its source frames from a matching backup before resuming.
 
-Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the episode's camera folders are gone, repeating cleanup still validates the saved table rows. It skips the next table path check and does not decode the videos again.
+Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the source frames are gone, repeating cleanup still validates the saved table rows, even if notes remain in the camera folders. It skips the next table path check and does not encode or decode the videos again.
 
 After a disk flush error, repair the storage and verify the affected files against a backup before you retry. A successful second flush cannot recover lost writes.
 
