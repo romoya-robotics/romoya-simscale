@@ -2312,10 +2312,12 @@ def test_unsaved_episode_rejects_existing_video(
 ) -> None:
     future = (root / REAR_VIDEO).with_name("episode_000001.mp4")
     previous = _png_contents(root)
+    table = root / "data/chunk-000/episode_000000.parquet"
+    protected = {table: _regular_bytes(table)}
     expected: dict[Path, tuple[int, int, int]] = {}
     with closing(_recorder(root, resume=True)) as recorder:
         _write_media(future, 2)
-        original = future.read_bytes()
+        protected[future] = _regular_bytes(future)
         recorder.start_recording()
         row = torch.arange(14, dtype=torch.float32).unsqueeze(0)
         for index in range(2):
@@ -2336,7 +2338,7 @@ def test_unsaved_episode_rejects_existing_video(
             assert recorder.save_episode(encode_videos=encode_videos)
             recorder.wait_for_pending_saves()
 
-    assert _regular_bytes(future) == original
+    _assert_files_preserved(protected)
     images = _png_contents(root)
     assert previous.items() <= images.items()
     assert images.keys() - previous.keys() == expected.keys()
