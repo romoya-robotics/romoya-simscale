@@ -420,7 +420,7 @@ LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. The recorded widt
 
 For custom video features, specify the final RGB shape as a list or tuple of Python integers in the order `(height, width, 3)`. Use `["height", "width", "channels"]` for the video axis names. The recorder downsamples the input image and checks it against that shape. For a 92 × 68 input and a factor of 2, declare `(34, 46, 3)`.
 
-For embedded RGB images, use positive dimensions in the same order. If the first axis is named `channel` or `channels`, declare `(3, height, width)`. The input pixels still use height, width, channel order. Only video dimensions must be even. On resume, keep the same channel order even if both layouts have the same shape.
+For embedded RGB images, use positive dimensions in the same order. For channels first, declare `(3, height, width)` with axis names `["channels", "height", "width"]`. Both layouts accept `channel` as an alias for `channels`. The input pixels still use height, width, channel order. Only video dimensions must be even. On resume, keep the same channel order even if both layouts have the same shape.
 
 LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. The CI probe also checks the `lavfi` input, MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `png`, `jpeg2000` and `libx264rgb` encoders.
 
@@ -428,9 +428,11 @@ Overlapping encodes in one process share the same FFmpeg directory. Wait for act
 
 Episode saves reject occupied frame, table and video destinations and symlinks in those paths inside the dataset. Table and video folders inside the dataset must not end in `.mp4` or `.parquet` because LeRobot counts matching folders as files during consolidation. Episode saves and consolidation reject hard links to metadata files.
 
-Before calling `LeRobotDataset.add_frame`, the recorder checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
+Before calling `LeRobotDataset.add_frame`, the recorder checks each available RGB array against the declared dimensions after downsampling. It also checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
 
-The recorder checks every action and state column against the table schema, even when the resume request lists only a subset. A finite value can overflow the storage type. Integer columns reject fractional values. Boolean columns accept only zero and one. The recorder converts each valid row to the column type before combining frames. The error identifies the element, source value and storage type. Retrying sends the same invalid frame. Correct the source data and replay into a new folder.
+Each retained frame must supply the action and state columns in the table schema, even when the resume request lists only a subset. Consolidation uses the full dataset schema for modality mappings.
+
+A finite value can overflow the storage type. Integer columns reject fractional values. Boolean columns accept only zero and one. For integer state columns, the recorder preserves exact joint and gripper values even when the input types differ. It converts each valid row to the column type before combining frames. A numeric conversion error identifies the element, source value and storage type. Retrying sends the same invalid frame. Correct the source data and replay into a new folder.
 
 If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
 

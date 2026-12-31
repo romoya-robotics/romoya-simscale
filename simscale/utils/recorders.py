@@ -678,9 +678,16 @@ class ManualControlRecorderManager(StreamingRecorderManager):
             super().export_episodes(env_ids, from_step)
 
 
-def _channels_first(feature: dict) -> bool:
+def _channels_first(key: str, feature: dict) -> bool:
     names = feature.get("names")
-    return isinstance(names, (list, tuple)) and bool(names) and names[0] in ("channel", "channels")
+    if not isinstance(names, (tuple, list)) or not names:
+        return False
+    axes = tuple("channels" if name == "channel" else name for name in names)
+    if feature["dtype"] == "image" and axes == ("channels", "height", "width"):
+        return True
+    if axes != ("height", "width", "channels"):
+        raise ValueError(f"Invalid {feature['dtype']} axis names for {key}: {names!r}")
+    return False
 
 
 class LeRobotRecorderManager:
@@ -799,9 +806,7 @@ class LeRobotRecorderManager:
         for key, feature in features.items():
             if (dtype := feature["dtype"]) in ("video", "image"):
                 shape = feature.get("shape")
-                first = _channels_first(feature)
-                if dtype == "video" and first:
-                    raise ValueError(f"{key} video must have channels last, got {feature['names']!r}")
+                first = _channels_first(key, feature)
                 if (not isinstance(shape, (list, tuple)) or len(shape) != 3
                         or any(type(size) is not int for size in shape) or shape[0 if first else 2] != 3):
                     expected = "(3, height, width)" if first else "(height, width, 3)"
@@ -903,7 +908,7 @@ class LeRobotRecorderManager:
                     f"dtype/shape={existing.get('dtype')}/{existing.get('shape')}, requested "
                     f"{requested.get('dtype')}/{requested.get('shape')}"
                 )
-            if key in self._camera_sizes and _channels_first(existing) != _channels_first(requested):
+            if key in self._camera_sizes and _channels_first(key, existing) != _channels_first(key, requested):
                 raise ValueError(f"Cannot resume {key} with different channel order: {requested.get('names')!r}")
 
         existing_tasks = set(self.dataset.meta.tasks.values())
@@ -1299,15 +1304,17 @@ class LeRobotRecorderManager:
         right_gripper = _env_slice(policy_obs.get("right_gripper_state"))
 
         if left_joint_pos is not None and right_joint_pos is not None:
+            target = self._storage_dtypes.get("observation.state")
+            join_dtype = object if target is not None and target.kind in "iu" else None
             if left_gripper is not None and right_gripper is not None:
                 state = np.concatenate([
                     left_joint_pos,
                     left_gripper if left_gripper.ndim >= 1 else [left_gripper],
                     right_joint_pos,
                     right_gripper if right_gripper.ndim >= 1 else [right_gripper],
-                ])
+                ], dtype=join_dtype)
             else:
-                state = np.concatenate([left_joint_pos, right_joint_pos])
+                state = np.concatenate([left_joint_pos, right_joint_pos], dtype=join_dtype)
             if len(state) == 14:
                 frame["observation.state"] = state
 
@@ -1633,29 +1640,35 @@ class LeRobotRecorderManager:
     def _add_checked_frame(self, frame: dict) -> None:
         buffer = self.dataset.episode_buffer
         for key, dtype in self._storage_dtypes.items():
-            if (values := frame.get(key)) is not None:
-                valid = np.isfinite(values)
-                reason = "Nonfinite"
-                if dtype.kind in "biu" and values.dtype != dtype and valid.all():
-                    low, high = (0, 1) if dtype.kind == "b" else (np.iinfo(dtype).min, np.iinfo(dtype).max)
-                    valid = np.array([low <= v <= high and v == int(v) for v in values.tolist()])
-                    reason = "Invalid boolean" if dtype.kind == "b" else "Invalid integer"
-                if values.dtype != dtype and valid.all():
-                    with np.errstate(over="ignore"):
-                        frame = {**frame, key: values.astype(dtype)}
-                    valid = np.isfinite(frame[key])
-                if not valid.all():
-                    i = valid.argmin()
-                    raise ValueError(f"{reason} value in {key} for episode {buffer['episode_index']} frame {buffer['size']}: "
-                                     f"{key}[{i}]={values[i]} as {dtype}")
+            if (values := frame.get(key)) is None:
+                raise ValueError(f"Missing {key} for episode {buffer['episode_index']} frame {buffer['size']}")
+            valid = np.isfinite(values.astype(float) if values.dtype == object else values)
+            reason = "Nonfinite"
+            if dtype.kind in "biu" and values.dtype != dtype and valid.all():
+                low, high = (0, 1) if dtype.kind == "b" else (np.iinfo(dtype).min, np.iinfo(dtype).max)
+                valid = np.array([low <= v <= high and v == int(v) for v in values.tolist()])
+                reason = "Invalid boolean" if dtype.kind == "b" else "Invalid integer"
+            if values.dtype != dtype and valid.all():
+                with np.errstate(over="ignore"):
+                    frame = {**frame, key: values.astype(dtype)}
+                valid = np.isfinite(frame[key])
+            if not valid.all():
+                i = valid.argmin()
+                raise ValueError(f"{reason} value in {key} for episode {buffer['episode_index']} frame {buffer['size']}: "
+                                 f"{key}[{i}]={values[i]} as {dtype}")
         for key in self.dataset.meta.camera_keys:
+            if (image := frame.get(key)) is not None:
+                height, width = self._camera_sizes[key]
+                if image.shape != (height, width, 3):
+                    raise ValueError(f"{key} episode {buffer['episode_index']} frame {buffer['size']} has shape {image.shape}. "
+                                     f"Expected {width}x{height} RGB")
+                if height in (1, 3):
+                    frame = {**frame, key: Image.fromarray(image)}
             path = self.dataset._get_image_file_path(buffer["episode_index"], key, buffer["size"])
             self._check_write_target(path)
             if buffer["size"] == 0:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tempfile.NamedTemporaryFile(dir=path.parent).close()
-            if (image := frame.get(key)) is not None and image.shape[0] in (1, 3):
-                frame = {**frame, key: Image.fromarray(image)}
         self.dataset.add_frame(frame)
 
     def _check_camera_images(self) -> None:
@@ -1781,6 +1794,7 @@ class LeRobotRecorderManager:
         with open(meta_dir / "embodiment.json", "w") as f:
             json.dump(embodiment, f, indent=4)
 
+        features = self.dataset.meta.features
         modality = {
             "state": {},
             "action": {},
@@ -1793,13 +1807,13 @@ class LeRobotRecorderManager:
             }
         }
 
-        if "observation.state" in self.features:
+        if "observation.state" in features:
             modality["state"]["left_arm"] = {"original_key": "observation.state", "start": 0, "end": 6}
             modality["state"]["left_gripper"] = {"original_key": "observation.state", "start": 6, "end": 7}
             modality["state"]["right_arm"] = {"original_key": "observation.state", "start": 7, "end": 13}
             modality["state"]["right_gripper"] = {"original_key": "observation.state", "start": 13, "end": 14}
 
-        if "action" in self.features:
+        if "action" in features:
             modality["action"]["left_arm"] = {"original_key": "action", "start": 0, "end": 6}
             modality["action"]["left_gripper"] = {"original_key": "action", "start": 6, "end": 7}
             modality["action"]["right_arm"] = {"original_key": "action", "start": 7, "end": 13}
@@ -1844,7 +1858,7 @@ class LeRobotRecorderManager:
         for key in self.dataset.meta.video_keys:
             if "rgb" in key:
                 video_name = key.replace("observation.images.", "")
-                shape = self.features[key]["shape"]
+                shape = features[key]["shape"]
                 metadata["modalities"]["video"][video_name] = {
                     "resolution": [shape[0], shape[1]],
                     "channels": shape[2] if len(shape) > 2 else 1,
@@ -1853,7 +1867,7 @@ class LeRobotRecorderManager:
                     "pixel_format": "yuv420p"
                 }
 
-        if "observation.state" in self.features:
+        if "observation.state" in features:
             metadata["modalities"]["state"] = {
                 "left_arm": {
                     "absolute": True,
@@ -1887,7 +1901,7 @@ class LeRobotRecorderManager:
                 }
             }
 
-        if "action" in self.features:
+        if "action" in features:
             metadata["modalities"]["action"] = {
                 "left_arm": {
                     "absolute": True,

@@ -29,7 +29,7 @@ def _recorder(root: Path, *, resume: bool) -> Recorder:
 
 
 def _record_frames(
-    rec: Recorder, n: int = 2, *, resize: bool = False, batched: bool = False
+    rec: Recorder, n: int = 2, *, batched: bool = False
 ) -> None:
     if batched:
         rec.start_streamed_replay_batch([0, 1])
@@ -39,9 +39,8 @@ def _record_frames(
         values = torch.arange(2 if batched else 1) * 60 + 10 * (index + 1)
         joints = values.float().view(-1, 1).repeat(1, 14)
         pixels = values.byte().view(-1, 1, 1, 1).expand(-1, 12, 16, 3)
-        rear = pixels.repeat(1, 2, 2, 1) if resize and index == 1 else pixels
         rec.record_frame({
-            "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": 255 - rear,
+            "rgb1_camera_rgb": pixels, "rgb2_camera_rgb": 255 - pixels,
             "left_arm_joint_pos": joints[:, :7],
             "right_arm_joint_pos": joints[:, 7:],
         }, joints)
@@ -124,6 +123,8 @@ def test_bad_png_on_save(tmp_path: Path, mode: str, damage: str) -> None:
     original = Image.Image.save
 
     def save(image: Image.Image, path: Path) -> None:
+        if damage == "size" and path == root / REAR_FRAME:
+            image = image.resize((32, 24))
         original(image, path)
         if damage == "payload" and path == root / REAR_FRAME:
             data = bytearray(path.read_bytes())
@@ -135,7 +136,7 @@ def test_bad_png_on_save(tmp_path: Path, mode: str, damage: str) -> None:
         pytest.raises(OSError, match=r"rgb2/episode_000000/frame_000001\.png"),
         closing(_recorder(root, resume=False)) as recorder,
     ):
-        _record_frames(recorder, resize=damage == "size")
+        _record_frames(recorder)
         if mode == "replay":
             recorder.save_streamed_replay_episode()
         else:
@@ -205,3 +206,74 @@ def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
         release.set()
         worker.result(timeout=5)
     assert os.environ["PATH"] == original_path
+
+
+@pytest.mark.parametrize("dtype", ["image", "video"])
+@pytest.mark.parametrize("names", [
+    ["height", "channels", "width"], ["width", "height", "channels"]])
+def test_camera_axes(tmp_path: Path, dtype: str, names: list[str]) -> None:
+    root = tmp_path / "run"
+    camera = {"dtype": dtype, "shape": (12, 16, 3), "names": names}
+    with pytest.raises(ValueError, match="rgb2"):
+        Recorder("local/test", str(root), features={REAR_KEY: camera}).close()
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("dtype", ["image", "video"])
+def test_bad_camera_input(tmp_path: Path, dtype: str) -> None:
+    root = tmp_path / "run"
+    robot = Mock(camera_names=["rgb2"], camera_lerobot_key=str)
+    schema = {
+        "action": {"shape": (14,), "dtype": "float32", "names": None},
+        REAR_KEY: {"dtype": dtype, "shape": (12, 16, 3), "names": None},
+    }
+    rec = Recorder("local/test", str(root), robot_spec=robot, features=schema)
+    with closing(rec), patch.object(rec.dataset, "add_frame") as add:
+        rec.start_recording()
+        obs = {"rgb2_camera_rgb": torch.zeros(1, 16, 12, 3)}
+        rec.record_frame(obs, torch.zeros(1, 14))
+        error = r"rgb2.*episode 0 frame 0.*Expected 16x12"
+        with pytest.raises(ValueError, match=error):
+            rec.flush_replay_frames()
+        add.assert_not_called()
+        assert not list(root.rglob("*.png"))
+
+
+@pytest.mark.parametrize("case", ["joints", "grippers", "missing", "metadata"])
+def test_resume_state(tmp_path: Path, case: str) -> None:
+    root = tmp_path / "run"
+    column = {"shape": (14,), "names": None, "dtype": "int64"}
+    features = {"action": column, "observation.state": column}
+    for resume, schema in ((False, features), (True, {})):
+        rec = Recorder("local/test", str(root), features=schema, resume=resume)
+        with closing(rec):
+            rec.start_recording()
+            zeros = torch.zeros(1, 6 if case == "grippers" else 7)
+            obs = {"left_arm_joint_pos": zeros, "right_arm_joint_pos": zeros}
+            expected = [0] * 14
+            if resume and case == "joints":
+                obs["left_arm_joint_pos"] = torch.full((1, 7), 2**53 + 1)
+                expected[:7] = [2**53 + 1] * 7
+            if case == "grippers":
+                obs["left_gripper_state"] = torch.tensor([2**63 - 1])
+                obs["right_gripper_state"] = torch.zeros(1)
+                expected[6] = 2**63 - 1
+            if resume and case == "missing":
+                del obs["left_arm_joint_pos"]
+                rec.record_frame(obs, torch.zeros(1, 14))
+                error = r"observation.state.*episode 1 frame 0"
+                reject = patch.object(rec.dataset, "add_frame")
+                with reject as add, pytest.raises(ValueError, match=error):
+                    rec.flush_replay_frames()
+                add.assert_not_called()
+                return
+            rec.record_frame(obs, torch.zeros(1, 14))
+            assert rec.save_streamed_replay_episode()
+            rec.consolidate()
+        table = import_module("pyarrow.parquet").read_table(root / "data")
+        assert table["observation.state"].to_pylist()[-1] == expected
+        mapping = json.loads((root / "meta/modality.json").read_text())
+        metadata = json.loads((root / "meta/metadata.json").read_text())
+        for key in ("action", "state"):
+            assert mapping[key]["left_arm"]["end"] == 6
+            assert metadata["modalities"][key]["right_gripper"]["shape"] == [1]
