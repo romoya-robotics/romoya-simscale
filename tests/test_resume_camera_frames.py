@@ -2418,15 +2418,13 @@ def test_replay_keeps_sources_if_table_lost_after_encoding(root: Path) -> None:
 def _assert_index_rejected(root: Path, match: str) -> None:
     with pytest.raises(ValueError, match=match) as error:
         _recorder(root, resume=True).close()
-    table = root / FIRST_TABLE
-    assert str(table) in str(error.value)
+    assert str(root / FIRST_TABLE) in str(error.value)
 
 
 def test_resume_rejects_wrong_episode_table(tmp_path: Path) -> None:
     root = _saved_root(tmp_path, count=2)
-    first = root / FIRST_TABLE
     second = root / "data/chunk-000/episode_000001.parquet"
-    first.write_bytes(second.read_bytes())
+    (root / FIRST_TABLE).write_bytes(second.read_bytes())
     original = _png_contents(root)
     assert len(original) == len(set(original.values())) == 8
 
@@ -2434,7 +2432,8 @@ def test_resume_rejects_wrong_episode_table(tmp_path: Path) -> None:
     assert _png_contents(root) == original
 
 
-def test_rejects_other_episode_task(root: Path) -> None:
+@pytest.mark.parametrize("indices", [[0, 1], [1, 0], [1, 1]])
+def test_rejects_other_episode_task(root: Path, indices: list[int]) -> None:
     with closing(_recorder(root, resume=True)) as recorder:
         recorder.task_name = "other"
         _record_frames(recorder)
@@ -2445,7 +2444,7 @@ def test_rejects_other_episode_task(root: Path) -> None:
     error = "Wrong task_index for episode 0$"
     with closing(_recorder(root, resume=True)) as recorder:
         with _edit_episode_table(root) as columns:
-            columns["task_index"][1] = 1
+            columns["task_index"] = indices
         with pytest.raises(ValueError, match=error):
             recorder.encode_replay_episode_and_cleanup(0)
     assert _png_contents(root) == original
@@ -2710,7 +2709,7 @@ def test_nonfinite_vector_is_not_published(
     assert not list(root.rglob("*.parquet"))
 
 
-@pytest.mark.parametrize("change", ["truncate", "replace"])
+@pytest.mark.parametrize("change", ["truncate", "replace", "overwrite"])
 def test_table_changed_during_sync_keeps_pngs(root: Path, change: str) -> None:
     original = _png_contents(root)
     table = root / FIRST_TABLE
@@ -2725,19 +2724,20 @@ def test_table_changed_during_sync_keeps_pngs(root: Path, change: str) -> None:
             real_fsync(descriptor)
             if not changed and _descriptor_matches(descriptor, table):
                 changed = True
-                if change == "truncate":
+                if change == "overwrite":
+                    table.write_bytes(bytes(table.stat().st_size))
+                    os.utime(table, ns=(0, 0))
+                elif change == "truncate":
                     table.write_bytes(table.read_bytes()[:12])
                 else:
                     replacement = table.with_name("replacement.tmp")
                     replacement.write_bytes(table.read_bytes())
                     replacement.replace(table)
 
-        changed_table = re.escape(
-            f"Dataset file changed after validation: {table}"
-        )
+        error = re.escape(f"Dataset file changed after validation: {table}")
         with (
             patch("os.fsync", side_effect=alter_after_table_sync),
-            pytest.raises(ValueError, match=rf"{changed_table}$"),
+            pytest.raises(ValueError, match=rf"{error}$"),
         ):
             recorder.encode_replay_episode_and_cleanup(0)
         assert changed
