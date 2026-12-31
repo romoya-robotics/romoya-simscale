@@ -462,13 +462,19 @@ After replay removes the source frames, unrelated files such as notes can remain
 
 Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. The decoded dimensions must still match after applying EXIF orientation. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
 
-Before deleting source PNGs, the recorder checks the episode and frame numbers in Parquet. It also checks that timestamps start at zero and agree with the decoded videos. Consolidation checks all episodes with source folders before deleting any PNGs. It leaves unrelated files in place. Streamed replay checks one episode at a time. If a check fails, preserve the PNGs and restore the matching table or video from the same run before retrying.
+The recorder checks episode and frame numbers in Parquet. Timestamps must start at zero and agree with the decoded videos. Streamed replay checks one episode at a time. Consolidation checks the entire recording before it removes any PNGs. Cleanup leaves unrelated files in place.
 
 Before deletion, the recorder checks global row indices, task indices, nulls and nonfinite values. It flushes the tables, videos, LeRobot metadata and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. Final consolidation verifies every episode, including those whose PNGs replay already removed. A failure during deletion itself can leave only some images removed. Keep other writers out of the recording until cleanup finishes.
 
 Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.resume_quarantine/` before consolidation. LeRobot counts those names across the dataset.
 
 #### Recovering an interrupted recording
+
+If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables, videos or metadata from a matching backup before reopening the recording. If the camera folder changed, verify that the original folder and frames belong to this episode before restoring them. Streamed replay stops if a table already occupies the next unpublished episode's path. Back up that table before you resume.
+
+After a disk flush error, repair the storage and verify the affected files against a backup before you retry. A successful second flush cannot recover lost writes.
+
+For saved episodes, `total_tasks` in `meta/info.json` must match the number of distinct task indices in `meta/tasks.jsonl`. Each index must occur once. Indices must be consecutive integers starting at zero. Resume checks the task count and indices before moving files. For episodes with at least one readable video, resume also checks the table's global row indices, task indices, nulls and nonfinite values.
 
 For datasets with saved episodes, `total_videos` in `meta/info.json` must equal the episode count times the number of video cameras. This counts videos that still need encoding. If the count is wrong, restore the matching metadata from a backup.
 
