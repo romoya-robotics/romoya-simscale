@@ -1857,7 +1857,9 @@ def test_replay_rejects_wrong_episode_table(tmp_path: Path) -> None:
 INVALID_INDICES = (
     ("frame_index", [0, 0]),
     ("index", [2, 3]),
+    ("index", [0, 3]),
     ("episode_index", [0, 1]),
+    ("task_index", [0, 999]),
 )
 
 
@@ -1956,8 +1958,14 @@ def test_missing_declared_table_column_keeps_sources(
         ),
         ((-99, 0, -99), "none", "none", None),
         ((-83,) * 3, "rounded", "rounded", None),
+        ((83,) * 3, "rounded", "rounded", None),
+        ((84,) * 3, "rounded", "none", r"Video timestamp mismatch .*\.rgb1"),
+        ((84,) * 3, "none", "rounded", r"Video timestamp mismatch .*\.rgb2"),
     ],
-    ids=["spacing", "absolute", "front", "rear", "both", "valid", "rounded"],
+    ids=[
+        "spacing", "absolute", "front", "rear", "both", "valid", "rounded",
+        "early-valid", "early-front", "early-rear",
+    ],
 )
 def test_replay_cleanup_requires_valid_timing(
     tmp_path: Path,
@@ -1982,18 +1990,25 @@ def test_replay_cleanup_requires_valid_timing(
             ]
         _write_media(root / FRONT_VIDEO, frames, front)
         _write_media(root / REAR_VIDEO, frames, rear)
-        if error is None:
-            recorder.encode_replay_episode_and_cleanup(0)
-            assert not list(root.rglob("*.png"))
-            for path in (root / FRONT_VIDEO, root / REAR_VIDEO):
-                with av.open(str(path)) as video:
-                    assert sum(1 for _ in video.decode(video=0)) == frames
-            return
-
-        with pytest.raises(ValueError, match=rf"{error}$"):
+        outcome = (
+            nullcontext() if error is None
+            else pytest.raises(ValueError, match=rf"{error}$")
+        )
+        with outcome:
             recorder.encode_replay_episode_and_cleanup(0)
 
-    assert _png_contents(root) == original
+    if error is not None:
+        assert _png_contents(root) == original
+        return
+
+    assert not list(root.rglob("*.png"))
+    episode = json.loads(_regular_bytes(root / "meta/episodes.jsonl"))
+    assert episode["length"] == frames
+    for path in (root / FRONT_VIDEO, root / REAR_VIDEO):
+        with av.open(str(path)) as video:
+            decoded = list(video.decode(video=0))
+            assert len(decoded) == episode["length"]
+            assert not any(frame.is_corrupt for frame in decoded)
 
 
 VECTOR_POSITIONS = ((0, 0), (1, -1))
