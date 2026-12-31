@@ -20,9 +20,12 @@ uv sync --locked --only-group ci --only-group newton-base &&
 uv run --no-sync ruff check &&
 uv run --no-sync ruff check --config 'exclude=[]' --select E9,F --ignore F401,F403,F541,F811 &&
 uv run --no-sync pyright &&
-uv run --no-sync pytest tests
+seq 3 | xargs -P 3 -I{} uv run --no-sync pytest tests -p no:cacheprovider --test-group={}/3
 ```
 
+- The last command runs three test groups in parallel. It turns off the pytest cache because parallel runs overwrite each other's list of failed tests. CI runs each group in its own job. Each group takes every third test, so do not assign tests to groups by hand.
+- To change the number of groups, update the command above and the matrix in `.github/workflows/ci.yml`.
+- The `test` job in CI must pass only when Pyright and every test group pass. Keep its name, because merging to `main` requires the `lint` and `test` checks.
 - New files must pass every Ruff rule and strict Pyright. In `pyproject.toml`, Ruff's `exclude` and Pyright's `ignore` list the older files that do not pass yet. The second Ruff command checks every file with basic rules.
 - When a listed file passes, remove it from the list. Add only files merged from upstream. You may also add a file to Pyright's `ignore` if it imports a module that the `ci` group cannot install, such as `omni` or `i2rt`.
 - Never put Python files in a folder whose name starts with a dot. Pyright skips those folders.
@@ -44,6 +47,7 @@ uv run --no-sync pytest tests
 - Write pytest functions in `tests/test_<name>.py`. They must pass offline and without a GPU.
 - If a test imports a new dependency, add it to the `ci` group in `pyproject.toml`.
 - Put tests for a package that has its own `uv.lock` in `packages/<name>/tests/`. Add pytest to that package's `dev` group. Run them in its environment with `uv run --locked --project packages/<name> pytest packages/<name>/tests`, and add that command to CI.
+- Make each test pass on its own, in any group. Give parametrized cases a fixed order. Never build them from a set, because groups that see different orders can skip tests.
 - Test behavior callers can observe. Derive expected values from requirements.
 - Set all random seeds. Specify units for tolerances on physical values.
 - Write files created by tests under `tmp_path`.
