@@ -635,6 +635,14 @@ def test_failed_pair_stops_other_environments(
         assert file["data/demo_0/actions"][:].tolist() == [100]
 
 
+def _set_mock_lerobot_paths(dataset: Mock) -> None:
+    def data_path(index: int) -> Path:
+        return Path(f"data/chunk/episode_{index:06d}.parquet")
+    dataset.features = {"action": {"shape": (14,)}}
+    dataset.meta = Mock(chunks_size=1000, camera_keys=[], video_keys=[])
+    dataset.meta.get_data_file_path.side_effect = data_path
+
+
 @pytest.mark.parametrize("mode", ["sync", "async", "interrupted", "next"])
 def test_lerobot_failure_blocks_later_frames(
     tmp_path: Path, mode: str
@@ -655,6 +663,7 @@ def test_lerobot_failure_blocks_later_frames(
             max_pending_saves=2 if mode == "async" else 1,
         )
     dataset = create.return_value
+    _set_mock_lerobot_paths(dataset)
     dataset.save_episode.side_effect = fail_save
     recorder.start_recording()
     recorder.record_frame({}, torch.arange(28).reshape(2, 14))
@@ -854,6 +863,7 @@ def test_reset_discards_only_selected_frames(
             async_save=False,
         )
     create.return_value.image_writer = None
+    _set_mock_lerobot_paths(create.return_value)
     env.lerobot_recorder = recorder
     with (
         closing(recorder),
@@ -938,6 +948,7 @@ def robot_recorder(
             repo_id="local/test", root=str(tmp_path / "robot")
         )
     create.return_value.image_writer = None
+    _set_mock_lerobot_paths(create.return_value)
     return recorder, create.return_value
 
 

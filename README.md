@@ -416,7 +416,41 @@ To quarantine episodes or repair the sample count, resume edits a temporary copy
 
 If recovery stops midway, repeat the same `--resume` command. A forced stop can leave a hidden file named `.simscale-resume-<random>.tmp`. Resume ignores these copies. Remove them only after the writer has stopped. If LeRobot metadata is missing or its episode counts disagree, preserve the original output for inspection and start a new run in a separate folder.
 
-Generation and streamed replay check for missing or truncated PNGs before publishing LeRobot episode metadata.
+LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. The recorded width and height must be positive and even. Set `--image_downsample_factor` to a positive integer. The default camera features use the sensor dimensions divided by this factor, rounded down. At 320 × 240, a factor of 7 gives 45 × 34 and the recorder rejects it before opening the dataset. A factor of 8 gives 40 × 30.
+
+For custom video features, specify the final RGB shape as a list or tuple of Python integers in the order `(height, width, 3)`. Use `["height", "width", "channels"]` for the video axis names. The recorder downsamples the input image and checks it against that shape. For a 92 × 68 input and a factor of 2, declare `(34, 46, 3)`.
+
+For embedded RGB images, use positive dimensions in the same order. For channels first, declare `(3, height, width)` with axis names `["channels", "height", "width"]`. Both layouts accept `channel` as an alias for `channels`. If you omit axis names or leave them empty, the recorder uses height, width, channel order. New datasets store axis names as a list so LeRobot can load the camera layout. The input pixels still use height, width, channel order. Only video dimensions must be even. On resume, keep the same channel order even if both layouts have the same shape.
+
+The `processing` section of `meta/metadata.json` includes `rgb_encoding` only for datasets with video.
+
+LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. The CI probe also checks the `lavfi` input, MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `png`, `jpeg2000` and `libx264rgb` encoders.
+
+Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
+
+Episode saves reject occupied frame, table and video destinations and symlinks in those paths inside the dataset. Table and video folders inside the dataset must not end in `.mp4` or `.parquet` because LeRobot counts matching folders as files during consolidation. Episode saves and consolidation reject hard links to metadata files.
+
+Before calling `LeRobotDataset.add_frame`, the recorder checks each available RGB array against the declared dimensions after downsampling. It checks every frame destination and tests camera folder access at the start of each generation save and each streamed flush. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. If either check fails, Python callers can fix the problem and retry the streamed replay flush or save on the same recorder. A write can still fail after these checks.
+
+When you resume a dataset with at least one saved episode, the open dataset determines which cameras and numeric columns to save. Listing only a subset in `features` does not remove the others. Supply the pixels for each stored camera using the original robot camera mapping.
+
+If `meta/info.json` reports zero episodes, the recorder backs up the interrupted dataset and creates a new one. Use the original settings and supply the full custom schema. Passing `features={}` in this case creates a dataset without cameras or numeric observations.
+
+The recorder skips unused joint, gripper and camera tensors before converting observations to NumPy. A state-only dataset uses the action shape to count environments and ignores the action values. If the dataset includes both action and state, each retained frame must supply both, even if the resume request lists only one. The default bimanual schema stores two flat arrays of 14 values each. For each arm, provide six joint values and one separate gripper value. Alternatively, provide seven values per arm with the gripper last and omit both separate gripper observations. The recorder checks the layout of retained rows before saving them.
+
+Consolidation uses the full dataset schema for modality mappings. Both `meta/modality.json` and `meta/metadata.json` list every video camera by its saved name. For example, `observation.images.front` appears as `front`.
+
+A finite value can overflow the storage type. Integer columns reject fractional values. Boolean columns accept only zero and one. For integer state columns, the recorder preserves exact joint and gripper values even when the input types differ. It converts each valid row to the column type before combining frames. A numeric conversion error identifies the element, source value and storage type. Retrying a streamed replay sends the same invalid frame. A numeric conversion error during generation blocks further saves on that recorder.
+
+For custom numeric columns, check how LeRobot reads the saved values. Parquet preserves `uint64` values of `2**63` or larger, but the pinned LeRobot reader converts integers to signed 64-bit tensors and consolidation can fail. With PyTorch’s default settings, the reader converts `double` values to 32-bit floats. For example, `1e40` is finite in Parquet and becomes infinity in the tensor.
+
+If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output and correct the cause.
+
+For generation, follow the `--resume` checks above to keep paired episodes when the settings are unchanged. Use a separate folder if the fix changes the settings or dataset schema, or if you cannot verify the pairing.
+
+The replay CLI exits on these errors. After correcting the cause, rerun the command with a fresh `--output_root`.
+
+Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before and after conversion to the dataset’s storage type. LeRobot stores `float` as 32-bit and `double` as 64-bit.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
