@@ -448,9 +448,78 @@ If `add_frame` raises, it may already have buffered values or written some camer
 
 For generation, follow the `--resume` checks above to keep paired episodes when the settings are unchanged. Use a separate folder if the fix changes the settings or dataset schema, or if you cannot verify the pairing.
 
-The replay CLI exits on these errors. After correcting the cause, rerun the command with a fresh `--output_root`.
+The replay CLI exits on these errors. After correcting the cause, follow the [recovery instructions](#recovering-an-interrupted-recording) below.
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before and after conversion to the dataset’s storage type. LeRobot stores `float` as 32-bit and `double` as 64-bit.
+
+#### Recording paths
+
+Choose a recording folder whose full path contains none of `::`, `$`, `*`, `?` or `[`. Hugging Face Datasets can interpret these as a different location or a pattern that matches other recordings. Avoid `::` in camera keys. Custom Parquet paths must also avoid `::` and `$`. Datasets can expand environment variables in these paths.
+
+Use the actual folder name, including any `%` characters. The recorder escapes them for FFmpeg when it builds the input pattern. Do not double them yourself.
+
+LeRobot reads episode data from `data/<folder>/<file>.parquet`. Every table must appear exactly once in the Hugging Face Datasets `train` split. A name such as `train-training-000000.parquet` can match twice. Use ordinary names such as `data/custom/row_000000.parquet`. Avoid hidden paths, folders starting with `__`, and split names such as `test` or `validation` in folders and filenames. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record.
+
+For custom paths, the recorder checks that each new table belongs at the end of the training split before publishing the episode. It reuses the previous table’s split check when only the values of ASCII digits change, as in `row_000009.parquet` to `row_000010.parquet`. It also reuses the check for a hexadecimal suffix such as `row_000009.parquet` to `row_00000a.parquet` in the same folder. The suffix must start the filename or follow a dash, period, underscore or space. This shortcut excludes `data/data/`, where Datasets recognizes sharded filenames. Other changes trigger a fresh scan.
+
+Consolidation checks the order of saved tables only. Resume also checks the next path. Before checking the training split, resume moves any unpublished table at that path to quarantine. It restores the table if the split check fails.
+
+If an append fails the split check or the next path sorts before a saved table, repair the paths before appending again.
+
+1. Stop the recorder and back up the entire dataset, including the PNGs. Work on a copy. Changing `data_path` alone leaves existing tables under their old names.
+2. Use the original `data_path` in `meta/info.json` and the episode indices in `meta/episodes.jsonl` to identify the saved tables. Move any unpublished table outside the dataset. It does not count as a saved episode. If you cannot verify which tables belong to saved episodes, stop and restore a known good backup.
+3. Choose a template that keeps every table in the training split and sorts in episode order. For example, use `data/repaired/row_{episode_index:06d}.parquet` in a new folder for indices below one million.
+4. Move each saved table to its new path using its original episode index. Never overwrite an existing file. Set `data_path` in `meta/info.json` to the new template.
+5. Resume with the original recording settings. Verify the saved episode count before appending.
+
+Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
+
+Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single filenames without null bytes. LeRobot counts folders ending in `.mp4` or `.parquet` as media, so avoid those suffixes in folder names and camera keys. Camera keys also cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. If a file blocks a parent directory, move that file outside the recording before resuming. Even an empty file blocks a new PNG, table or video write. Metadata write targets cannot be symlinks or hard links.
+
+Resume rejects conflicting paths in `meta/info.json` before loading the dataset. Resume and cleanup both reject camera videos that share a file through hard links. A hard link to a backup outside the dataset is fine.
+
+#### Checks before removing source images
+
+Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. The decoded dimensions must still match after applying EXIF orientation. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
+
+Resume and consolidation check the episode and frame numbers in every Parquet table, even after PNG cleanup. They check that timestamps start at zero and agree with any videos they decode. Consolidation checks every episode with a source folder before deleting any PNGs. Streamed replay checks one episode at a time. Both leave unrelated files in place.
+
+If a table or video check fails, preserve the PNGs and restore the matching table or video from the same run.
+
+If a verified video exists, cleanup tolerates missing PNGs from an earlier cleanup. A directory, symbolic link or other nonregular entry at an expected frame path stops cleanup before it removes any images in that batch. Move the unexpected entry outside the recording and retry.
+
+Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.resume_quarantine/` before consolidation. LeRobot counts those names across the dataset.
+
+#### Recovering an interrupted recording
+
+For datasets with saved episodes, `total_videos` in `meta/info.json` must equal the episode count times the number of video cameras. This counts videos that still need encoding. If the count is wrong, restore the matching metadata from a backup.
+
+Before moving any files in a dataset with saved episodes, resume compares each Parquet table’s row count with its episode length in `meta/episodes.jsonl`. If the row counts disagree, restore the matching table from a backup. If the final episode entry is complete but lacks a newline, the recorder adds one before appending the next entry. Resume ignores regular `.DS_Store` files under `data/`. Move other unexpected files out of `data/` before retrying.
+
+When you resume a dataset with saved episodes or consolidate a recording, the recorder stops if it finds names ending in `.pending-cleanup`, `.mp_` or `.parque_` under `images/` or `.resume_quarantine/`. Streamed replay checks all camera folders for the current episode before deleting any of them. These names can come from an interrupted cleanup by a recorder that stages extra media. Stop the writer and back up the files. For confirmed staged files, remove the `.pending-cleanup` suffix or change `.mp_` to `.mp4` and `.parque_` to `.parquet`. Keep recovered extras outside the dataset so LeRobot does not count them as episodes. Never overwrite an existing file.
+
+Resume can move unpublished files to `.resume_quarantine/` before it detects a problem with another file. It checks the next episode’s configured table and video paths, including custom paths. The recorder adds `.interrupted` and a number if needed to avoid overwriting earlier copies. It shortens long names from the left to fit the filesystem limit. If a parent folder has a cleanup suffix, the recorder puts the backup directly in `.resume_quarantine/`. Keep the quarantined files until you verify recovery. Resume decodes every frame of each saved video and compares its timestamps with the episode table, even after PNG cleanup.
+
+Fix any file access, disk space or decoder problems before retrying. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. Use a fresh `--output_root` for other replay modes or if you change the input or settings.
+
+For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. If `meta/info.json` reports zero episodes and `meta/episodes.jsonl` is missing or empty, resume moves the entire dataset to a backup next to the original folder. It prints the backup path and starts a fresh dataset. If the recording folder itself is a symbolic link, resume stops before moving it. Retry with the path to the actual folder.
+
+- **No episode entry.** If `meta/info.json` has the same episode count as `meta/episodes.jsonl`, fix the recording problem and restart with `--resume` to generate a replacement trial. PNGs alone cannot restore the trial. If the counts disagree, preserve the output and start a new run in another folder.
+- **Saved episode.** Retry with `--resume`. The recorder reuses valid videos. It checks every PNG needed to rebuild missing, damaged, or incompatible videos before moving any affected MP4 to `.resume_quarantine/`.
+
+If two expected videos share one file, verify that both original PNG sequences are complete, move the aliased MP4 paths outside the dataset, then retry `--resume` to rebuild them. Keep the moved videos until you verify playback.
+
+A replacement MP4 must have major brand `isom`, `mp41` or `mp42`, one H.264 video stream in `yuv420p` format and no audio. Every frame must decode. The resolution, frame rate, frame count and timestamps must match the recording. New video recordings use the same frame rate for the table and the video. If FFmpeg rounds a requested rate, the recorder prints the rate it uses. For example, `30.00001` becomes `30`, while `30000 / 1001` and `29.97` remain distinct rates.
+
+Use a finite, positive frame rate even for recordings without video. When resuming in Python, pass the original requested frame rate or the rate saved in `meta/info.json`. Resume keeps the saved rate. Before moving a damaged video, resume checks the expected timestamps of the rebuilt video against the saved table. Even when the reported rates match, rounding can give a frame different timestamps in the table and the video. If they differ by 0.0001 seconds or more, resume stops and leaves the video in place. The recorder also checks for drift before publishing each new episode. Re-encoding at the same rate cannot correct the drift.
+
+LeRobot stores timestamps as 32-bit floating-point values. In a long episode, rounding can push the gap between consecutive frames outside LeRobot’s tolerance of 0.0001 seconds, even without video. The recorder checks those gaps before publishing the episode. If the check fails, keep the original files and record shorter episodes in a new folder.
+
+When you restore a video, check that it belongs to the same camera, episode and run. The recorder cannot distinguish different footage with matching dimensions, format and timing. It may reuse a misplaced MP4 and delete the original PNGs. Keep a backup until you verify playback.
+
+If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset. Retry generation with `--resume`. For replay, `--resume` works only with batched state-render-only replay. Keep the MP4 copy until you verify the rebuilt video.
+
+If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original compatible video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
 
 ### 4.5 Evaluation: Policy Protocol and Throughput Benchmark
 
