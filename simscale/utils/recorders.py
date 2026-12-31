@@ -733,11 +733,7 @@ def _sync_file(descriptor: int, path: Path) -> None:
     try:
         os.fsync(descriptor)
     except OSError as exc:
-        if exc.errno is None:
-            exc.add_note(f"Cannot sync {path}")
-        else:
-            exc.filename = str(path)
-        raise
+        raise OSError(exc.errno, exc.strerror or str(exc), str(path)) from exc
 
 
 _CLEANUP_SUFFIXES = (".pending-cleanup", ".mp_", ".parque_")
@@ -2198,9 +2194,7 @@ class LeRobotRecorderManager:
 
         return state
 
-    def _check_saved_metadata(
-        self, meta: "LeRobotDatasetMetadata", *, sync: bool = False
-    ) -> dict[Path, os.stat_result]:
+    def _check_saved_metadata(self, meta: "LeRobotDatasetMetadata", *, sync: bool = False) -> dict[Path, os.stat_result]:
         from lerobot.common.datasets.utils import flatten_dict
 
         info = self.root / "meta/info.json"
@@ -2214,8 +2208,7 @@ class LeRobotRecorderManager:
                 files[stats] = stack.enter_context(_open_regular_file(stats))
             states = {path: os.fstat(source.fileno()) for path, source in files.items()}
             if stats in files:
-                saved_stats = _metadata_record(stats, files[stats].read())
-                saved = flatten_dict(saved_stats)
+                saved = flatten_dict(_metadata_record(stats, files[stats].read()))
                 expected = flatten_dict(meta.stats or {})
                 if saved.keys() != expected.keys():
                     raise ValueError(f"{stats} does not match loaded statistics")
@@ -2624,7 +2617,7 @@ class LeRobotRecorderManager:
             updated = copy.deepcopy(meta.info)
             for key in meta.video_keys:
                 path = self.dataset.root / meta.get_video_file_path(0, key)
-                updated["features"][key]["info"] = get_video_info(path) | {"video.fps": float(self.dataset.fps)}
+                updated["features"][key]["info"] = get_video_info(path) | {"video.fps": float(_ffmpeg_rate(meta.fps))}
             self._check_metadata_targets()
             previous = meta.info
             meta.info = updated
@@ -2739,7 +2732,7 @@ class LeRobotRecorderManager:
             metadata["modalities"]["video"][video_name] = {
                 "resolution": [height, width],
                 "channels": channels,
-                "fps": float(self.fps),
+                "fps": features[source["original_key"]]["info"]["video.fps"],
                 "codec": "h264",
                 "pixel_format": "yuv420p"
             }
