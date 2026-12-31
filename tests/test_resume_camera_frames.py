@@ -26,11 +26,10 @@ BAD_IMAGES = ("payload", "crc", "size", *INVALID_PNG_FORMATS)
 SOURCES = ("truncated", "gap", "extra", "none", "missing", *BAD_IMAGES)
 ENC = {"gray": "jpeg2000", "codec": "jpeg2000", "gbrp": "libx264rgb"}
 BAD_TASK_IDS = [[-1], [1], [False], [0.0], [0, 0], [0, False], [0, 0.0]]
-CLEANUP_ERRORS = {
-    "short": "reports", "edge": "timestamp",
+VIDEO_ERRORS = {
     "audio": "stream counts", "multi": "stream counts",
-    "packet": "Decoded|Cannot decode|Corrupt",
-    "corrupt": "Decoded|Cannot decode|Corrupt",
+    "packet": "Decoded|Cannot decode|Corrupt", "short": "reports",
+    "corrupt": "Decoded|Cannot decode|Corrupt", "edge": "timestamp",
     "size": "32x24", "fps": "fps", "pts": "timestamp", "mov": "qt",
     "gray": "gray", "gbrp": "gbrp", "codec": "jpeg2000", "yuv444p": "yuv444p",
 }
@@ -146,7 +145,7 @@ def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
 def _write_media(path: Path, frames: int, damage: str = "none") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     size = "32x24" if damage == "size" else "16x12"
-    fps = 60 if damage == "fps" else 30
+    fps = {"fps": "60", "ntsc": "30000/1001"}.get(damage, "30")
     ffmpeg = find_tools() / "ffmpeg"
     args = f"-nostdin -v error -y -f lavfi -i color=s={size}:r={fps}".split()
     args += {
@@ -176,8 +175,6 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
         assert last.pos is not None
         tail = b"" if damage == "packet" else bytes(last.size)
         path.write_bytes(path.read_bytes()[:last.pos] + tail)
-        with av.open(str(path)) as video:
-            assert video.streams.video[0].frames == frames
 
 
 def _png_contents(root: Path) -> dict[Path, bytes]:
@@ -1882,39 +1879,43 @@ def test_resume_requires_training_tables(tmp_path: Path, folder: str) -> None:
 
 
 @pytest.mark.parametrize("mode", ["generation", "replay", "after_cleanup"])
-@pytest.mark.parametrize("damage", ["none", "rounded", *CLEANUP_ERRORS])
+@pytest.mark.parametrize("damage", ["none", "ntsc", "rounded", *VIDEO_ERRORS])
 def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
     root = tmp_path / "recording"
     invalid = pytest.raises(RuntimeError, match=r"rgb2/episode_000000\.mp4")
-    valid = damage not in CLEANUP_ERRORS
-    n = {"rounded": 3, "edge": 9}.get(damage, 2)
-    outcome = nullcontext() if valid else invalid
-    with outcome as error, closing(_recorder(root, resume=False)) as recorder:
-        _record_frames(recorder, n)
+    valid = damage not in VIDEO_ERRORS
+    fps = 30000 / 1001 if damage == "ntsc" else 30
+    n = {"rounded": 3, "edge": 9, "ntsc": 4}.get(damage, 2)
+    check = nullcontext() if valid else invalid
+    with check as err, closing(_recorder(root, resume=False, fps=fps)) as rec:
+        _record_frames(rec, n)
         length = 1 if damage == "short" else n
-        assert isinstance(recorder.dataset, RecordingDataset)
-        real_encode = recorder.dataset.encode_episode_videos
+        assert isinstance(rec.dataset, RecordingDataset)
+        real_encode = rec.dataset.encode_episode_videos
 
         def encode(index: int) -> object:
             missing = not (root / REAR_VIDEO).exists()
             paths = real_encode(index)
-            if missing and mode != "after_cleanup":
+            if missing and mode != "after_cleanup" and damage != "ntsc":
                 _write_media(root / REAR_VIDEO, length, damage)
             return paths
 
-        with patch.object(recorder.dataset, "encode_episode_videos", encode):
+        with patch.object(rec.dataset, "encode_episode_videos", encode):
             if mode == "generation":
-                assert recorder.save_episode()
+                assert rec.save_episode()
             else:
-                assert recorder.save_streamed_replay_episode()
-                recorder.wait_for_pending_replay_encodes()
+                assert rec.save_streamed_replay_episode()
+                rec.wait_for_pending_replay_encodes()
                 assert not list(root.rglob("*.png"))
             if mode == "after_cleanup":
                 _write_media(root / REAR_VIDEO, length, damage)
-            recorder.consolidate(run_compute_stats=True)
-    if error is not None:
-        detail = str(error.value).replace(str(tmp_path), "")
-        assert re.search(CLEANUP_ERRORS[damage], detail)
+            rec.consolidate(run_compute_stats=True)
+    if err is not None:
+        detail = str(err.value).replace(str(tmp_path), "")
+        assert re.search(VIDEO_ERRORS[damage], detail)
+    if damage in ("packet", "corrupt"):
+        with av.open(str(root / REAR_VIDEO)) as video:
+            assert video.streams.video[0].frames == n
     removed = valid or mode == "after_cleanup"
     assert len(list(root.rglob("*.png"))) == (0 if removed else 2 * n)
     info_path = root / "meta/info.json"
@@ -1938,9 +1939,9 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
     assert (info["video.width"], info["video.height"]) == (16, 12)
     custom = json.loads((root / "meta/metadata.json").read_text())
     video = custom["modalities"]["video"]["rgb2"]
-    with av.open(str(root / REAR_VIDEO)) as stream:
-        assert stream.streams.video[0].average_rate == info["video.fps"] == 30
-    assert feature["video_info"]["video.fps"] == video["fps"] == 30
+    with av.open(str(root / REAR_VIDEO)) as v:
+        assert float(v.streams.video[0].average_rate) == video["fps"] == fps
+    assert info["video.fps"] == feature["video_info"]["video.fps"] == fps
     assert info["video.codec"] == video["codec"] == "h264"
     assert info["video.pix_fmt"] == video["pixel_format"] == "yuv420p"
 
@@ -1989,9 +1990,8 @@ def test_retry_video_info(tmp_path: Path, method: str) -> None:
 @pytest.mark.parametrize("case", [
     "meta/stats.json", "meta/info.json", "meta/episodes.jsonl",
     "meta/tasks.jsonl", "meta", "videos", "videos/chunk-000", REAR_VIDEO,
-    f"videos/chunk-000/{REAR_KEY}", "data", "data/chunk-000",
-    "data/chunk-000/episode_000000.parquet", ".", "..",
-    "alter_stats", "alter_mp4",
+    f"videos/chunk-000/{REAR_KEY}", "data", "data/chunk-000", ".", "..",
+    "data/chunk-000/episode_000000.parquet", "alter_stats", "alter_mp4",
 ])
 def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     root = _saved_root(tmp_path, 2)
@@ -2057,7 +2057,7 @@ def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
     assert _png_contents(root) == original
 
 
-@pytest.mark.parametrize("file,damage,reason", [
+@pytest.mark.parametrize("file,data,msg", [
     ("meta/episodes.jsonl", b'{}\n{', r"episodes\.jsonl.*2"),
     ("meta/tasks.jsonl", b'{"task":"broken"}', r"tasks\.jsonl.*1"),
     ("meta/info.json", b"{", r"info\.json"),
@@ -2070,35 +2070,33 @@ def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
     ("meta/stats.json", b'{"x":[2]}', r"stats\.json"),
     ("data/chunk-000/episode_000002.parquet", b"partial", r"000002\.parquet"),
 ])
-def test_replay_rejects_damaged_files(
-    tmp_path: Path, file: str, damage: bytes, reason: str,
-) -> None:
+def test_replay_file(tmp_path: Path, file: str, data: bytes, msg: str) -> None:
     root = _saved_root(tmp_path, 2)
     original = _png_contents(root)
     path = root / file
     if path.name == "stats.json":
         path.write_text('{"x":[1]}')
-    elif damage == b"axes":
+    elif data == b"axes":
         info = json.loads(path.read_text())
         camera = info["features"][REAR_KEY]
         camera["names"] = dict.fromkeys(camera["names"])
         path.write_text(json.dumps(info))
-        damage = json.dumps(info, sort_keys=True).encode()
+        data = json.dumps(info, sort_keys=True).encode()
     with closing(_recorder(root, resume=True)) as rec:
-        if damage == b"float":
+        if data == b"float":
             info = json.loads(path.read_text())
             info["total_episodes"] = 2.0
             path.write_text(json.dumps(info))
-        elif damage == b"bool":
+        elif data == b"bool":
             rows = list(map(json.loads, path.read_text().splitlines()))
             rows[0]["episode_index"] = False
             path.write_text("".join(json.dumps(r) + "\n" for r in rows))
         else:
-            path.write_bytes(damage)
-        with pytest.raises(ValueError, match=reason):
+            path.write_bytes(data)
+        with pytest.raises(ValueError, match=msg):
             rec.encode_replay_episode_and_cleanup(0)
         if path.suffix == ".parquet":
-            assert path.read_bytes() == damage
+            assert path.read_bytes() == data
     assert _png_contents(root) == original
 
 
