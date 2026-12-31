@@ -8,6 +8,7 @@ import stat
 import struct
 import tempfile
 import h5py
+from collections import deque
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from functools import partial
@@ -983,7 +984,8 @@ class LeRobotRecorderManager:
         # episode while the simulator renders the next one. Keeping this separate
         # from _save_executor avoids racing LeRobot's ordered metadata writes.
         self._replay_encode_executor = None
-        self._pending_replay_encodes = []
+        self._replay_submit_error: BaseException | None = None
+        self._pending_replay_encodes: deque[Future[None]] = deque()
 
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
@@ -1830,6 +1832,7 @@ class LeRobotRecorderManager:
             env_ids (Sequence[int] | None): Slots to flush. None selects all reserved
                 replay slots, or slot zero for single-environment replay.
         """
+        self._check_replay_encodes(wait=False)
         if self._frame_spool is not None:
             raise ValueError("Disk buffering and streamed replay are separate recording modes")
         buffers = self._replay_episode_buffers
@@ -1890,6 +1893,7 @@ class LeRobotRecorderManager:
             env_id (int): Reserved slot to save, in reservation order. Batched replay
                 holds at most one batch plus pending encodes in temporary PNG files.
         """
+        self._check_replay_encodes(max_pending_video_encodes, wait=False)
         buffers = self._replay_episode_buffers
         if buffers and (env_id not in buffers or buffers[env_id]["episode_index"] != self._episode_count):
             raise ValueError("Save replay slots in their reserved episode order")
@@ -1903,34 +1907,52 @@ class LeRobotRecorderManager:
             self._reset_env_buffer(0)
             return False
         self._check_camera_images()
+        self._check_replay_encodes(max_pending_video_encodes)
         episode_index = int(self.dataset.episode_buffer["episode_index"])
         self._save_checked_episode(episode_index, encode_videos=False)
-        self._episode_count += 1
-        buffers.pop(env_id, None)
-        self._reset_env_buffer(env_id)
-        self._queue_replay_episode_encode(
-            episode_index,
-            max_pending=max_pending_video_encodes,
-        )
+        try:
+            self._episode_count += 1
+            buffers.pop(env_id, None)
+            self._reset_env_buffer(env_id)
+            self._queue_replay_episode_encode(episode_index)
+        except BaseException as exc:
+            self._replay_submit_error = exc
+            raise
         print(
             f"[LeRobotRecorder] Saved streamed replay episode {episode_index} "
             f"({count} frames); queued video encoding"
         )
         return True
 
-    def _queue_replay_episode_encode(self, episode_index: int, *, max_pending: int) -> None:
+    def _check_replay_encodes(self, max_pending: int = 1, *, wait: bool = True) -> None:
         if max_pending < 1:
             raise ValueError("max_pending_video_encodes must be at least 1")
-        self._reap_completed_replay_encodes()
-        if len(self._pending_replay_encodes) >= max_pending:
-            self._wait_for_one_replay_encode()
-        if self._replay_encode_executor is None:
-            self._replay_encode_executor = ThreadPoolExecutor(max_workers=1)
-        future = self._replay_encode_executor.submit(
-            self.encode_replay_episode_and_cleanup,
-            episode_index,
-        )
-        self._pending_replay_encodes.append(future)
+        pending = self._pending_replay_encodes
+        while pending and (pending[0].done() or (wait and len(pending) >= max_pending)):
+            pending[0].result()
+            pending.popleft()
+        if self._replay_submit_error is not None:
+            raise self._replay_submit_error
+
+    def _queue_replay_episode_encode(self, episode_index: int) -> None:
+        previous = next(reversed(self._pending_replay_encodes), None)
+        registered = False
+        handoff = Lock()
+
+        def encode() -> None:
+            with handoff:
+                if not registered:
+                    return
+            if previous is not None:
+                previous.result()
+            self.encode_replay_episode_and_cleanup(episode_index)
+
+        with handoff:
+            if self._replay_encode_executor is None:
+                self._replay_encode_executor = ThreadPoolExecutor(max_workers=1)
+            future = self._replay_encode_executor.submit(encode)
+            self._pending_replay_encodes.append(future)
+            registered = True
 
     def _check_camera_sequence(self, episode_index: int, key: str, expected_frames: int) -> None:
         height, width = self._camera_sizes[key]
@@ -2351,34 +2373,9 @@ class LeRobotRecorderManager:
         self._cleanup_verified_images(media, sources, replay=True)
         print(f"[LeRobotRecorder] Encoded replay episode {episode_index} and removed PNGs")
 
-    def _reap_completed_replay_encodes(self) -> None:
-        pending = []
-        for future in self._pending_replay_encodes:
-            if future.done():
-                future.result()
-            else:
-                pending.append(future)
-        self._pending_replay_encodes = pending
-
-    def _wait_for_one_replay_encode(self) -> None:
-        if not self._pending_replay_encodes:
-            return
-        from concurrent.futures import FIRST_COMPLETED
-
-        done, _ = wait(
-            self._pending_replay_encodes,
-            return_when=FIRST_COMPLETED,
-        )
-        for future in done:
-            future.result()
-        self._pending_replay_encodes = [
-            future for future in self._pending_replay_encodes if future not in done
-        ]
-
     def wait_for_pending_replay_encodes(self) -> None:
         """Wait for outstanding video encodes and surface worker failures."""
-        while self._pending_replay_encodes:
-            self._wait_for_one_replay_encode()
+        self._check_replay_encodes()
 
     def save_episode(self, env_id: int = 0, encode_videos: bool = False) -> bool:
         """Save one environment's buffered episode to disk.
@@ -2552,6 +2549,7 @@ class LeRobotRecorderManager:
             targets = self._video_targets(episode_index)
             for target in targets:
                 self._check_write_target(target)
+            self._check_replay_encodes(wait=False)
             if episode_index == self._first_resumed_episode:
                 path = self.root / "meta/episodes.jsonl"
                 with path.open("r+b") as episodes:
@@ -2850,8 +2848,13 @@ class LeRobotRecorderManager:
         try:
             self.wait_for_pending_saves()
             self.wait_for_pending_replay_encodes()
-        finally:
-            self._release_resources()
+        except BaseException as failure:
+            try:
+                self._release_resources()
+            except Exception as cleanup:
+                failure.add_note(f"Recorder shutdown failed: {cleanup}")
+            raise
+        self._release_resources()
 
     def _release_resources(self) -> None:
         if self._save_executor is not None:

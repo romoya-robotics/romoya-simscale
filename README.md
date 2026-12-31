@@ -478,6 +478,10 @@ Use a distinct path inside the dataset for each camera and episode. Camera featu
 
 Resume rejects conflicting paths in `meta/info.json` before loading the dataset. Resume and cleanup both reject camera videos that share a file through hard links. A hard link to a backup outside the dataset is fine.
 
+Streamed replay checks for worker errors before flushing images and again before saving episode metadata. It can flush images while the previous video encodes. When the queue is full, the next save waits for space before it commits the episode.
+
+If the encoder fails, later queued episodes keep their PNGs. If submission fails, the episode is already saved and its PNGs remain available. The recorder reports the error again when you flush frames, save, wait for replay, consolidate or close it. Close the recorder and fix the cause. Reopen with `resume=True` in Python and call `consolidate()` to rebuild saved episodes.
+
 Before encoding, streamed replay checks the video paths for the current episode. Consolidation checks the paths for all saved episodes. These checks create missing output directories, which can remain empty if a later check fails. If a file blocks a camera directory, move it outside the dataset. If the recorder cannot create a video, check write and search (execute) permissions on its parent directory. Keep the source PNGs in place while you fix the problem and retry.
 
 #### Checks before removing source images
