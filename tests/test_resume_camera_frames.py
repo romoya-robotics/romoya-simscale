@@ -693,6 +693,78 @@ def test_cleanup_checks_every_target_before_deletion(
     assert not list(root.rglob("*.png"))
 
 
+def test_resume_after_partial_video_quarantine(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path)
+    images = _png_contents(root)
+    videos = {root / FRONT_VIDEO: b"front", root / REAR_VIDEO: b"rear"}
+    for video, data in videos.items():
+        video.parent.mkdir(parents=True, exist_ok=True)
+        video.write_bytes(data)
+    rename = Path.rename
+
+    def interrupt(path: Path, target: Path) -> Path:
+        if path in videos and any(not p.exists() for p in videos):
+            raise PermissionError("interrupted quarantine")
+        return rename(path, target)
+
+    with (
+        patch.object(Path, "rename", interrupt),
+        pytest.raises(PermissionError, match="interrupted quarantine"),
+    ):
+        _recorder(root, resume=True).close()
+    remaining, = (p for p in videos if p.exists())
+    moved, = (p for p in videos if not p.exists())
+    saved, = root.rglob("*.mp4.interrupted")
+    assert remaining.read_bytes() == videos[remaining]
+    assert saved.read_bytes() == videos[moved]
+    assert _png_contents(root) == images
+
+    with closing(_recorder(root, resume=True)) as resumed:
+        resumed.consolidate()
+    backups = sorted(p.read_bytes() for p in root.rglob("*.mp4.interrupted"))
+    assert backups == sorted(videos.values())
+    for video in videos:
+        with av.open(str(video)) as stream:
+            assert len(list(stream.decode())) == 2
+    assert not list(root.rglob("*.png"))
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_resume_after_partial_png_cleanup(
+    tmp_path: Path, replay: bool,
+) -> None:
+    root = _saved_root(tmp_path)
+    images = _png_contents(root)
+    unlink = Path.unlink
+
+    def interrupt(path: Path, missing_ok: bool = False) -> None:
+        if path in images and any(not p.exists() for p in images):
+            raise PermissionError("interrupted cleanup")
+        unlink(path, missing_ok=missing_ok)
+
+    with (
+        closing(_recorder(root, resume=True)) as recorder,
+        patch.object(Path, "unlink", interrupt),
+        pytest.raises(PermissionError, match="interrupted cleanup"),
+    ):
+        if replay:
+            recorder.encode_replay_episode_and_cleanup(0)
+        else:
+            recorder.consolidate()
+    remaining = _png_contents(root)
+    assert len(remaining) == len(images) - 1
+    assert remaining.items() <= images.items()
+    videos = [root / FRONT_VIDEO, root / REAR_VIDEO]
+    encoded = [p.read_bytes() for p in videos]
+    with closing(_recorder(root, resume=True)) as resumed:
+        if replay:
+            resumed.encode_replay_episode_and_cleanup(0)
+        else:
+            resumed.consolidate()
+    assert not list(root.rglob("*.png"))
+    assert [p.read_bytes() for p in videos] == encoded
+
+
 def test_new_video_cannot_replace_deferred_encode(tmp_path: Path) -> None:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as recorder:
@@ -1508,6 +1580,23 @@ def test_append_checks_custom_training_split(tmp_path: Path) -> None:
     assert episodes.read_bytes() == original
     assert json.loads(info.read_text())["total_episodes"] == 10
     assert len(_png_contents(root)) == 44
+
+    (folder / "traina.parquet").rename(tmp_path / "unpublished.parquet")
+    repaired = root / "data/repaired"
+    repaired.mkdir()
+    for index in range(10):
+        (folder / f"train{index}.parquet").rename(
+            repaired / f"row_{index:06d}.parquet"
+        )
+    config["data_path"] = "data/repaired/row_{episode_index:06d}.parquet"
+    info.write_text(json.dumps(config))
+    with closing(_recorder(root, resume=True)) as resumed:
+        assert resumed.episode_count == 10
+        _record_frames(resumed)
+        assert resumed.save_streamed_replay_episode()
+    assert (repaired / "row_000010.parquet").is_file()
+    with closing(_recorder(root, resume=True)) as reopened:
+        assert reopened.episode_count == 11
 
 
 def test_resume_after_split_change(tmp_path: Path) -> None:

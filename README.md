@@ -462,7 +462,17 @@ LeRobot reads episode data from `data/<folder>/<file>.parquet`. Every table must
 
 For custom paths, the recorder checks that each new table belongs at the end of the training split before publishing the episode. It reuses the previous table’s split check when only the values of ASCII digits change, as in `row_000009.parquet` to `row_000010.parquet`. It also reuses the check for a hexadecimal suffix such as `row_000009.parquet` to `row_00000a.parquet` in the same folder. The suffix must start the filename or follow a dash, period, underscore or space. This shortcut excludes `data/data/`, where Datasets recognizes sharded filenames. Other changes trigger a fresh scan.
 
-If an append fails this check, stop the recorder and back up the unpublished table and PNGs. Resume moves the next table to quarantine before checking the training split. It restores the table if the split check fails. Correct the template before appending again. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
+Consolidation checks the order of saved tables only. Resume also checks the next path. Before checking the training split, resume moves any unpublished table at that path to quarantine. It restores the table if the split check fails.
+
+If an append fails the split check or the next path sorts before a saved table, repair the paths before appending again.
+
+1. Stop the recorder and back up the entire dataset, including the PNGs. Work on a copy. Changing `data_path` alone leaves existing tables under their old names.
+2. Use the original `data_path` in `meta/info.json` and the episode indices in `meta/episodes.jsonl` to identify the saved tables. Move any unpublished table outside the dataset. It does not count as a saved episode. If you cannot verify which tables belong to saved episodes, stop and restore a known good backup.
+3. Choose a template that keeps every table in the training split and sorts in episode order. For example, use `data/repaired/row_{episode_index:06d}.parquet` in a new folder for indices below one million.
+4. Move each saved table to its new path using its original episode index. Never overwrite an existing file. Set `data_path` in `meta/info.json` to the new template.
+5. Resume with the original recording settings. Verify the saved episode count before appending.
+
+Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
 
 Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single filenames without null bytes. LeRobot counts folders ending in `.mp4` or `.parquet` as media, so avoid those suffixes in folder names and camera keys. Camera keys also cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. If a file blocks a parent directory, move that file outside the recording before resuming. Even an empty file blocks a new PNG, table or video write. Metadata write targets cannot be symlinks or hard links.
 
