@@ -2024,7 +2024,7 @@ def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
         rows = table.to_pylist()
         rows[-1][column] = value
         parquet.write_table(table.from_pylist(rows, table.schema), path)
-        with pytest.raises(ValueError, match=column):
+        with pytest.raises(ValueError, match=rf" {re.escape(column)} for "):
             recorder.consolidate(run_compute_stats=True)
     assert _png_contents(root) == original
 
