@@ -200,6 +200,11 @@ def _regular_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def _saved_table_and_pngs(root: Path) -> dict[Path, bytes]:
+    table = root / "data/chunk-000/episode_000000.parquet"
+    return _png_contents(root) | {table: _regular_bytes(table)}
+
+
 def _symlink_error(path: Path) -> str:
     return rf"goes through a symlink: {re.escape(str(path))}$"
 
@@ -605,7 +610,7 @@ def test_replay_rejects_late_video_parent_link(root: Path) -> None:
 
 
 def test_save_rejects_late_table_link_before_write(root: Path) -> None:
-    previous = _png_contents(root)
+    previous = _saved_table_and_pngs(root)
     outside = root.parent / "outside.parquet"
     outside.write_bytes(b"keep")
 
@@ -693,7 +698,7 @@ def test_consolidation_keeps_video_and_sources_when_metadata_is_linked(
 def test_new_frame_link_cannot_redirect_image_write(
     root: Path, mode: str
 ) -> None:
-    previous = _png_contents(root)
+    previous = _saved_table_and_pngs(root)
     outside = root.parent / "outside.png"
     outside.write_bytes(b"preserve this file")
     with closing(_recorder(root, resume=True)) as recorder:
@@ -2211,7 +2216,7 @@ def test_replay_detects_alias_added_after_video_index(tmp_path: Path) -> None:
 def test_linked_info_cannot_redirect_metadata_write(
     root: Path, timing: str
 ) -> None:
-    previous = _png_contents(root)
+    previous = _saved_table_and_pngs(root)
     info = root / "meta/info.json"
     outside = root.parent / "outside-info.json"
     original = info.read_bytes()
@@ -2238,9 +2243,8 @@ def test_linked_info_cannot_redirect_metadata_write(
 def test_new_episode_does_not_overwrite_existing_media(
     root: Path, kind: str
 ) -> None:
-    previous = _png_contents(root)
+    previous = _saved_table_and_pngs(root)
     first = root / "data/chunk-000/episode_000000.parquet"
-    original = first.read_bytes()
     if kind == "image":
         target = root / "images" / REAR_KEY / "episode_000001/frame_000000.png"
     else:
@@ -2258,7 +2262,6 @@ def test_new_episode_does_not_overwrite_existing_media(
             recorder.wait_for_pending_saves()
 
     _assert_files_preserved(previous)
-    assert _regular_bytes(first) == original
     if kind == "hardlink":
         assert os.path.samestat(first.lstat(), target.lstat())
     else:
@@ -2311,13 +2314,11 @@ def test_unsaved_episode_rejects_existing_video(
     root: Path, encode_videos: bool
 ) -> None:
     future = (root / REAR_VIDEO).with_name("episode_000001.mp4")
-    previous = _png_contents(root)
-    table = root / "data/chunk-000/episode_000000.parquet"
-    protected = {table: _regular_bytes(table)}
+    previous = _saved_table_and_pngs(root)
     expected: dict[Path, tuple[int, int, int]] = {}
     with closing(_recorder(root, resume=True)) as recorder:
         _write_media(future, 2)
-        protected[future] = _regular_bytes(future)
+        previous[future] = _regular_bytes(future)
         recorder.start_recording()
         row = torch.arange(14, dtype=torch.float32).unsqueeze(0)
         for index in range(2):
@@ -2338,14 +2339,13 @@ def test_unsaved_episode_rejects_existing_video(
             assert recorder.save_episode(encode_videos=encode_videos)
             recorder.wait_for_pending_saves()
 
-    _assert_files_preserved(protected)
-    images = _png_contents(root)
-    assert previous.items() <= images.items()
-    assert images.keys() - previous.keys() == expected.keys()
+    _assert_files_preserved(previous)
+    assert set(root.rglob("*.png")) - previous.keys() == expected.keys()
     for path, color in expected.items():
-        assert images[path].startswith(b"\x89PNG\r\n\x1a\n")
-        assert images[path].endswith(b"\0\0\0\0IEND\xae\x42\x60\x82")
-        with av.open(io.BytesIO(images[path]), mode="r") as image:
+        data = _regular_bytes(path)
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        assert data.endswith(b"\0\0\0\0IEND\xae\x42\x60\x82")
+        with av.open(io.BytesIO(data), mode="r") as image:
             codec = image.streams.video[0].codec_context
             assert codec is not None
             codec.options = {"err_detect": "crccheck+explode"}
