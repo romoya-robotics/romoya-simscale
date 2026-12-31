@@ -3926,7 +3926,7 @@ def test_declared_tasks(root: Path, extra: str) -> None:
             rec.consolidate()
         assert not list(root.rglob("*.png"))
     else:
-        _assert_index_rejected(root, "task")
+        _assert_index_rejected(root, r"task.*episode 0.*meta/episodes[.]jsonl")
         assert _png_contents(root) == original
 
 

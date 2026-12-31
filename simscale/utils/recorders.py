@@ -2247,11 +2247,11 @@ class LeRobotRecorderManager:
         rate = _ffmpeg_rate(self.dataset.fps) if rebuilding else None
         image_keys = meta.image_keys
         tasks = meta.episodes[episode_index].get("tasks", [])
-        if not isinstance(tasks, list) or not tasks or not all(isinstance(task, str) for task in tasks):
-            raise ValueError(f"Invalid tasks for {path}: {tasks!r}")
-        declared = {i for i, task in meta.tasks.items() if task in tasks}
-        if len(declared) != len(tasks):
-            raise ValueError(f"Invalid tasks for {path}: {tasks!r}")
+        task_source = f"episode {episode_index} in {self.root / 'meta/episodes.jsonl'}"
+        valid = isinstance(tasks, list) and all(isinstance(task, str) for task in tasks)
+        declared = {i for i, task in meta.tasks.items() if task in tasks} if valid else set()
+        if not declared or len(declared) != len(tasks):
+            raise ValueError(f"Invalid tasks for {task_source} (table {path}): {tasks!r}")
         used: set[int] = set()
         try:
             with _open_regular_file(path) as source, pq.ParquetFile(source) as table:
@@ -2309,7 +2309,7 @@ class LeRobotRecorderManager:
             raise ValueError(f"Dataset media {path} has {rows} rows, expected {expected_rows}")
 
         if used != declared:
-            raise ValueError(f"Missing task_index {sorted(declared - used)} in {path}")
+            raise ValueError(f"Missing task_index {sorted(declared - used)} in {path} declared by {task_source}")
         return path, state
 
     def _check_saved_metadata(self, meta: "LeRobotDatasetMetadata", *, sync: bool = False) -> dict[Path, os.stat_result]:
