@@ -432,7 +432,9 @@ Episode saves reject occupied frame, table and video destinations and symlinks i
 
 Before calling `LeRobotDataset.add_frame`, the recorder checks each available RGB array against the declared dimensions after downsampling. It checks every frame destination and tests camera folder access at the start of each generation save and each streamed flush. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. If either check fails, Python callers can fix the problem and retry the streamed replay flush or save on the same recorder. A write can still fail after these checks.
 
-On resume, the open dataset determines which cameras and numeric columns to save. Listing only a subset in `features` does not remove the others. Supply the pixels for each stored camera using the original robot camera mapping.
+When you resume a dataset with at least one saved episode, the open dataset determines which cameras and numeric columns to save. Listing only a subset in `features` does not remove the others. Supply the pixels for each stored camera using the original robot camera mapping.
+
+If `meta/info.json` reports zero episodes, the recorder backs up the interrupted dataset and creates a new one. Use the original settings and supply the full custom schema. Passing `features={}` in this case creates a dataset without cameras or numeric observations.
 
 The recorder skips unused joint, gripper and camera tensors before converting observations to NumPy. A state-only dataset uses the action shape to count environments and ignores the action values. If the dataset includes both action and state, each retained frame must supply both, even if the resume request lists only one. The default bimanual schema stores two flat arrays of 14 values each. For each arm, provide six joint values and one separate gripper value. Alternatively, provide seven values per arm with the gripper last and omit both separate gripper observations. The recorder checks the layout of retained rows before saving them.
 

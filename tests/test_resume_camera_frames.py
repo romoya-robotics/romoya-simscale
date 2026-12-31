@@ -214,8 +214,8 @@ def test_overlapping_ffmpeg_paths(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("dtype", ["image", "video"])
 @pytest.mark.parametrize("names", [
-    ["height", "channels", "width"], ["width", "height", "channels"]])
-def test_camera_axes(tmp_path: Path, dtype: str, names: list[str]) -> None:
+    ["height", "channels", "width"], ["width", "height", "channels"], "wrong"])
+def test_camera_axes(tmp_path: Path, dtype: str, names: object) -> None:
     root = tmp_path / "run"
     camera = {"dtype": dtype, "shape": (12, 16, 3), "names": names}
     with pytest.raises(ValueError, match="rgb2"):
@@ -392,19 +392,22 @@ def test_camera_metadata(tmp_path: Path, name: str) -> None:
     with av.open(str(path.with_name("episode_000001.mp4"))) as video:
         (frame,) = video.decode()
         assert frame.to_rgb().to_ndarray().mean() > 250
+    info = json.loads((meta / "info.json").read_text())
+    folder = str(root)
+    for spec, shape in (({}, [34, 45, 3]), (schema, [12.0, 16, 3])):
+        info["features"][key]["shape"] = shape
+        (meta / "info.json").write_text(json.dumps(info))
+        with pytest.raises(ValueError, match="front" if spec else "45x34"):
+            Recorder("local/test", folder, features=spec, resume=True).close()
 
 
 @pytest.mark.parametrize("dtype", ["image", "video"])
 @pytest.mark.parametrize(
-    "names", [None, [], {"height": 0, "width": 1, "channels": 2}, "wrong"]
+    "names", [None, [], {"height": 0, "width": 1, "channels": 2}]
 )
 def test_camera_policy(tmp_path: Path, dtype: str, names: object) -> None:
     camera = {"dtype": dtype, "shape": (12, 16, 3), "names": names}
     root = str(tmp_path / "run")
-    if names == "wrong":
-        with pytest.raises(ValueError, match="rgb2"):
-            Recorder("local/test", root, features={REAR_KEY: camera}).close()
-        return
     tools = import_module("lerobot.common.datasets.utils")
     Recorder("local/test", root, features={REAR_KEY: camera}).close()
     info = json.loads((tmp_path / "run/meta/info.json").read_text())

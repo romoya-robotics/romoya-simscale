@@ -692,6 +692,20 @@ def _channels_first(key: str, feature: dict) -> bool:
     return False
 
 
+def _camera_layout(key: str, feature: dict) -> tuple[tuple[int, int], list[str]]:
+    dtype, shape = feature["dtype"], feature.get("shape")
+    first = _channels_first(key, feature)
+    if (not isinstance(shape, (list, tuple)) or len(shape) != 3
+            or any(type(size) is not int for size in shape) or shape[0 if first else 2] != 3):
+        expected = "(3, height, width)" if first else "(height, width, 3)"
+        raise ValueError(f"{key} {dtype} shape must be {expected} with integer dimensions, got {shape!r}")
+    height, width = shape[1:] if first else shape[:2]
+    if width <= 0 or height <= 0 or (dtype == "video" and (width % 2 or height % 2)):
+        raise ValueError(f"Invalid {dtype} size {width}x{height} for {key}. Dimensions must be positive and video dimensions must also be even.")
+    axes = ["channels", "height", "width"] if first else ["height", "width", "channels"]
+    return (height, width), axes
+
+
 class LeRobotRecorderManager:
     """Writes observations and actions directly to a LeRobot v2 dataset.
 
@@ -807,18 +821,8 @@ class LeRobotRecorderManager:
         features = features.copy()
         self._camera_sizes = {}
         for key, feature in features.items():
-            if (dtype := feature["dtype"]) in ("video", "image"):
-                shape = feature.get("shape")
-                first = _channels_first(key, feature)
-                if (not isinstance(shape, (list, tuple)) or len(shape) != 3
-                        or any(type(size) is not int for size in shape) or shape[0 if first else 2] != 3):
-                    expected = "(3, height, width)" if first else "(height, width, 3)"
-                    raise ValueError(f"{key} {dtype} shape must be {expected} with integer dimensions, got {shape!r}")
-                height, width = shape[1:] if first else shape[:2]
-                if width <= 0 or height <= 0 or (dtype == "video" and (width % 2 or height % 2)):
-                    raise ValueError(f"Invalid {dtype} size {width}x{height} for {key}. Dimensions must be positive and video dimensions must also be even.")
-                self._camera_sizes[key] = height, width
-                axes = ["channels", "height", "width"] if first else ["height", "width", "channels"]
+            if feature["dtype"] in ("video", "image"):
+                self._camera_sizes[key], axes = _camera_layout(key, feature)
                 features[key] = {**feature, "names": axes}
         self.features = features
 
@@ -855,6 +859,8 @@ class LeRobotRecorderManager:
                 download_videos=False,
                 local_files_only=True,
             )
+            for key in self.dataset.meta.camera_keys:
+                self._camera_sizes[key], _ = _camera_layout(key, self.dataset.meta.features[key])
             self._validate_resume_compatibility(features, robot_type)
             self._quarantine_interrupted_videos()
             self._episode_count = self.dataset.meta.total_episodes
@@ -883,14 +889,6 @@ class LeRobotRecorderManager:
 
         self._storage_dtypes = {key: np.dtype(getattr(column, "feature", column).dtype)
                                 for key, column in self.dataset.hf_features.items() if key in ("action", "observation.state")}
-        for key in self.dataset.meta.camera_keys:
-            if key not in self._camera_sizes:
-                camera = self.dataset.meta.features[key]
-                shape = camera["shape"]
-                first = _channels_first(key, camera)
-                if len(shape) != 3 or shape[0 if first else 2] != 3:
-                    raise ValueError(f"Invalid RGB shape for {key}: {shape!r}")
-                self._camera_sizes[key] = shape[1:] if first else shape[:2]
         self._image_keys = {
             f"{name}_camera_rgb": f"observation.images.{self._robot_spec.camera_lerobot_key(name)}"
             for name in self._robot_spec.camera_names
@@ -1304,7 +1302,7 @@ class LeRobotRecorderManager:
             env_id: Environment index whose slice is extracted.
 
         Returns:
-            The numeric columns and available RGB observations for this environment.
+            A frame with numeric and RGB data, or a partial frame with a shape error.
         """
         frame = {}
         if actions_np is not None:
