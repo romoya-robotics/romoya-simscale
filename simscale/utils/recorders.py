@@ -727,6 +727,8 @@ def _read_task_map(path: Path, source: BinaryIO) -> dict[int, str]:
     for index in tasks:
         if not 0 <= index < len(tasks):
             raise ValueError(f"{path} has invalid task_index={index!r}")
+    if not tasks or len(set(tasks.values())) != len(tasks):
+        raise ValueError(f"{path} requires a nonempty one-to-one task_index mapping, got {tasks!r}")
     return tasks
 
 

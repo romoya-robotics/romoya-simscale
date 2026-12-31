@@ -466,11 +466,11 @@ Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.res
 
 #### Recovering an interrupted recording
 
-If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables, videos or metadata from a matching backup before reopening the recording. If the camera folder changed, verify that the original folder and frames belong to this episode before restoring them. Streamed replay stops if a table already occupies the next unpublished episode's path. Back up that table before you resume.
+If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. If a video is missing or damaged, the recorder can rebuild it from a complete set of valid PNGs for that camera and episode. If the PNGs are incomplete or damaged, restore the video or its source frames from a matching backup. If the camera folder changed, verify that the original folder and frames belong to this episode before restoring them. Streamed replay stops if a table already occupies the next unpublished episode's path. Back up that table before you resume.
 
 After a disk flush error, repair the storage and verify the affected files against a backup before you retry. A successful second flush cannot recover lost writes.
 
-For saved episodes, `total_tasks` in `meta/info.json` must match the number of distinct task indices in `meta/tasks.jsonl`. Each index must occur once. Indices must be consecutive integers starting at zero. Resume checks the task count and indices before moving files. For episodes with at least one readable video, resume also checks the table's global row indices, task indices, nulls and nonfinite values.
+For saved episodes, `meta/tasks.jsonl` must contain at least one task. Each task name and each index must appear exactly once. Indices must be consecutive integers starting at zero. The task count must match `total_tasks` in `meta/info.json`. Resume checks these requirements before moving files. For episodes with at least one readable video, resume also checks the table's global row indices, task indices, nulls and nonfinite values.
 
 For datasets with saved episodes, `total_videos` in `meta/info.json` must equal the episode count times the number of video cameras. This counts videos that still need encoding. If the count is wrong, restore the matching metadata from a backup.
 
