@@ -29,7 +29,7 @@ BAD_TASK_IDS = [[-1], [1], [False], [0.0], [0, 0], [0, False], [0, 0.0]]
 CLEANUP_ERRORS = {
     "short": "reports", "edge": "timestamp",
     "audio": "stream counts", "multi": "stream counts",
-    "truncated": "Decoded|Cannot decode|Corrupt",
+    "packet": "Decoded|Cannot decode|Corrupt",
     "corrupt": "Decoded|Cannot decode|Corrupt",
     "size": "32x24", "fps": "fps", "pts": "timestamp", "mov": "qt",
     "gray": "gray", "gbrp": "gbrp", "codec": "jpeg2000", "yuv444p": "yuv444p",
@@ -170,15 +170,14 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
         path.write_bytes(data)
     elif damage == "header":
         path.write_bytes(path.read_bytes()[:12])
-    if damage not in ("truncated", "corrupt"):
-        return
-    with av.open(str(path)) as video:
-        last = [packet for packet in video.demux(video=0) if packet.size][-1]
-    assert last.pos is not None
-    tail = b"" if damage == "truncated" else bytes(last.size)
-    path.write_bytes(path.read_bytes()[:last.pos] + tail)
-    with av.open(str(path)) as video:
-        assert video.streams.video[0].frames == frames
+    elif damage in ("packet", "corrupt"):
+        with av.open(str(path)) as video:
+            last = [p for p in video.demux(video=0) if p.size][-1]
+        assert last.pos is not None
+        tail = b"" if damage == "packet" else bytes(last.size)
+        path.write_bytes(path.read_bytes()[:last.pos] + tail)
+        with av.open(str(path)) as video:
+            assert video.streams.video[0].frames == frames
 
 
 def _png_contents(root: Path) -> dict[Path, bytes]:
@@ -1117,10 +1116,6 @@ def test_reported_frame_count_cannot_prove_video_is_complete(
     video = root / REAR_VIDEO
     with closing(_recorder(root, resume=True)) as recorder:
         _write_media(video, 2, damage)
-        if damage == "packet":
-            with av.open(str(video)) as container:
-                packets = [p for p in container.demux(video=0) if p.size]
-            video.write_bytes(video.read_bytes()[:packets[-1].pos])
         with av.open(str(video)) as container:
             assert container.streams.video[0].frames == 2
         payload = video.read_bytes()
@@ -2018,9 +2013,7 @@ def test_flush_failure_keeps_pngs(tmp_path: Path, target: str | None) -> None:
     ("episode_index", 0), ("index", 0), ("task_index", 99),
     ("action", [None] * 14), ("observation.state", [float("inf")] * 14),
 ])
-def test_consolidation_checks_all_tables(
-    tmp_path: Path, column: str, value: object,
-) -> None:
+def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
     root = _saved_root(tmp_path, 2)
     original = _png_contents(root)
     path = sorted(root.rglob("*.parquet"))[-1]
@@ -2104,8 +2097,7 @@ def test_replay_rejects_damaged_files(
 
 def test_cleanup_waits_for_next_save(tmp_path: Path) -> None:
     root = _saved_root(tmp_path)
-    writing, waiting = Event(), Event()
-    lock = Lock()
+    writing, waiting, lock = Event(), Event(), Lock()
     with closing(_recorder(root, resume=True)) as rec:
         publish = rec.dataset.meta.save_episode
         sync = os.fsync
