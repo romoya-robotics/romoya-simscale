@@ -1286,6 +1286,7 @@ def _set_legacy_clock(root: Path, step_s: float, stored_s: float) -> None:
 
 @pytest.mark.parametrize("step_s,stored_s", [
     (1000.00004, 1000.00012), (1 / 30.00001, 0.03323333),
+    (0.4999, 0.5),
 ])
 def test_rebuild_matches_saved_rows_before_quarantine(
     tmp_path: Path, step_s: float, stored_s: float,
@@ -2943,8 +2944,11 @@ def test_camera_policy(tmp_path: Path, dtype: str, names: object) -> None:
     assert camera["names"] == names
 
 
-@pytest.mark.parametrize("case", ["inside", "equal", "outside"])
-def test_video_time_near_table_tolerance(tmp_path: Path, case: str) -> None:
+@pytest.mark.parametrize("case,time_s", [
+    ("inside", 0.166749), ("float32", 0.16675), ("outside", 0.166751),
+    ("equal", 0.13330078125), ("rebuild", 0.066566668),
+])
+def test_video_tolerance(tmp_path: Path, case: str, time_s: float) -> None:
     root = tmp_path / "recording"
     with closing(_recorder(root, resume=False)) as rec:
         _record_frames(rec, n=6)
@@ -2955,15 +2959,20 @@ def test_video_time_near_table_tolerance(tmp_path: Path, case: str) -> None:
     rows = table.to_pylist()
     inside = case == "inside"
     timing, index = ("equal", 4) if case == "equal" else ("rounded", 5)
-    time_s = {"equal": 0.13330078125, "inside": 0.16675, "outside": 0.166751}
-    if inside:
-        for i, value in enumerate([0.033283334, 0.066566668, 0.09995], 1):
+    if case == "rebuild":
+        for i, value in enumerate([0.033283334, time_s, 0.09995], 1):
             rows[i]["timestamp"] = value
-    rows[index]["timestamp"] = time_s[case]
+    else:
+        rows[index]["timestamp"] = time_s
     parquet.write_table(table.from_pylist(rows, table.schema), path)
     saved_s = parquet.read_table(path)["timestamp"][index].as_py()
     video = root / FRONT_VIDEO
     original = _png_contents(root)
+    if case == "rebuild":
+        with pytest.raises(ValueError, match=r"Video timestamp.*rebuilt"):
+            _recorder(root, resume=True).close()
+        assert _png_contents(root) == original
+        return
     with closing(_recorder(root, resume=True)) as rec:
         assert isinstance(rec.dataset, RecordingDataset)
         encode = rec.dataset.encode_episode_videos
@@ -2974,11 +2983,16 @@ def test_video_time_near_table_tolerance(tmp_path: Path, case: str) -> None:
             with av.open(str(video)) as stream:
                 frame = list(stream.decode(video=0))[index]
                 assert frame.pts is not None and frame.time_base is not None
-                gap_s = abs(frame.pts * frame.time_base - Fraction(saved_s))
+                pts_s = frame.pts * frame.time_base
+                gap_s = abs(pts_s - Fraction(saved_s))
                 assert (gap_s == Fraction(1, 10000)) == (case == "equal")
-                assert (gap_s < Fraction(1, 10000)) == inside
+                exact = gap_s < Fraction(1, 10000)
+                assert exact == (inside or case == "float32")
+                gap32_s = abs(torch.tensor(float(pts_s)) - saved_s)
+                assert bool(exact and gap32_s < 1e-4) == inside
 
-        msg = r"Video timestamp.*row .*video .* s, table .* s"
+        msg = (r"row 5.*Video timestamp.*float32" if case == "float32"
+               else r"Video timestamp.*row .*video .* s, table .* s")
         if not inside:
             _write_media(video, 6, timing)
             encoder = patch.object(rec.dataset, "encode_episode_videos")

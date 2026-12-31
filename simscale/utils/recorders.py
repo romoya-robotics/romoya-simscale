@@ -2218,17 +2218,27 @@ class LeRobotRecorderManager:
                         episode_index, rows - len(previous_s), np.concatenate((previous_s, times_s)),
                     )
                     previous_s = times_s[-1:]
-                    if rate is not None or timestamps_s:
-                        detail = f"Video timestamp mismatch for episode {episode_index}"
+                    if rate is not None:
+                        rebuilt_s = _video_timestamps_s(frames, rate)
+                        self._check_rows(
+                            f"Video timestamp mismatch for episode {episode_index} rebuilt at {rate} fps",
+                            rows, rebuilt_s, times_s, np.abs(rebuilt_s - times_s) < tolerance_s,
+                        )
                         for row, value in enumerate(times_s, rows):
-                            saved_s = Fraction(float(value))
-                            if rate is not None and abs(row / rate - saved_s) >= video_tolerance_s:
-                                raise ValueError(f"{detail} row {row}: rebuilt {float(row / rate)} s, table {value} s")
-                            for key, video_s in timestamps_s.items():
-                                if row >= len(video_s):
-                                    raise ValueError(f"{detail} camera {key}: {len(video_s)} timestamps for {table.metadata.num_rows} rows")
-                                if abs(video_s[row] - saved_s) >= video_tolerance_s:
-                                    raise ValueError(f"{detail} camera {key} row {row}: video {float(video_s[row])} s, table {value} s")
+                            if abs(row / rate - Fraction(float(value))) >= video_tolerance_s:
+                                detail = f"Video timestamp mismatch for episode {episode_index} row {row}"
+                                raise ValueError(f"{detail}: rebuilt {float(row / rate)} s, table {value} s")
+                    for key, video_s in timestamps_s.items():
+                        pts_s = video_s[rows:rows + batch.num_rows]
+                        detail = f"Video timestamp mismatch for episode {episode_index} camera {key}"
+                        if len(pts_s) != len(times_s):
+                            raise ValueError(f"{len(video_s)} timestamps for {table.metadata.num_rows} rows. {detail}")
+                        for row, (stamp_s, value) in enumerate(zip(pts_s, times_s, strict=True), rows):
+                            if abs(stamp_s - Fraction(float(value))) >= video_tolerance_s:
+                                raise ValueError(f"{detail} row {row}: video {float(stamp_s)} s, table {value} s")
+                        pts_s = np.asarray(pts_s, dtype=np.float32)
+                        detail += " in float32"
+                        self._check_rows(detail, rows, pts_s, times_s, np.abs(pts_s - times_s) < tolerance_s)
                     rows += batch.num_rows
         except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
             _raise_media_error(path, exc)
