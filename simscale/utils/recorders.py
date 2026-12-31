@@ -721,20 +721,18 @@ def _channels_first(key: str, feature: dict) -> bool:
     return False
 
 
-def _camera_dimensions(key: str, feature: dict) -> tuple[int, int]:
-    dtype = feature["dtype"]
-    shape = feature.get("shape")
+def _camera_layout(key: str, feature: dict) -> tuple[tuple[int, int], list[str]]:
+    dtype, shape = feature["dtype"], feature.get("shape")
     first = _channels_first(key, feature)
     if (not isinstance(shape, (list, tuple)) or len(shape) != 3
             or any(type(size) is not int for size in shape) or shape[0 if first else 2] != 3):
         expected = "(3, height, width)" if first else "(height, width, 3)"
         raise ValueError(f"{key} {dtype} shape must be {expected} with integer dimensions, got {shape!r}")
     height, width = shape[1:] if first else shape[:2]
-    if width <= 0 or height <= 0:
-        raise ValueError(f"{key} {dtype} size {width}x{height} requires positive dimensions")
-    if dtype == "video" and (width % 2 or height % 2):
-        raise ValueError(f"{key} video size {width}x{height} requires even dimensions")
-    return height, width
+    if width <= 0 or height <= 0 or (dtype == "video" and (width % 2 or height % 2)):
+        raise ValueError(f"Invalid {dtype} size {width}x{height} for {key}. Dimensions must be positive and video dimensions must also be even.")
+    axes = ["channels", "height", "width"] if first else ["height", "width", "channels"]
+    return (height, width), axes
 
 
 def _file_state(saved: os.stat_result) -> tuple[int, ...]:
@@ -951,12 +949,11 @@ class LeRobotRecorderManager:
             features = self._get_default_bimanual_features(image_downsample_factor)
 
         features = features.copy()
+        self._camera_sizes = {}
         for key, feature in features.items():
             if feature["dtype"] in ("image", "video"):
                 _check_camera_key(key)
-                _camera_dimensions(key, feature)
-                first = _channels_first(key, feature)
-                axes = ["channels", "height", "width"] if first else ["height", "width", "channels"]
+                self._camera_sizes[key], axes = _camera_layout(key, feature)
                 features[key] = {**feature, "names": axes}
         self.features = features
 
@@ -973,7 +970,7 @@ class LeRobotRecorderManager:
                 if type(existing_episode_count) is not int or existing_episode_count < 0:
                     raise ValueError(f"Invalid total_episodes in {info_path}: {existing_episode_count!r}")
                 if existing_episode_count:
-                    self._check_resume_info(info_path, info)
+                    self._camera_sizes = self._check_resume_info(info_path, info)
                 else:
                     episodes_path = info_path.with_name("episodes.jsonl")
                     if episodes_path.exists() and episodes_path.stat().st_size:
@@ -1050,8 +1047,6 @@ class LeRobotRecorderManager:
                 image_writer_threads=image_writer_threads,
             )
 
-        self._camera_sizes = {key: _camera_dimensions(key, self.dataset.meta.features[key])
-                              for key in self.dataset.meta.camera_keys}
         self._storage_dtypes = {key: np.dtype(getattr(column, "feature", column).dtype)
                                 for key, column in self.dataset.hf_features.items() if key in ("action", "observation.state")}
         self._image_keys = {
@@ -1065,7 +1060,7 @@ class LeRobotRecorderManager:
                                            "left_gripper_state", "right_gripper_state"))
         print(f"[LeRobotRecorder] Initialized with {len(features)} features")
 
-    def _check_resume_info(self, path: Path, info: dict) -> None:
+    def _check_resume_info(self, path: Path, info: dict) -> dict[str, tuple[int, int]]:
         from lerobot.common.datasets.lerobot_dataset import CODEBASE_VERSION
         from lerobot.common.datasets.utils import check_version_compatibility
 
@@ -1082,6 +1077,7 @@ class LeRobotRecorderManager:
             if type(value) is not int or value < 0:
                 raise ValueError(f"{path} has invalid {name}={value!r}")
 
+        camera_sizes = {}
         features = info.get("features")
         if not isinstance(features, dict):
             raise ValueError(f"Invalid features in {path}: {features!r}")
@@ -1093,9 +1089,10 @@ class LeRobotRecorderManager:
                 raise ValueError(f"{path} feature {key!r} has invalid shape: {shape!r}")
             dtype = feature["dtype"]
             if dtype in ("image", "video"):
-                _camera_dimensions(f"{path} feature {key!r}", feature)
+                camera_sizes[key], _ = _camera_layout(f"{path} feature {key!r}", feature)
             elif len(shape) != 1:
                 raise ValueError(f"{path} feature {key!r} has dtype={dtype!r} with shape={shape!r}")
+        return camera_sizes
 
     def _validate_resume_compatibility(self, features: dict, robot_type: str) -> None:
         """Ensure new frames have the same schema as the interrupted dataset."""
@@ -1686,7 +1683,7 @@ class LeRobotRecorderManager:
             env_id: Environment index whose slice is extracted.
 
         Returns:
-            The numeric columns and available RGB observations for this environment.
+            A frame with numeric and RGB data, or a partial frame with a shape error.
         """
         frame = {}
         if actions_np is not None:
@@ -1888,7 +1885,7 @@ class LeRobotRecorderManager:
         self._pending_replay_encodes.append(future)
 
     def _check_camera_sequence(self, episode_index: int, key: str, expected_frames: int) -> None:
-        height, width = _camera_dimensions(key, self.dataset.meta.features[key])
+        height, width = self._camera_sizes[key]
         image_dir = self.dataset._get_image_file_path(episode_index, key, 0).parent
         self._require_unlinked_path(image_dir)
         image_count = sum(1 for _ in image_dir.glob("frame_*.png"))
@@ -1926,7 +1923,7 @@ class LeRobotRecorderManager:
     def _check_camera_video(self, path: Path, key: str, expected_frames: int) -> np.ndarray:
         import av
 
-        height, width = self.dataset.meta.features[key]["shape"][:2]
+        height, width = self._camera_sizes[key]
         fps = Fraction(str(self.dataset.fps))
         tolerance_s = Fraction(str(self.dataset.tolerance_s))
         try:
@@ -2020,7 +2017,7 @@ class LeRobotRecorderManager:
                         raise ValueError(f"{key} must decode to RGB, got {feature!r}")
                 for batch in table.iter_batches(columns=image_keys, batch_size=16):
                     for key in image_keys:
-                        height, width = _camera_dimensions(key, meta.features[key])
+                        height, width = self._camera_sizes[key]
                         for frame, image in enumerate(batch.column(key), rows):
                             png = image_path(key, frame)
                             data = image["bytes"].as_py() if image.is_valid else None
