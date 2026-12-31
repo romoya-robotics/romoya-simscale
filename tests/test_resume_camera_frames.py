@@ -2067,14 +2067,10 @@ def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
 @pytest.mark.parametrize("file,data,msg", [
     ("meta/episodes.jsonl", b'{}\n{', r"episodes\.jsonl.*2"),
     ("meta/tasks.jsonl", b'{"task":"broken"}', r"tasks\.jsonl.*1"),
-    ("meta/info.json", b"{", r"info\.json"),
-    ("meta/info.json", b"axes", r"info\.json"),
-    ("meta/info.json", b"float", r"info\.json"),
+    *[("meta/info.json", b, r"info\.json") for b in (b"{", b"axes", b"float")],
     ("meta/episodes.jsonl", b"bool", r"episodes\.jsonl"),
-    ("meta/stats.json", b"{", r"stats\.json"),
-    ("meta/stats.json", b"{}", r"stats\.json"),
-    ("meta/stats.json", b'{"x":[true]}', r"stats\.json"),
-    ("meta/stats.json", b'{"x":[2]}', r"stats\.json"),
+    *[("meta/stats.json", data, r"stats\.json")
+      for data in (b"{", b"{}", b'{"x":[true]}', b'{"x":[2]}')],
     ("data/chunk-000/episode_000002.parquet", b"partial", r"000002\.parquet"),
 ])
 def test_replay_file(tmp_path: Path, file: str, data: bytes, msg: str) -> None:
@@ -2131,11 +2127,9 @@ def test_cleanup_waits_for_next_save(tmp_path: Path) -> None:
                 waiting.set()
                 lock.acquire()
 
-        with (
-            patch.object(rec, "_metadata_write_lock") as guard,
-            patch.object(rec.dataset.meta, "save_episode", save),
-            patch("os.fsync", start_save),
-        ):
+        saving = patch.object(rec.dataset.meta, "save_episode", save)
+        locking = patch.object(rec, "_metadata_write_lock")
+        with locking as guard, saving, patch("os.fsync", start_save):
             guard.__enter__.side_effect = acquire
             guard.__exit__.side_effect = lock.__exit__
             rec.encode_replay_episode_and_cleanup(0)
@@ -2337,7 +2331,8 @@ def test_camera_metadata(tmp_path: Path, name: str) -> None:
     key = f"observation.images.{name}"
     lookup = {"top": name, "side": "unused"}.__getitem__
     robot = Mock(camera_names=["top", "side"], camera_lerobot_key=lookup)
-    schema = {key: {"dtype": "video", "shape": (12, 16, 3)}}
+    schema = {key: {"dtype": "video", "shape": (12, 16, 3),
+                    "video_info": {"labels": {2: "left", 10: "right"}}}}
     rec = Recorder("local/test", str(root), features=schema, robot_spec=robot)
     with closing(rec):
         rec.start_recording()
@@ -2352,6 +2347,7 @@ def test_camera_metadata(tmp_path: Path, name: str) -> None:
     assert "names" not in schema[key]
     saved = json.loads((meta / "info.json").read_text())["features"][key]
     assert saved["names"] == ["height", "width", "channels"]
+    assert saved["video_info"]["labels"] == {"2": "left", "10": "right"}
     mapping = json.loads((meta / "modality.json").read_text())["video"]
     details = json.loads((meta / "metadata.json").read_text())["modalities"]
     assert mapping == {name: {"original_key": key}}

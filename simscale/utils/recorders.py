@@ -729,7 +729,11 @@ def _sync_file(descriptor: int, path: Path) -> None:
         raise OSError(exc.errno, exc.strerror or str(exc), str(path)) from exc
 
 
-_sorted_json = partial(json.dumps, sort_keys=True)
+def _same_info(saved: dict, current: dict) -> bool:
+    normalized = json.loads(json.dumps(current))
+    return json.dumps(saved, sort_keys=True) == json.dumps(normalized, sort_keys=True)
+
+
 _CLEANUP_SUFFIXES = (".pending-cleanup", ".mp_", ".parque_")
 _MEDIA_SUFFIXES = (".mp4", ".parquet")
 
@@ -2191,10 +2195,8 @@ class LeRobotRecorderManager:
     def _check_saved_metadata(self, meta: "LeRobotDatasetMetadata", *, sync: bool = False) -> dict[Path, os.stat_result]:
         from lerobot.common.datasets.utils import flatten_dict
 
-        info = self.root / "meta/info.json"
-        stats = self.root / "meta/stats.json"
-        episodes = self.root / "meta/episodes.jsonl"
-        tasks = self.root / "meta/tasks.jsonl"
+        info, stats = self.root / "meta/info.json", self.root / "meta/stats.json"
+        episodes, tasks = self.root / "meta/episodes.jsonl", self.root / "meta/tasks.jsonl"
         self._check_metadata_targets()
         with ExitStack() as stack:
             files = {path: stack.enter_context(_open_regular_file(path)) for path in (info, episodes, tasks)}
@@ -2216,13 +2218,13 @@ class LeRobotRecorderManager:
                     if not torch.equal(actual, value):
                         raise ValueError(f"Statistic {key} in {stats} does not match loaded statistics")
             saved_info = _metadata_record(info, files[info].read())
-            if _sorted_json(saved_info) != _sorted_json(meta.info) or any(
+            if not _same_info(saved_info, meta.info) or any(
                 tuple(saved_info["features"][key].get("names") or ()) != tuple(meta.features[key].get("names") or ())
                 for key in meta.camera_keys
             ):
                 raise ValueError(f"{info} does not match loaded metadata")
             rows = [_metadata_record(episodes, data, i) for i, data in enumerate(files[episodes], 1)]
-            if _sorted_json(rows) != _sorted_json(meta.episodes):
+            if json.dumps(rows, sort_keys=True) != json.dumps(meta.episodes, sort_keys=True):
                 raise ValueError(f"{episodes} does not match loaded episodes")
             if _read_task_map(tasks, files[tasks]) != meta.tasks:
                 raise ValueError(f"{tasks} does not match loaded tasks")
@@ -2635,7 +2637,7 @@ class LeRobotRecorderManager:
                 try:
                     self._require_unlinked_path(info)
                     with _open_regular_file(info) as source:
-                        if _sorted_json(json.load(source)) == _sorted_json(updated):
+                        if _same_info(json.load(source), updated):
                             meta.info = updated
                 except (OSError, ValueError) as check_error:
                     error.add_note(f"Could not check {info}: {check_error}")
