@@ -471,7 +471,7 @@ def test_resume_rejects_unsafe_camera_key(root: Path) -> None:
     _assert_resume_rejected_before_load(root, r"camera key: '\.\.'$")
 
     assert _png_contents(root) == original
-    assert not list(root.rglob("*.mp4"))
+    assert not list(root.rglob("*.mp4", case_sensitive=False))
 
 
 def test_replay_rejects_late_table_symlink_into_images(root: Path) -> None:
@@ -2077,7 +2077,7 @@ def test_resume_rejects_unsafe_video_destinations(
 
     _assert_resume_rejected_before_load(root, rf"^({'|'.join(errors)})$")
     assert _png_contents(root) == original
-    assert not list(root.rglob("*.mp4"))
+    assert not list(root.rglob("*.mp4", case_sensitive=False))
 
 
 def test_replay_accepts_custom_video_paths(root: Path) -> None:
@@ -2088,7 +2088,7 @@ def test_replay_accepts_custom_video_paths(root: Path) -> None:
 
     front = root / "custom/observation.images.rgb1/episode_000000.mp4"
     rear = root / "custom" / REAR_KEY / "episode_000000.mp4"
-    assert set(root.rglob("*.mp4")) == {front, rear}
+    assert set(root.rglob("*.mp4", case_sensitive=False)) == {front, rear}
     assert not front.samefile(rear)
     for path in (front, rear):
         assert path.resolve() == path
@@ -2303,7 +2303,7 @@ def test_invalid_media_layout(
     _assert_resume_rejected_before_load(root, error)
     assert _png_contents(root) == original
     _assert_files_preserved(tables)
-    assert not list(root.rglob("*.mp4"))
+    assert not list(root.rglob("*.mp4", case_sensitive=False))
 
 
 @pytest.mark.parametrize("encode_videos", [False, True])
