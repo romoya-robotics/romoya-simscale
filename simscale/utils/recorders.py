@@ -754,7 +754,11 @@ def _check_training_tables(meta: LeRobotDatasetMetadata, count: int, *, appendin
     if appending and count > 1:
         previous = meta.get_data_file_path(count - 2)
         current = meta.get_data_file_path(count - 1)
-        if re.sub("[0-9]", "0", str(previous)) == re.sub("[0-9]", "0", str(current)):
+        same_split = re.sub("[0-9]", "0", str(previous)) == re.sub("[0-9]", "0", str(current))
+        if not same_split and previous.parent == current.parent != Path("data/data"):
+            suffix = r"(?:^|(?<=[-._ ]))[0-9a-fA-F]+\Z"
+            same_split = re.sub(suffix, "0", previous.stem) == re.sub(suffix, "0", current.stem)
+        if same_split:
             if not (meta.root / current).is_file():
                 raise ValueError(f"Missing dataset media: {meta.root / current}")
             return
@@ -781,6 +785,11 @@ def _check_training_tables(meta: LeRobotDatasetMetadata, count: int, *, appendin
     for table, actual in zip_longest(expected, loaded):
         if table != actual:
             raise ValueError(f"LeRobot train split expected {table}, got {actual}")
+
+
+def _check_fps(fps: object, source: str | Path) -> None:
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 0 < fps < float("inf"):
+        raise ValueError(f"{source} has invalid fps={fps!r}")
 
 
 def _ffmpeg_rate(fps: float) -> Fraction:
@@ -890,6 +899,7 @@ class LeRobotRecorderManager:
         for folder in (self.root, self.root.resolve()):
             if any(marker in str(folder) for marker in ("::", "$", "*", "?", "[")):
                 raise ValueError(f"Ambiguous recording root for Datasets: {folder}")
+        _check_fps(fps, "LeRobot recorder")
         self.fps = fps
         has_video = (bool(self._robot_spec.camera_names) if features is None
                      else any(feature["dtype"] == "video" for feature in features.values()))
@@ -1044,6 +1054,14 @@ class LeRobotRecorderManager:
                               for key in self.dataset.meta.camera_keys}
         self._storage_dtypes = {key: np.dtype(getattr(column, "feature", column).dtype)
                                 for key, column in self.dataset.hf_features.items() if key in ("action", "observation.state")}
+        self._image_keys = {
+            f"{name}_camera_rgb": f"observation.images.{self._robot_spec.camera_lerobot_key(name)}"
+            for name in self._robot_spec.camera_names
+        }
+        self._observation_keys = {src for src, dst in self._image_keys.items() if dst in self._camera_sizes}
+        if "observation.state" in self._storage_dtypes:
+            self._observation_keys.update(("left_arm_joint_pos", "right_arm_joint_pos",
+                                           "left_gripper_state", "right_gripper_state"))
         print(f"[LeRobotRecorder] Initialized with {len(features)} features")
 
     def _check_resume_info(self, path: Path, info: dict) -> None:
@@ -1057,9 +1075,7 @@ class LeRobotRecorderManager:
             raise ValueError(f"{path} has invalid codebase_version={version!r}") from exc
         if "robot_type" not in info:
             raise ValueError(f"{path} is missing robot_type")
-        fps = info.get("fps")
-        if type(fps) not in (int, float) or fps <= 0 or (isinstance(fps, float) and not np.isfinite(fps)):
-            raise ValueError(f"{path} has invalid fps={fps!r}")
+        _check_fps(info.get("fps"), path)
         for name in ("total_chunks", "total_tasks", "total_videos"):
             value = info.get(name)
             if type(value) is not int or value < 0:
@@ -1162,6 +1178,12 @@ class LeRobotRecorderManager:
                         raise ValueError(f"{owner} is inside a reserved folder: {path}")
                     if path.resolve() != path:
                         raise ValueError(f"{owner} goes through a symlink: {path}")
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        pass
+                    except NotADirectoryError as exc:
+                        raise ValueError(f"{owner} has a non-directory parent: {path}") from exc
                     if kind == "data_path" and ("::" in str(relative) or "$" in str(relative)):
                         raise ValueError(f"{owner} is ambiguous for Datasets: {relative}")
                     if kind == "data_path" and relative.parent.parent != Path("data"):
@@ -1333,7 +1355,7 @@ class LeRobotRecorderManager:
             return
         fps = self.dataset.fps
         rate = _ffmpeg_rate(fps)
-        if float(rate) == fps:
+        if rate.denominator == 1 and rate.numerator == fps:
             return
         tolerance_s = self.dataset.tolerance_s
         error = (
@@ -1468,7 +1490,7 @@ class LeRobotRecorderManager:
                 continue
             stem = path.name.removesuffix(".parquet").removesuffix(".mp4")
             index_text = stem.removeprefix("episode_")
-            if path not in next_paths and (not index_text.isdigit() or int(index_text) < durable_count):
+            if path not in next_paths and (not re.fullmatch("[0-9]+", index_text) or int(index_text) < durable_count):
                 continue
             quarantine_path = self._quarantine_artifact(path)
             print(
@@ -1635,16 +1657,15 @@ class LeRobotRecorderManager:
         # Transfer each observation batch once, independently of the slot count.
         policy_obs = {
             key: value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
-            for key, value in policy_obs.items()
+            for key, value in policy_obs.items() if key in self._observation_keys
         }
 
-        if isinstance(action, torch.Tensor):
-            actions_np = action.detach().cpu().numpy()
-        else:
-            actions_np = np.asarray(action)
-        if actions_np.ndim == 1:
-            actions_np = actions_np[None, :]
-        num_envs = actions_np.shape[0]
+        shape = np.shape(action)
+        num_envs = 1 if len(shape) == 1 else shape[0]
+        actions_np = None
+        if "action" in self.dataset.features:
+            values = action.detach().cpu().numpy() if isinstance(action, torch.Tensor) else np.asarray(action)
+            actions_np = values[None, :] if values.ndim == 1 else values
 
         for env_id in range(num_envs) if env_ids is None else env_ids:
             self._ensure_env_buffer(env_id)
@@ -1655,12 +1676,12 @@ class LeRobotRecorderManager:
             self._episode_frames[env_id].append(self._build_frame(policy_obs, actions_np, env_id))
             self._episode_frame_index[env_id] += 1
 
-    def _build_frame(self, policy_obs: dict, actions_np: np.ndarray, env_id: int) -> dict:
+    def _build_frame(self, policy_obs: dict, actions_np: np.ndarray | None, env_id: int) -> dict:
         """Build one LeRobot frame dict for a single environment.
 
         Args:
             policy_obs: The ``policy`` observation group, batched over environments.
-            actions_np: Actions as a NumPy array of shape ``(num_envs, 14)``.
+            actions_np: Actions of shape ``(num_envs, 14)``, or None if omitted.
             env_id: Environment index whose slice is extracted.
 
         Returns:
@@ -1668,7 +1689,7 @@ class LeRobotRecorderManager:
             The save path checks retained rows against the dataset schema.
         """
         frame = {}
-        if "action" in self.dataset.features:
+        if actions_np is not None:
             frame["action"] = actions_np[env_id].copy()
 
         def _env_slice(value):
@@ -1699,12 +1720,7 @@ class LeRobotRecorderManager:
                 state = np.concatenate([left_joint_pos, right_joint_pos], dtype=join_dtype)
             frame["observation.state"] = state
 
-        # Map each camera's policy RGB obs (<name>_camera_rgb) to its LeRobot key
-        # (observation.images.<lerobot_key>), both from the robot config.
-        image_keys = [
-            (f"{name}_camera_rgb", f"observation.images.{self._robot_spec.camera_lerobot_key(name)}")
-            for name in self._robot_spec.camera_names
-        ]
+        image_keys = self._image_keys.items()
 
         for src_key, dst_key in image_keys:
             if dst_key in self._camera_sizes and src_key in policy_obs:
@@ -1966,11 +1982,14 @@ class LeRobotRecorderManager:
 
         path = self._require_episode_table(meta, episode_index)
         self._require_unlinked_path(path)
-        folders = [image_path(key, 0).parent for key in meta.camera_keys]
-        for folder in folders:
+        images_with_sources = set()
+        for key in meta.camera_keys:
+            folder = image_path(key, 0).parent
             self._require_unlinked_path(folder)
+            if key in image_keys and folder.exists():
+                images_with_sources.add(key)
         state = _file_state(path.stat())
-        if self._checked_image_tables.get(path) == state and not any(folder.exists() for folder in folders):
+        if self._checked_image_tables.get(path) == state and not images_with_sources:
             return
         rows = 0
         try:
@@ -1998,6 +2017,8 @@ class LeRobotRecorderManager:
                                         )
                             except (OSError, SyntaxError) as exc:
                                 raise ValueError(f"Cannot decode embedded image {png}: {exc}") from exc
+                            if key not in images_with_sources:
+                                continue
                             try:
                                 with _open_regular_file(png) as source_png:
                                     if source_png.read() != data:
