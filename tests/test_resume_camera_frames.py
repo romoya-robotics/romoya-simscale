@@ -2043,8 +2043,13 @@ def test_saved_backups_need_one_scan(tmp_path: Path) -> None:
     assert not list(root.rglob("*.png"))
 
 
-@pytest.mark.parametrize("collision", [False, True])
-def test_retry_after_one_camera(tmp_path: Path, collision: bool) -> None:
+@pytest.mark.parametrize("no_links", [False, True])
+@pytest.mark.parametrize("collision,restart", [
+    (False, False), (True, False), (True, True),
+])
+def test_retry_after_one_camera(
+    tmp_path: Path, collision: bool, restart: bool, no_links: bool,
+) -> None:
     root = tmp_path / "recording"
     front, rear = root / FRONT_VIDEO, root / REAR_VIDEO
     foreign = tmp_path / "other.mp4"
@@ -2055,7 +2060,7 @@ def test_retry_after_one_camera(tmp_path: Path, collision: bool) -> None:
         if REAR_KEY in src.parts:
             if not collision:
                 raise OSError("interrupted")
-            rear.hardlink_to(foreign)
+            os.link(foreign, rear)
         _write_media(path, 2)
 
     with closing(_recorder(root, resume=False)) as recorder:
@@ -2063,7 +2068,11 @@ def test_retry_after_one_camera(tmp_path: Path, collision: bool) -> None:
         assert recorder.save_episode()
         recorder.wait_for_pending_saves()
         original = _png_contents(root)
+        unsupported = patch.object(
+            Path, "hardlink_to", side_effect=OSError(errno.ENOTSUP, "link"),
+        )
         with (
+            unsupported if no_links else nullcontext(),
             patch("simscale.utils.recorders.encode_video_frames", interrupted),
             pytest.raises(FileExistsError) if collision
             else pytest.raises(OSError, match="interrupted"),
@@ -2072,7 +2081,11 @@ def test_retry_after_one_camera(tmp_path: Path, collision: bool) -> None:
         images = _png_contents(root)
         assert len(images) == 4 and images == original
         first = front.read_bytes()
-        if not collision:
+        if collision:
+            with pytest.raises(ValueError, match=r"publication.*rgb2"):
+                _recorder(root, resume=True).close()
+            assert _png_contents(root) == images
+        else:
             rear.hardlink_to(foreign)
         assert (rear.stat().st_ino, rear.read_bytes()) == expected
         with pytest.raises(ValueError, match=r"already exists.*rgb2"):
@@ -2080,9 +2093,15 @@ def test_retry_after_one_camera(tmp_path: Path, collision: bool) -> None:
         assert _png_contents(root) == images
         assert (rear.stat().st_ino, rear.read_bytes()) == expected
         rear.rename(tmp_path / "unexpected.mp4")
-        recorder.consolidate()
+        if not restart:
+            recorder.consolidate()
+    if restart:
+        with closing(_recorder(root, resume=True)) as resumed:
+            resumed.consolidate()
+    _assert_camera_videos(front, rear, reused_front=True)
     assert front.is_file() and rear.is_file()
     assert front.read_bytes() == first
+    assert not list(root.rglob(".publishing-*"))
     assert not list(root.rglob("*.png"))
 
 
@@ -2290,7 +2309,7 @@ def _descriptor_matches(descriptor: int, target: Path) -> bool:
     "meta/tasks.jsonl", "meta", "videos", "videos/chunk-000", REAR_VIDEO,
     f"videos/chunk-000/{REAR_KEY}", "data", "data/chunk-000", ".", "..",
     FIRST_TABLE, "alter_stats", "alter_mp4",
-    "interrupt",
+    "interrupt", "final_meta",
 ])
 def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     root = _saved_root(tmp_path, 2)
@@ -2302,21 +2321,25 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     target = late.get(case, (root / case).resolve())
     if case == "interrupt":
         target = root / FIRST_TABLE
+    if case == "final_meta":
+        target = stats.parent
     marker = root / "meta/.pending-flush"
     warning = "Verify.*interrupted flush.*" + re.escape(str(marker))
     last = "episode_000000.mp4" if replay else "episode_000001.mp4"
     last_video = (root / REAR_VIDEO).with_name(last)
     sync = os.fsync
-    stats_done = False
+    stats_done = metadata_synced = False
 
     def fail(fd: int) -> None:
-        nonlocal stats_done
+        nonlocal stats_done, metadata_synced
         if case == "interrupt" and _descriptor_matches(fd, target):
             assert marker.is_file()
             raise KeyboardInterrupt(str(target))
-        if case not in late and _descriptor_matches(fd, target):
+        armed = case != "final_meta" or metadata_synced
+        if armed and case not in late and _descriptor_matches(fd, target):
             raise OSError(5, "Input/output error")
         sync(fd)
+        metadata_synced |= _descriptor_matches(fd, root / "meta/tasks.jsonl")
         stats_done |= case == "alter_stats" and _descriptor_matches(fd, stats)
         if stats_done and _descriptor_matches(fd, stats.parent):
             stats.write_text("{}")

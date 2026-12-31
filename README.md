@@ -482,7 +482,7 @@ Before encoding, streamed replay checks the video paths for the current episode.
 
 #### Checks before removing source images
 
-Before calling `consolidate()`, wait for pending saves and back up `meta/info.json` outside the recording. If consolidation damages the file, restore the backup before retrying.
+LeRobot rewrites `meta/info.json` in place during consolidation. If you call `consolidate()` directly, wait for pending saves and back up this file outside the recording first. If a write stops partway through, restore the matching backup before retrying.
 
 Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. The decoded dimensions must still match after applying EXIF orientation. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
 
@@ -490,7 +490,7 @@ Resume and consolidation check every Parquet table, even after PNG cleanup. They
 
 Before saving and on readback, the recorder checks each timestamp against `frame_index / fps` seconds. Each timestamp and each gap between consecutive frames must be within 0.1 ms of the expected value. The recorder also checks gaps using LeRobot's arithmetic. LeRobot rounds floating-point timestamps to 32 bits before subtracting them. Integer timestamps must fit both the saved column and LeRobot's signed 64-bit integers. LeRobot subtracts them before rounding the gap. Video lookup requires a floating-point timestamp column. Video timestamps must differ from the table by **less than 0.1 ms**, both before and after conversion to LeRobot's 32-bit timestamps. Resume checks this limit for missing videos before rebuilding them.
 
-The recorder encodes each missing video in a temporary directory beside its destination. It decodes the result before publishing it with a hard link. Before deleting source PNGs, replay and consolidation decode the published video again to catch damage after publication. Use storage that supports hard links. If encoding fails, keep the PNGs and any previously verified videos. An abrupt stop can leave a `.encoding-*/video.MP4` file beside the destination. Once the recorder has stopped, move leftover staging directories outside the recording before copying or uploading it. Never use a staged file as a finished video.
+The recorder encodes each missing video in a temporary directory beside its destination. It decodes the result before publishing it without overwriting an existing file. Before deleting source PNGs, replay and consolidation decode the published video again to catch damage after publication. Use storage that supports hard links or the Linux `renameat2` operation with `RENAME_NOREPLACE`. If encoding fails, keep the PNGs and any previously verified videos. An abrupt stop can leave a `.encoding-*/video.MP4` file beside the destination. Once the recorder has stopped, move leftover staging directories outside the recording before copying or uploading it. Never use a staged file as a finished video.
 
 Streamed replay checks one episode at a time. Consolidation checks the entire recording before removing any PNGs. Resume and consolidation decode every video again to catch damage after cleanup. This can take time on long recordings. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
 
@@ -499,6 +499,8 @@ If a verified video exists, cleanup tolerates missing PNGs from an earlier clean
 Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.resume_quarantine/` before consolidation. LeRobot counts those names across the dataset.
 
 #### Recovering an interrupted recording
+
+If publication stops with an occupied destination, keep both the video and the source PNGs. A directory named `.publishing-<episode_index>` under the camera folder in `images/` marks an interrupted publication. If the video also exists, resume stops. Back up the recording, verify the complete PNG sequence, then move the disputed video outside the dataset. Resume and consolidate to rebuild it. The recorder removes the marker on success.
 
 If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. If a camera folder changed, verify that the folder and frames belong to the episode before restoring them.
 
