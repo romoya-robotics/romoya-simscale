@@ -7,7 +7,7 @@
 - **Correct.** Meet every requirement. Verify each new or changed behavior and claim as the applicable guides require.
 - **Optimal.** Choose the simplest design and implementation that meet every requirement. Look for something to reuse or remove before you add. Add options, layers, and base classes only for current needs.
 - **Clean.** Leave no dead code, duplication, or unrelated edits in the change.
-- **Efficient.** Handle the expected workload efficiently. Use runtime and memory measurements to justify extra complexity. In docs, use the fewest words that keep the meaning clear.
+- **Efficient.** Prefer the most efficient option for the expected workload. Use runtime and memory measurements to justify extra complexity. In docs, use the fewest words that keep the meaning clear.
 
 If a guide requires you to skip a check, you may commit without that check. Explain the skip in the PR and label what remains unverified.
 Fix every known violation before committing. If you cannot fix one, stop and report it to the user and in any open PR.
