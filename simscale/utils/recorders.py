@@ -7,6 +7,7 @@ import re
 import stat
 import struct
 import tempfile
+import traceback
 import h5py
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -696,6 +697,10 @@ def _open_regular_file(path: Path) -> Iterator[BinaryIO]:
         yield source
 
 
+def _error_details(error: BaseException) -> str:
+    return "".join(traceback.format_exception_only(error)).rstrip()
+
+
 def _numeric_stat(value: object) -> bool:
     return all(map(_numeric_stat, value)) if isinstance(value, list) else type(value) in (int, float)
 
@@ -984,7 +989,7 @@ class LeRobotRecorderManager:
         # episode while the simulator renders the next one. Keeping this separate
         # from _save_executor avoids racing LeRobot's ordered metadata writes.
         self._replay_encode_executor = None
-        self._replay_submit_error: BaseException | None = None
+        self._replay_save_error: BaseException | None = None
         self._pending_replay_encodes: deque[Future[None]] = deque()
 
         if features is None:
@@ -1908,31 +1913,55 @@ class LeRobotRecorderManager:
             return False
         self._check_camera_images()
         self._check_replay_encodes(max_pending_video_encodes)
-        episode_index = int(self.dataset.episode_buffer["episode_index"])
-        self._save_checked_episode(episode_index, encode_videos=False)
+        episode_buffer = self.dataset.episode_buffer
+        episode_index = int(episode_buffer["episode_index"])
         try:
+            self._save_checked_episode(episode_index, encode_videos=False)
             self._episode_count += 1
             buffers.pop(env_id, None)
             self._reset_env_buffer(env_id)
             self._queue_replay_episode_encode(episode_index)
+            print(
+                f"[LeRobotRecorder] Saved streamed replay episode {episode_index} "
+                f"({count} frames); queued video encoding"
+            )
+            return True
         except BaseException as exc:
-            self._replay_submit_error = exc
+            meta = self.dataset.meta
+            metadata_advanced = meta.total_episodes > episode_index
+            if not metadata_advanced and "size" in episode_buffer:
+                raise
+            self._replay_save_error = exc
+            if metadata_advanced and self._episode_count == episode_index:
+                try:
+                    self._check_saved_metadata(meta)
+                except Exception as check:
+                    exc.add_note(f"Cannot verify saved metadata: {_error_details(check)}")
+                else:
+                    self._episode_count = len(meta.episodes)
+            self._reap_replay_encodes(max_pending=1)
             raise
-        print(
-            f"[LeRobotRecorder] Saved streamed replay episode {episode_index} "
-            f"({count} frames); queued video encoding"
-        )
-        return True
+
+    def _reap_replay_encodes(self, max_pending: int | None) -> BaseException | None:
+        pending = self._pending_replay_encodes
+        while pending and (pending[0].done() or (max_pending is not None and len(pending) >= max_pending)):
+            error = pending[0].exception()
+            if error is not None:
+                if self._replay_save_error is not None:
+                    details = _error_details(error)
+                    error.add_note(f"Replay save also failed: {_error_details(self._replay_save_error)}")
+                    self._replay_save_error.add_note(f"Replay encode also failed: {details}")
+                    self._replay_save_error = None
+                return error
+            pending.popleft()
+        return self._replay_save_error
 
     def _check_replay_encodes(self, max_pending: int = 1, *, wait: bool = True) -> None:
         if max_pending < 1:
             raise ValueError("max_pending_video_encodes must be at least 1")
-        pending = self._pending_replay_encodes
-        while pending and (pending[0].done() or (wait and len(pending) >= max_pending)):
-            pending[0].result()
-            pending.popleft()
-        if self._replay_submit_error is not None:
-            raise self._replay_submit_error
+        error = self._reap_replay_encodes(max_pending if wait else None)
+        if error is not None:
+            raise error
 
     def _queue_replay_episode_encode(self, episode_index: int) -> None:
         previous = next(reversed(self._pending_replay_encodes), None)
@@ -2250,6 +2279,8 @@ class LeRobotRecorderManager:
             ):
                 raise ValueError(f"{info} does not match loaded metadata")
             rows = [_metadata_record(episodes, data, i) for i, data in enumerate(files[episodes], 1)]
+            if len(rows) != meta.total_episodes:
+                raise ValueError(f"{episodes} has {len(rows)} entries, expected {meta.total_episodes} from {info}")
             if json.dumps(rows, sort_keys=True) != json.dumps(meta.episodes, sort_keys=True):
                 raise ValueError(f"{episodes} does not match loaded episodes")
             if _read_task_map(tasks, files[tasks]) != meta.tasks:
@@ -2407,6 +2438,7 @@ class LeRobotRecorderManager:
             if error is not None:
                 raise error
         self._raise_if_save_failed()
+        self.wait_for_pending_replay_encodes()
 
         frames = self._episode_frames.get(env_id, [])
         valid_end = len(frames) - self._discard_last_n_frames
@@ -2852,7 +2884,12 @@ class LeRobotRecorderManager:
             try:
                 self._release_resources()
             except Exception as cleanup:
-                failure.add_note(f"Recorder shutdown failed: {cleanup}")
+                failure.add_note(f"Recorder shutdown failed: {_error_details(cleanup)}")
+            try:
+                self._check_replay_encodes(wait=False)
+            except BaseException as replay:
+                if replay is not failure:
+                    failure.add_note(f"Replay also failed: {_error_details(replay)}")
             raise
         self._release_resources()
 
@@ -2863,15 +2900,15 @@ class LeRobotRecorderManager:
         if self._replay_encode_executor is not None:
             self._replay_encode_executor.shutdown(wait=True)
             self._replay_encode_executor = None
-        if getattr(self.dataset, "image_writer", None) is not None:
-            self.dataset.stop_image_writer()
-        for frames in self._episode_frames.values():
-            if isinstance(frames, DiskFrameBuffer):
-                frames.close()
-        self._episode_frames.clear()
-        if self._frame_spool is not None:
-            self._frame_spool.cleanup()
-            self._frame_spool = None
+        try:
+            if getattr(self.dataset, "image_writer", None) is not None:
+                self.dataset.stop_image_writer()
+        finally:
+            for env_id in tuple(self._episode_frames):
+                self._reset_env_buffer(env_id)
+            if self._frame_spool is not None:
+                self._frame_spool.cleanup()
+                self._frame_spool = None
 
 
 # ============================================================================

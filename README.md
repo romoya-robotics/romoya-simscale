@@ -478,9 +478,13 @@ Use a distinct path inside the dataset for each camera and episode. Camera featu
 
 Resume rejects conflicting paths in `meta/info.json` before loading the dataset. Resume and cleanup both reject camera videos that share a file through hard links. A hard link to a backup outside the dataset is fine.
 
-Streamed replay checks for worker errors before flushing images and again before saving episode metadata. It can flush images while the previous video encodes. When the queue is full, the next save waits for space before it commits the episode.
+Streamed replay checks for worker errors before flushing images and again before saving episode metadata. It can flush images while the previous video encodes. When the queue is full, the next streamed save waits for space before it commits the episode. If you switch to `save_episode()`, it waits for all outstanding replay encodes first.
 
-If the encoder fails, later queued episodes keep their PNGs. If submission fails, the episode is already saved and its PNGs remain available. The recorder reports the error again when you flush frames, save, wait for replay, consolidate or close it. Close the recorder and fix the cause. Reopen with `resume=True` in Python and call `consolidate()` to rebuild saved episodes.
+If the encoder fails, later queued episodes keep their PNGs. The recorder saves each episode before submitting it for encoding. If submission stops before the recorder registers the job, the PNGs stay in place. After registration, the worker can finish and remove the PNGs after verifying the videos, even if you interrupt the save.
+
+Once LeRobot starts writing the episode table, a failed streamed save stops further saves on that recorder. It waits for pending encodes to finish or fail before reporting the save error. If encoding also fails, the traceback shows both errors. Flushing frames, saving, waiting for encoding, consolidating and closing report the failure again.
+
+An earlier encoder error can stop the current save before it commits, even if you see PNGs. Close the recorder and fix the cause. Follow the [recovery steps](#recovering-an-interrupted-recording) if metadata verification failed. In Python, reopen with `resume=True` and check `episode_count` against the expected number of saved episodes. Replay only missing episodes. Call `consolidate()` to rebuild missing videos for saved episodes.
 
 Before encoding, streamed replay checks the video paths for the current episode. Consolidation checks the paths for all saved episodes. These checks create missing output directories, which can remain empty if a later check fails. If a file blocks a camera directory, move it outside the dataset. If the recorder cannot create a video, check write and search (execute) permissions on its parent directory. Keep the source PNGs in place while you fix the problem and retry.
 
