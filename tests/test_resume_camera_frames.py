@@ -2201,6 +2201,7 @@ def test_wrong_table_type_names_column(tmp_path: Path) -> None:
 
 
 def _assert_camera_videos(root: Path, *, reused_front: bool = False) -> None:
+    timestamp_tolerance_s = 100e-6
     front = (0, 0) if reused_front else (10, 20)
     for name, levels in ((FRONT_VIDEO, front), (REAR_VIDEO, (245, 235))):
         with av.open(str(root / name)) as video:
@@ -2210,16 +2211,15 @@ def _assert_camera_videos(root: Path, *, reused_front: bool = False) -> None:
             assert (stream.frames, stream.average_rate) == (2, 30)
             assert stream.codec_context is not None
             assert stream.codec_context.name == "h264"
-            frames = list(video.decode(stream))
-            assert len(frames) == 2
-            for index, frame in enumerate(frames):
+            frames = zip(video.decode(stream), levels, strict=True)
+            for index, (frame, level) in enumerate(frames):
                 assert not frame.is_corrupt
                 assert (frame.width, frame.height) == (16, 12)
                 assert frame.format.name == "yuv420p"
                 assert frame.time is not None
-                assert abs(frame.time - index / 30) < 0.0001
+                assert abs(frame.time - index / 30) < timestamp_tolerance_s
                 rgb = frame.to_ndarray(format="rgb24")
-                assert abs(rgb.astype(int) - levels[index]).max() <= 4
+                assert abs(rgb.astype(int) - level).max() <= 4
 
 
 saved_recording = pytest.fixture(name="root")(_saved_root)
