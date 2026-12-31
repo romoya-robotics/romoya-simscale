@@ -2313,14 +2313,14 @@ class LeRobotRecorderManager:
                 self._check_camera_sequence(episode_index, key, meta.episodes[episode_index]["length"])
 
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
-        meta = self.dataset.meta
-        if not 0 <= episode_index < meta.total_episodes:
+        if not 0 <= episode_index < self.dataset.meta.total_episodes:
             raise ValueError(f"Unknown replay episode: {episode_index}")
-        self._require_episode_table(meta, episode_index)
         sources = self._episode_sources(range(episode_index, episode_index + 1))
+        first = sum(ep["length"] for ep in self.dataset.meta.episodes[:episode_index])
         if not sources:
+            self._check_episode_rows(episode_index, {}, first)
             return
-        first = sum(ep["length"] for ep in meta.episodes[:episode_index])
+        self._require_episode_table(self.dataset.meta, episode_index)
         with working_video_tools_on_path(), self._encoding_targets(episode_index):
             self.dataset.encode_episode_videos(episode_index)
             media = self._check_episode_for_cleanup(episode_index, first)
@@ -2624,8 +2624,7 @@ class LeRobotRecorderManager:
                 if isinstance(feature.get("video_info"), dict):
                     feature["video_info"]["video.fps"] = feature["info"]["video.fps"]
             self._check_metadata_targets()
-            previous = meta.info
-            meta.info = updated
+            previous, meta.info = meta.info, updated
             try:
                 self.dataset.consolidate(run_compute_stats=run_compute_stats, keep_image_files=True)
             except BaseException as error:

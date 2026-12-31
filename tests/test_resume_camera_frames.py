@@ -782,6 +782,9 @@ def test_resume_after_partial_png_cleanup(
     with closing(_recorder(root, resume=True)) as resumed:
         if replay:
             resumed.encode_replay_episode_and_cleanup(0)
+            _shift_timestamps(next(root.rglob("*.parquet")))
+            with pytest.raises(ValueError, match="Wrong timestamp"):
+                resumed.encode_replay_episode_and_cleanup(0)
         else:
             resumed.consolidate()
     assert not list(root.rglob("*.png"))

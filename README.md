@@ -498,7 +498,7 @@ If resume reports a timestamp mismatch between a video and its Parquet table, it
 
 If a video is missing or resume moved it to `.resume_quarantine/`, check the PNGs for that camera and episode. With a complete set of valid PNGs, run consolidation after resuming to rebuild the video. If any frames are missing or damaged, restore the video or its source frames from a matching backup before resuming.
 
-Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the episode's camera folders are gone, repeating cleanup skips this check.
+Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the episode's camera folders are gone, repeating cleanup still validates the saved table rows. It skips the next table path check and does not decode the videos again.
 
 After a disk flush error, repair the storage and verify the affected files against a backup before you retry. A successful second flush cannot recover lost writes.
 
