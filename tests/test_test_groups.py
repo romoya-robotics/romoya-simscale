@@ -1,4 +1,3 @@
-from itertools import chain
 from pathlib import Path
 
 import pytest
@@ -32,8 +31,9 @@ def test_groups_split_the_selected_tests(pytester: pytest.Pytester) -> None:
     groups = [
         _collect(pytester, f"--test-group={index}/3") for index in (1, 2, 3)
     ]
-    assert [len(group) for group in groups] == [3, 2, 2]
-    assert sorted(chain.from_iterable(groups)) == _collect(pytester)
+    selected = _collect(pytester)
+    assert len(selected) == 7
+    assert groups == [selected[::3], selected[1::3], selected[2::3]]
 
 
 @pytest.mark.parametrize("group", ["0/3", "4/3", "1/0", "-1/3", "1", "a/b"])
