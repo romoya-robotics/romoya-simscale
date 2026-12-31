@@ -2395,8 +2395,9 @@ def test_replay_keeps_sources_if_table_lost_after_encoding(root: Path) -> None:
     original = _png_contents(root)
 
     with closing(_recorder(root, resume=True)) as recorder:
-        assert isinstance(recorder.dataset, RecordingDataset)
-        encode = recorder.dataset.encode_episode_videos
+        dataset = recorder.dataset
+        assert isinstance(dataset, RecordingDataset)
+        encode = dataset.encode_episode_videos
 
         def lose_table(index: int) -> object:
             videos = encode(index)
@@ -2405,11 +2406,7 @@ def test_replay_keeps_sources_if_table_lost_after_encoding(root: Path) -> None:
 
         missing = re.escape(f"Missing dataset media: {table}")
         with (
-            patch.object(
-                recorder.dataset,
-                "encode_episode_videos",
-                side_effect=lose_table,
-            ),
+            patch.object(dataset, "encode_episode_videos", lose_table),
             pytest.raises(ValueError, match=rf"{missing}$"),
         ):
             recorder.encode_replay_episode_and_cleanup(0)
@@ -2434,6 +2431,25 @@ def test_resume_rejects_wrong_episode_table(tmp_path: Path) -> None:
     assert len(original) == len(set(original.values())) == 8
 
     _assert_index_rejected(root, r"Wrong episode_index for episode 0$")
+    assert _png_contents(root) == original
+
+
+def test_rejects_other_episode_task(root: Path) -> None:
+    with closing(_recorder(root, resume=True)) as recorder:
+        recorder.task_name = "other"
+        _record_frames(recorder)
+        assert recorder.save_episode()
+    original = _png_contents(root)
+    tasks = (root / "meta/tasks.jsonl").read_text().splitlines()
+    assert json.loads(tasks[1]) == {"task_index": 1, "task": "other"}
+    error = "Wrong task_index for episode 0$"
+    with closing(_recorder(root, resume=True)) as recorder:
+        with _edit_episode_table(root) as columns:
+            columns["task_index"][1] = 1
+        with pytest.raises(ValueError, match=error):
+            recorder.encode_replay_episode_and_cleanup(0)
+    assert _png_contents(root) == original
+    _assert_index_rejected(root, error)
     assert _png_contents(root) == original
 
 
@@ -2532,9 +2548,10 @@ def test_missing_declared_table_column_keeps_sources(
         ((84,) * 3, "none", "rounded", r"Video timestamp mismatch .*\.rgb2"),
     ],
     ids=[
-        "spacing", "shifted", "absolute", "limit", "early-limit",
-        "front", "rear", "both", "valid", "rounded",
-        "early-valid", "early-front", "early-rear",
+        "gap", "shift", "absolute", "table-late-limit", "table-early-limit",
+        "table-early-front", "table-early-rear", "table-early-both",
+        "valid", "table-early-rounded", "table-late-rounded",
+        "table-late-front", "table-late-rear",
     ],
 )
 def test_replay_cleanup_requires_valid_timing(
@@ -2625,9 +2642,10 @@ def test_invalid_saved_vector_keeps_camera_sources(
 
 
 def _record_vector_frame(
-    recorder: Recorder, key: str, value: float, component: int
+    recorder: Recorder, key: str, value: float, component: int,
+    dtype: torch.dtype,
 ) -> None:
-    state = torch.arange(14, dtype=torch.float32).unsqueeze(0)
+    state = torch.arange(14, dtype=dtype).unsqueeze(0)
     action = state.clone()
     if key == "action":
         action[0, component] = value
@@ -2647,36 +2665,42 @@ def _record_vector_frame(
 @pytest.mark.parametrize("frame,component", VECTOR_POSITIONS)
 @pytest.mark.parametrize("mode", ["generation", "replay"])
 @pytest.mark.parametrize("key", ["action", "observation.state"])
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("bad,dtype", [
+    (torch.nan, torch.float32), (torch.inf, torch.float32),
+    (-torch.inf, torch.float32), (1e40, torch.float64),
+])
 def test_nonfinite_vector_is_not_published(
     tmp_path: Path,
     mode: str,
     key: str,
     bad: float,
+    dtype: torch.dtype,
     frame: int,
     component: int,
     trailing_frame: bool,
 ) -> None:
     root = tmp_path / "recording"
-    recorder = _recorder(root, resume=False)
-    with (
-        patch.object(recorder.dataset, "save_episode") as publish,
-        closing(recorder),
-    ):
-        _record_frames(recorder, n=frame)
+    rec = _recorder(root, resume=False)
+    with patch.object(rec.dataset, "save_episode") as publish, closing(rec):
+        _record_frames(rec, n=frame)
+        _record_vector_frame(rec, key, bad, component, dtype)
+        if trailing_frame:
+            _record_vector_frame(rec, key, 0.0, component, dtype)
         error = (
             f"Nonfinite value in {key} for episode 0 frame {frame}: "
             f"{key}[{component}]={bad} as float32"
         )
-        with pytest.raises(ValueError, match=rf"^{re.escape(error)}$"):
-            _record_vector_frame(recorder, key, bad, component)
-            if trailing_frame:
-                _record_vector_frame(recorder, key, 0.0, component)
-            if mode == "replay":
-                recorder.save_streamed_replay_episode()
-            else:
-                assert recorder.save_episode()
-                recorder.wait_for_pending_saves()
+        match = rf"^{re.escape(error)}$"
+        if mode == "replay":
+            for _ in range(2):
+                with pytest.raises(ValueError, match=match):
+                    rec.save_streamed_replay_episode()
+        else:
+            with pytest.raises(ValueError, match=match):
+                assert rec.save_episode()
+                rec.wait_for_pending_saves()
+            with pytest.raises(RuntimeError, match="Cannot continue"):
+                rec.save_episode()
 
     publish.assert_not_called()
     episodes = root / "meta/episodes.jsonl"
