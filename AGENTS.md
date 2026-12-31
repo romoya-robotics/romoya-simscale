@@ -2,14 +2,16 @@
 
 ## Required standard for every change
 
-**Every code, doc, and design change MUST be 100% correct, 100% optimal, 100% clean, and 100% efficient. NEVER overcomplicate anything. No exceptions.**
+**Every change to code, documentation, or design must meet all four standards in full. Never overcomplicate a change.**
 
-- **Correct.** Meet every requirement. Verify every behavior and claim you add or change.
+- **Correct.** Meet every requirement. Verify each new or changed behavior and claim as the applicable guides require.
 - **Optimal.** Choose the simplest design and implementation that meet every requirement. Look for something to reuse or remove before you add. Add options, layers, and base classes only for current needs.
 - **Clean.** Leave no dead code, duplication, or unrelated edits in the change.
-- **Efficient.** Choose the most efficient option for the expected workload. Use runtime and memory measurements to justify extra complexity. In docs, use the fewest words that keep the meaning clear.
+- **Efficient.** Handle the expected workload efficiently. Use runtime and memory measurements to justify extra complexity. In docs, use the fewest words that keep the meaning clear.
 
-Fix every violation before you commit. If you cannot fix or verify something, say so in the PR. In a review, report every violation as a finding.
+If a guide requires you to skip a check, you may commit without that check. Explain the skip in the PR and label what remains unverified.
+Fix every known violation before committing. If you cannot fix one, stop and report it to the user and in any open PR.
+Reviewers must report every violation as a finding.
 
 ## Required guides
 
