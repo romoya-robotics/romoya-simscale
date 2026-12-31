@@ -2167,7 +2167,7 @@ class LeRobotRecorderManager:
         tolerance_s = self.dataset.tolerance_s
         rate = _ffmpeg_rate(self.dataset.fps) if rebuilding else None
         image_keys = meta.image_keys
-        video_tolerance_s = Fraction(str(tolerance_s))
+        exact_tolerance_s = Fraction(str(tolerance_s))
         with self._metadata_write_lock:
             tasks = meta.episodes[episode_index].get("tasks")
             known = meta.task_to_task_index
@@ -2210,6 +2210,10 @@ class LeRobotRecorderManager:
                     times_s = batch.column("timestamp").to_numpy()
                     expected_s = frames / self.dataset.fps
                     matches = np.isclose(times_s, expected_s, rtol=0, atol=tolerance_s)
+                    near_s = np.abs(np.abs(times_s - expected_s) - tolerance_s)
+                    for i in np.flatnonzero(near_s <= 4 * np.spacing(expected_s + tolerance_s)):
+                        exact_s = int(frames[i]) / Fraction(str(self.dataset.fps))
+                        matches[i] = abs(Fraction(float(times_s[i])) - exact_s) <= exact_tolerance_s
                     self._check_rows(
                         f"Wrong timestamp for episode {episode_index}",
                         rows, times_s, expected_s, matches,
@@ -2225,16 +2229,15 @@ class LeRobotRecorderManager:
                             rows, rebuilt_s, times_s, np.abs(rebuilt_s - times_s) < tolerance_s,
                         )
                         for row, value in enumerate(times_s, rows):
-                            if abs(row / rate - Fraction(float(value))) >= video_tolerance_s:
-                                detail = f"Video timestamp mismatch for episode {episode_index} row {row}"
-                                raise ValueError(f"{detail}: rebuilt {float(row / rate)} s, table {value} s")
+                            if abs(row / rate - Fraction(float(value))) >= exact_tolerance_s:
+                                raise ValueError(f"Video timestamp for episode {episode_index} row {row}: rebuilt {row / rate} s, table {value} s")
                     for key, video_s in timestamps_s.items():
                         pts_s = video_s[rows:rows + batch.num_rows]
                         detail = f"Video timestamp mismatch for episode {episode_index} camera {key}"
                         if len(pts_s) != len(times_s):
                             raise ValueError(f"{len(video_s)} timestamps for {table.metadata.num_rows} rows. {detail}")
                         for row, (stamp_s, value) in enumerate(zip(pts_s, times_s, strict=True), rows):
-                            if abs(stamp_s - Fraction(float(value))) >= video_tolerance_s:
+                            if abs(stamp_s - Fraction(float(value))) >= exact_tolerance_s:
                                 raise ValueError(f"{detail} row {row}: video {float(stamp_s)} s, table {value} s")
                         pts_s = np.asarray(pts_s, dtype=np.float32)
                         detail += " in float32"
@@ -2411,9 +2414,8 @@ class LeRobotRecorderManager:
                 self._check_camera_sequence(episode_index, key, meta.episodes[episode_index]["length"])
                 continue
             with self._metadata_write_lock:
-                pending = video in self._pending_video_targets
-            if pending:
-                self._check_write_target(video)
+                if video in self._pending_video_targets:
+                    self._check_write_target(video)
             if not stat.S_ISREG(saved.st_mode):
                 raise ValueError(f"Camera video must be a regular file: {video}")
             self._check_video_links(video, saved)
