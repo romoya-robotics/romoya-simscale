@@ -2309,11 +2309,9 @@ def test_queued_replay_keeps_first_error(tmp_path: Path) -> None:
         with pytest.raises(OSError, match="camera-0"):
             rec.save_streamed_replay_episode(2)
         assert rec.episode_count == len(list(root.rglob("*.parquet"))) == 2
-        error = RuntimeError("shutdown failed")
-        with (
-            patch.object(rec.dataset, "stop_image_writer", side_effect=error),
-            pytest.raises(OSError, match="camera-0") as caught,
-        ):
+        err = RuntimeError("shutdown failed")
+        stop = patch.object(rec.dataset, "stop_image_writer", side_effect=err)
+        with stop, pytest.raises(OSError, match="camera-0") as caught:
             rec.close()
         rec.dataset.stop_image_writer()
         assert "shutdown failed" in caught.value.__notes__[-1]
@@ -2345,15 +2343,18 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     last = "episode_000000.mp4" if replay else "episode_000001.mp4"
     last_video = (root / REAR_VIDEO).with_name(last)
     sync = os.fsync
+    stats_done = False
 
     def fail(fd: int) -> None:
+        nonlocal stats_done
         if case == "interrupt" and _descriptor_matches(fd, target):
             assert marker.is_file()
             raise KeyboardInterrupt(str(target))
         if case not in late and _descriptor_matches(fd, target):
             raise OSError(5, "Input/output error")
         sync(fd)
-        if case == "alter_stats" and _descriptor_matches(fd, stats):
+        stats_done |= case == "alter_stats" and _descriptor_matches(fd, stats)
+        if stats_done and _descriptor_matches(fd, stats.parent):
             stats.write_text("{}")
         if case == "alter_mp4" and _descriptor_matches(fd, last_video):
             target.write_bytes(b"corrupt")
@@ -3862,19 +3863,20 @@ def test_camera_policy(tmp_path: Path, dtype: str, names: object) -> None:
 
 
 @pytest.mark.parametrize("mode", ["inline", "replay", "batch"])
-@pytest.mark.parametrize("fault", ["raises", "wrong_rate"])
-def test_failed_encoder(tmp_path: Path, mode: str, fault: str) -> None:
+@pytest.mark.parametrize("bad_fps", [False, True])
+def test_failed_encoder(tmp_path: Path, mode: str, bad_fps: bool) -> None:
     root = tmp_path / "run"
 
     def fail(_src: Path, path: Path, *_a: object, **_kw: object) -> None:
-        _write_media(path, 2, "fps" if fault == "wrong_rate" else "none")
-        if fault == "raises":
+        _write_media(path, 2, "fps" if bad_fps else "none")
+        if not bad_fps:
             raise OSError("encoder failed")
 
-    error = OSError if fault == "raises" else RuntimeError
+    error = RuntimeError if bad_fps else OSError
+    match = "episode-0.*60/1 fps, expected 30" if bad_fps else "encoder failed"
     with (
         patch("simscale.utils.recorders.encode_video_frames", fail),
-        pytest.raises(error, match=None if fault == "raises" else "episode-0"),
+        pytest.raises(error, match=match),
         closing(_recorder(root, resume=False)) as rec,
     ):
         _record_frames(rec)
@@ -3966,11 +3968,9 @@ def test_timestamp_limits(
 
 def test_table_io_error_keeps_errno(root: Path) -> None:
     error = OSError(errno.EIO, "read failed")
-    with (
-        closing(_recorder(root, resume=True)) as rec,
-        patch("pyarrow.parquet.ParquetFile", side_effect=error),
-        pytest.raises(OSError, match=r"episode_000000[.]parquet") as caught,
-    ):
+    read = patch("pyarrow.parquet.ParquetFile", side_effect=error)
+    failure = pytest.raises(OSError, match=r"episode_000000[.]parquet")
+    with closing(_recorder(root, resume=True)) as rec, read, failure as caught:
         rec.encode_replay_episode_and_cleanup(0)
     assert caught.value.errno == errno.EIO
     assert len(_png_contents(root)) == 4
