@@ -198,12 +198,19 @@ def _regular_bytes(path: Path) -> bytes:
 
 def _saved_episode_files(root: Path) -> dict[Path, bytes]:
     table = root / "data/chunk-000/episode_000000.parquet"
-    files = (table, root / "meta/episodes.jsonl", root / "meta/info.json")
+    metadata = ("info.json", "episodes.jsonl", "tasks.jsonl")
+    files = (table, *(root / "meta" / name for name in metadata))
     return _png_contents(root) | {path: _regular_bytes(path) for path in files}
 
 
 def _symlink_error(path: Path) -> str:
     return rf"goes through a symlink: {re.escape(str(path))}$"
+
+
+def _hardlink_error(first: Path, other: Path) -> str:
+    a, b = re.escape(str(first)), re.escape(str(other))
+    pair = f"{a} shares a file with {b}|{b} shares a file with {a}"
+    return rf"^Camera video ({pair})\Z"
 
 
 def _assert_files_preserved(previous: dict[Path, bytes]) -> None:
@@ -468,7 +475,7 @@ def test_hardlinked_videos_keep_pngs(tmp_path: Path, scope: str) -> None:
     original_video = first.read_bytes()
     original = _png_contents(root)
 
-    _assert_resume_rejected_before_load(root, "shares a file")
+    _assert_resume_rejected_before_load(root, _hardlink_error(first, other))
 
     assert _png_contents(root) == original
     assert other.resolve() == other
@@ -482,8 +489,7 @@ def test_replay_accepts_external_video_hardlink(root: Path) -> None:
     _write_media(second, 2)
     backup = root.parent / "backup.mp4"
     os.link(first, backup)
-    original = backup.read_bytes()
-    original_rear = second.read_bytes()
+    original, original_rear = backup.read_bytes(), second.read_bytes()
 
     with closing(_recorder(root, resume=True)) as recorder:
         recorder.encode_replay_episode_and_cleanup(0)
@@ -2615,9 +2621,7 @@ VIDEO_STEM = "{video_key}/episode_{episode_index:06d}"
 RESERVED = "is inside a reserved folder: {path}"
 NONCANONICAL = "is not a canonical relative path: {relative}"
 LINKED = "goes through a symlink: {path}"
-SHARED = (
-    "shares destination {path} with video_path for episode 0 camera {peer}"
-)
+CLASH = "shares destination {path} with video_path for episode 0 camera {peer}"
 IN_DATA = "must stay outside data/: {path}"
 NESTED_OUTPUT = "/{video_key}/episode_000000/output/" + VIDEO_FILE
 
@@ -2628,8 +2632,8 @@ NESTED_OUTPUT = "/{video_key}/episode_000000/output/" + VIDEO_FILE
     (f"images/{VIDEO_STEM}/../../../videos/{VIDEO_STEM}.mp4",
      1, False, (NONCANONICAL, RESERVED)),
     (f"videos/tmp/../{VIDEO_STEM}.mp4", 1, False, (NONCANONICAL,)),
-    (f"videos/{VIDEO_FILE}", 1, False, (SHARED,)),
-    ("videos/{video_key}.mp4", 2, False, (SHARED,)),
+    (f"videos/{VIDEO_FILE}", 1, False, (CLASH,)),
+    ("videos/{video_key}.mp4", 2, False, (CLASH,)),
     (f"data/cameras/{VIDEO_STEM}.mp4", 1, False, (IN_DATA,)),
     ("images" + NESTED_OUTPUT, 1, False, (RESERVED,)),
     ("images" + NESTED_OUTPUT, 1, True, (RESERVED, LINKED)),
@@ -2791,12 +2795,8 @@ def test_replay_detects_alias_added_after_video_index(tmp_path: Path) -> None:
         rear1.unlink()
         os.link(front0, rear1)
         files[rear1] = files[front0]
-        with pytest.raises(ValueError) as caught:
+        with pytest.raises(ValueError, match=_hardlink_error(front0, rear1)):
             recorder.encode_replay_episode_and_cleanup(0)
-        assert str(caught.value) in {
-            f"Camera video {front0} shares a file with {rear1}",
-            f"Camera video {rear1} shares a file with {front0}",
-        }
 
     assert _png_contents(root) == original
     assert os.path.samestat(rear1.lstat(), front0.lstat())
