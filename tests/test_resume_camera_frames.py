@@ -4,6 +4,7 @@ import json
 import os
 import pickle
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -1450,6 +1451,7 @@ def test_camera_free_rate(tmp_path: Path) -> None:
 @pytest.mark.parametrize("video,fps,frames,reason", [
     (True, 0.0003, 4, r"row 3.*timestamp spacing"),
     (False, 0.0003, 4, r"row 3.*timestamp spacing"),
+    (False, 1 / 3000.00008, 3, r"row 2.*Wrong timestamp"),
     (True, 16384 / 517753, 34, "drift"),
 ])
 def test_unreadable_timing_stops_publication(
@@ -1533,6 +1535,7 @@ def test_rebuild_matches_saved_rows_before_quarantine(
 
 @pytest.mark.parametrize("step_s,append_frames", [
     (1000.0002, 0), (1000.00005, 4), (1000.00004, 3),
+    (1030.001, 3),
 ])
 def test_legacy_clock_drift(
     tmp_path: Path, step_s: float, append_frames: int,
@@ -2232,15 +2235,12 @@ def test_replaced_folder(tmp_path: Path, replay: bool, recreate: bool) -> None:
 
         def swap(index: int) -> object:
             result = encode(index)
-            original = tmp_path / "original"
-            if not original.exists():
+            if not (tmp_path / "original").exists():
                 if recreate:
-                    original.mkdir()
-                    for frame in images.iterdir():
-                        frame.rename(original / frame.name)
-                    images.rmdir()
+                    shutil.copytree(images, tmp_path / "original")
+                    shutil.rmtree(images)
                 else:
-                    images.rename(original)
+                    images.rename(tmp_path / "original")
                 images.mkdir()
                 (images / "replacement").write_bytes(b"keep")
             return result
@@ -2256,9 +2256,8 @@ def test_replaced_folder(tmp_path: Path, replay: bool, recreate: bool) -> None:
     assert len(_png_contents(tmp_path)) == 4
 
 
-@pytest.mark.parametrize("method", [
-    "load_hf_dataset", "stop_image_writer", "av", "probe", "write", "stats",
-])
+@pytest.mark.parametrize("method", ["load_hf_dataset", "stop_image_writer",
+                                    "av", "probe", "write", "stats"])
 def test_retry_video_info(tmp_path: Path, method: str) -> None:
     root = _saved_root(tmp_path)
     original = _png_contents(root)
@@ -2299,6 +2298,7 @@ def test_retry_video_info(tmp_path: Path, method: str) -> None:
     f"videos/chunk-000/{REAR_KEY}", "data", "data/chunk-000", ".", "..",
     "data/chunk-000/episode_000000.parquet", "alter_stats", "alter_mp4",
     "new_stats", "meta/.cleanup-sync-failed", FRONT_VIDEO, "meta_final",
+    "marker_retry", "open_dir",
 ])
 def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     root = _saved_root(tmp_path, 2)
@@ -2308,17 +2308,27 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
         stats.write_text('{"x":[1]}')
     late = {"alter_stats": stats, "new_stats": stats,
             "alter_mp4": root / FRONT_VIDEO}
-    target = late.get(case, (root / case).resolve())
+    marker = root / "meta/.cleanup-sync-failed"
+    targets = {**late, "meta_final": stats.parent, "marker_retry": marker,
+               "open_dir": root.parent}
+    target = targets.get(case, (root / case).resolve())
     last = "episode_000000.mp4" if replay else "episode_000001.mp4"
     last_video = (root / REAR_VIDEO).with_name(last)
     sync = os.fsync
     remaining = 2 if case == "meta_final" else 1
-    target = stats.parent if case == "meta_final" else target
+    open_file = os.open
+
+    def deny(path: str | Path, flags: int, mode: int = 0o777) -> int:
+        if path == target and flags & os.O_DIRECTORY:
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return open_file(path, flags, mode)
 
     def fail(fd: int) -> None:
         nonlocal remaining
         path = Path(f"/proc/self/fd/{fd}").readlink()
         remaining -= path == target
+        if case == "marker_retry" and remaining < 0:
+            raise OSError(28, "marker write failed")
         if case not in late and path == target and remaining == 0:
             assert marker.is_file()
             if case == FRONT_VIDEO:
@@ -2335,7 +2345,6 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     reason = "video changed" if case == "alter_mp4" else re.escape(str(target))
     if case == FRONT_VIDEO:
         error, reason = KeyboardInterrupt, None
-    marker = root / "meta/.cleanup-sync-failed"
     recorder = closing(_recorder(root, resume=True))
     failure = pytest.raises(error, match=reason)
 
@@ -2346,16 +2355,21 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
             rec.consolidate(run_compute_stats=case != "new_stats")
 
     with recorder as rec:
-        with patch("os.fsync", fail), failure:
+        fault = (patch("os.open", deny) if case == "open_dir"
+                 else patch("os.fsync", fail))
+        with fault, failure as caught:
             cleanup(rec)
+        if case == "marker_retry":
+            assert isinstance(caught.value, OSError)
+            assert caught.value.errno == errno.EIO
+            assert "marker write failed" in str(caught.value.__notes__)
         if case not in late:
             expected = "" if case == FRONT_VIDEO else json.dumps(str(target))
             assert marker.read_text() == expected
             for dangling in (False, True):
                 if dangling:
                     marker.symlink_to("missing")
-                with pytest.raises(ValueError, match="sync-failed"):
-                    _recorder(root, resume=True).close()
+                _assert_resume_rejected_before_load(root, "sync-failed")
                 marker.unlink()
             with pytest.raises(ValueError, match="sync-failed"):
                 rec.consolidate()
@@ -3491,9 +3505,9 @@ def test_replay_table_errors(root: Path, fault: str | int) -> None:
     with closing(_recorder(root, resume=True)) as rec:
         io = OSError(5, "read I/O")
         if isinstance(fault, int):
-            data = bytearray(path.read_bytes())
-            data[fault:fault + 8] = bytes(8)
-            path.write_bytes(data)
+            with path.open("r+b") as table:
+                table.seek(fault)
+                table.write(bytes(8))
             guard, error = nullcontext(), ValueError
         else:
             target = f"pyarrow.parquet.ParquetFile{fault}"
@@ -3562,7 +3576,6 @@ def test_retry_bad_video(tmp_path: Path, existing: bool, damage: str) -> None:
             assert index == 0
             if not existing:
                 _write_media(front, 2, "fps" if damage == "fps" else "none")
-            rear.parent.mkdir(parents=True, exist_ok=True)
             if damage == "alias":
                 rear.hardlink_to(front)
             elif damage == "partial":
@@ -3606,3 +3619,29 @@ def test_retry_bad_video(tmp_path: Path, existing: bool, damage: str) -> None:
     assert not list(root.rglob("*.png"))
     with closing(_recorder(root, resume=True)) as reopened:
         assert reopened.episode_count == 1
+
+
+def test_replay_stops_after_first_failure(tmp_path: Path) -> None:
+    rec = _recorder(tmp_path / "recording", resume=False)
+    started, release = Event(), Event()
+
+    def fail(index: int) -> None:
+        started.set()
+        assert release.wait(15)
+        raise OSError(errno.EIO, "flush failed", f"episode_{index}.mp4")
+
+    with patch.object(rec.dataset, "encode_episode_videos") as encode:
+        encode.side_effect = fail
+        try:
+            _record_frames(rec)
+            assert rec.save_streamed_replay_episode(2)
+            assert started.wait(15)
+            _record_frames(rec)
+            assert rec.save_streamed_replay_episode(2)
+        finally:
+            release.set()
+        for action in (rec.wait_for_pending_replay_encodes, rec.close):
+            with pytest.raises(OSError, match=r"episode_0[.]mp4"):
+                action()
+        encode.assert_called_once_with(0)
+    assert len(_png_contents(tmp_path)) == 8

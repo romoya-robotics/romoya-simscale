@@ -736,6 +736,14 @@ def _sync_file(descriptor: int, path: Path) -> None:
         raise OSError(exc.errno, exc.strerror or str(exc), str(path)) from exc
 
 
+def _sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _sync_file(descriptor, path)
+    finally:
+        os.close(descriptor)
+
+
 def _same_info(saved: dict, current: dict) -> bool:
     normalized = json.loads(json.dumps(current))
     return json.dumps(saved, sort_keys=True) == json.dumps(normalized, sort_keys=True)
@@ -993,6 +1001,7 @@ class LeRobotRecorderManager:
         # from _save_executor avoids racing LeRobot's ordered metadata writes.
         self._replay_encode_executor = None
         self._pending_replay_encodes = []
+        self._replay_failed = False
 
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
@@ -1941,10 +1950,19 @@ class LeRobotRecorderManager:
         if self._replay_encode_executor is None:
             self._replay_encode_executor = ThreadPoolExecutor(max_workers=1)
         future = self._replay_encode_executor.submit(
-            self.encode_replay_episode_and_cleanup,
+            self._encode_queued_episode,
             episode_index,
         )
         self._pending_replay_encodes.append(future)
+
+    def _encode_queued_episode(self, episode_index: int) -> None:
+        if self._replay_failed:
+            return
+        try:
+            self.encode_replay_episode_and_cleanup(episode_index)
+        except BaseException:
+            self._replay_failed = True
+            raise
 
     def _check_camera_sequence(self, episode_index: int, key: str, expected_frames: int) -> None:
         height, width = self._camera_sizes[key]
@@ -2138,19 +2156,38 @@ class LeRobotRecorderManager:
         target = expected[first] if isinstance(expected, np.ndarray) else expected
         raise ValueError(f"row {start + first}: {actual[first]}, expected {target}. {detail}")
 
+    def _check_frame_timestamps(
+        self, episode_index: int, start: int, times_s: np.ndarray, *, video_rate: Fraction | None = None,
+    ) -> None:
+        tolerance_s = self.dataset.tolerance_s
+        frames = np.arange(start, start + len(times_s))
+        if video_rate is None:
+            expected_s = frames / self.dataset.fps
+            detail = f"Wrong timestamp for episode {episode_index}"
+        else:
+            expected_s = frames * video_rate.denominator / video_rate.numerator
+            detail = f"Video timestamp drift for episode {episode_index} rebuilt at {video_rate} fps"
+            rebuilt_s = expected_s.astype(np.float32)
+            self._check_rows(detail + " in float32", start, times_s, rebuilt_s, np.abs(rebuilt_s - times_s) < tolerance_s)
+        gaps_s = np.abs(times_s - expected_s)
+        matches = gaps_s <= tolerance_s if video_rate is None else gaps_s < tolerance_s
+        for i in np.flatnonzero(np.abs(gaps_s - tolerance_s) <= 4 * np.spacing(expected_s + tolerance_s)):
+            rate = Fraction(str(self.dataset.fps)) if video_rate is None else video_rate
+            gap_s = abs(Fraction(float(times_s[i])) - (start + int(i)) / rate)
+            limit_s = Fraction(str(tolerance_s))
+            matches[i] = gap_s <= limit_s if video_rate is None else gap_s < limit_s
+        self._check_rows(detail, start, times_s, expected_s, matches)
+
     def _check_timestamp_spacing(self, episode_index: int, start: int, times_s: np.ndarray) -> None:
         gaps_s = np.diff(times_s)
         step_s = 1 / self.dataset.fps
         error32_s = np.abs(gaps_s - step_s)
         error64_s = np.abs(np.diff(times_s.astype(np.float64)) - step_s)
         valid = (error32_s <= self.dataset.tolerance_s) & (error64_s <= self.dataset.tolerance_s)
-        if valid.all():
-            return
-        i = int(valid.argmin())
-        raise ValueError(
-            f"row {start + i + 1}: Wrong timestamp spacing for episode {episode_index}. "
-            f"Deviation: float32 {error32_s[i]} s, float64 {error64_s[i]} s, limit {self.dataset.tolerance_s} s"
-        )
+        if not valid.all():
+            i = int(valid.argmin())
+            raise ValueError(f"row {start + i + 1}: Wrong timestamp spacing for episode {episode_index}. "
+                             f"Deviation: float32 {error32_s[i]} s, float64 {error64_s[i]} s, limit {self.dataset.tolerance_s} s")
 
     def _check_episode_rows(
         self, episode_index: int, timestamps_s: dict[str, list[Fraction]], first_index: int, *, rebuilding: bool = False,
@@ -2208,29 +2245,13 @@ class LeRobotRecorderManager:
                     if not seen_tasks <= expected_tasks:
                         raise ValueError(f"Wrong task_index for episode {episode_index}: {seen_tasks - expected_tasks}")
                     times_s = batch.column("timestamp").to_numpy()
-                    expected_s = frames / self.dataset.fps
-                    matches = np.isclose(times_s, expected_s, rtol=0, atol=tolerance_s)
-                    near_s = np.abs(np.abs(times_s - expected_s) - tolerance_s)
-                    for i in np.flatnonzero(near_s <= 4 * np.spacing(expected_s + tolerance_s)):
-                        exact_s = int(frames[i]) / Fraction(str(self.dataset.fps))
-                        matches[i] = abs(Fraction(float(times_s[i])) - exact_s) <= exact_tolerance_s
-                    self._check_rows(
-                        f"Wrong timestamp for episode {episode_index}",
-                        rows, times_s, expected_s, matches,
-                    )
+                    self._check_frame_timestamps(episode_index, rows, times_s)
                     self._check_timestamp_spacing(
                         episode_index, rows - len(previous_s), np.concatenate((previous_s, times_s)),
                     )
                     previous_s = times_s[-1:]
                     if rate is not None:
-                        rebuilt_s = _video_timestamps_s(frames, rate)
-                        self._check_rows(
-                            f"Video timestamp mismatch for episode {episode_index} rebuilt at {rate} fps",
-                            rows, rebuilt_s, times_s, np.abs(rebuilt_s - times_s) < tolerance_s,
-                        )
-                        for row, value in enumerate(times_s, rows):
-                            if abs(row / rate - Fraction(float(value))) >= exact_tolerance_s:
-                                raise ValueError(f"Video timestamp for episode {episode_index} row {row}: rebuilt {row / rate} s, table {value} s")
+                        self._check_frame_timestamps(episode_index, rows, times_s, video_rate=rate)
                     for key, video_s in timestamps_s.items():
                         pts_s = video_s[rows:rows + batch.num_rows]
                         detail = f"Video timestamp mismatch for episode {episode_index} camera {key}"
@@ -2320,11 +2341,7 @@ class LeRobotRecorderManager:
         with ExitStack() as locked, marker.open("xb", buffering=0) as output:
             try:
                 _sync_file(output.fileno(), marker)
-                parent = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    _sync_file(parent, marker.parent)
-                finally:
-                    os.close(parent)
+                _sync_directory(marker.parent)
                 locked.enter_context(self._flush_verified_media(media, image_dirs, replay))
             except ValueError:
                 marker.unlink()
@@ -2365,11 +2382,7 @@ class LeRobotRecorderManager:
         with self._metadata_write_lock:
             metadata = self._check_saved_metadata(meta, sync=True)
             for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
-                descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    _sync_file(descriptor, directory)
-                finally:
-                    os.close(descriptor)
+                _sync_directory(directory)
             if replay:
                 self._check_write_target(self.root / meta.get_data_file_path(meta.total_episodes))
             else:
@@ -2457,15 +2470,11 @@ class LeRobotRecorderManager:
             return
         from concurrent.futures import FIRST_COMPLETED
 
-        done, _ = wait(
+        wait(
             self._pending_replay_encodes,
             return_when=FIRST_COMPLETED,
         )
-        for future in done:
-            future.result()
-        self._pending_replay_encodes = [
-            future for future in self._pending_replay_encodes if future not in done
-        ]
+        self._reap_completed_replay_encodes()
 
     def wait_for_pending_replay_encodes(self) -> None:
         """Wait for outstanding video encodes and surface worker failures."""
@@ -2644,9 +2653,13 @@ class LeRobotRecorderManager:
         meta = self.dataset.meta
         buffer = self.dataset.episode_buffer
         self._check_video_clock(episode_index, buffer["size"])
-        for start in range(0, buffer["size"] - 1, 65536):
+        rate = _ffmpeg_rate(self.dataset.fps) if meta.video_keys else None
+        for start in range(0, buffer["size"], 65536):
             times_s = np.asarray(buffer["timestamp"][start:start + 65537], dtype=np.float32)
             self._check_timestamp_spacing(episode_index, start, times_s)
+            self._check_frame_timestamps(episode_index, start, times_s)
+            if rate is not None:
+                self._check_frame_timestamps(episode_index, start, times_s, video_rate=rate)
         self._validate_media_paths(meta, episode_index + 1)
         tools = working_video_tools_on_path() if encode_videos and meta.video_keys else nullcontext()
         with tools, self._metadata_write_lock:
