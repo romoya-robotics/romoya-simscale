@@ -2141,11 +2141,15 @@ class LeRobotRecorderManager:
     def _check_timestamp_spacing(self, episode_index: int, start: int, times_s: np.ndarray) -> None:
         gaps_s = np.diff(times_s)
         step_s = 1 / self.dataset.fps
-        saved_gaps_s = np.diff(times_s.astype(np.float64))
-        compatible = np.abs(gaps_s - step_s) <= self.dataset.tolerance_s
-        self._check_rows(
-            f"Wrong timestamp spacing for episode {episode_index}",
-            start + 1, saved_gaps_s, step_s, compatible & (np.abs(saved_gaps_s - step_s) <= self.dataset.tolerance_s),
+        error32_s = np.abs(gaps_s - step_s)
+        error64_s = np.abs(np.diff(times_s.astype(np.float64)) - step_s)
+        valid = (error32_s <= self.dataset.tolerance_s) & (error64_s <= self.dataset.tolerance_s)
+        if valid.all():
+            return
+        i = int(valid.argmin())
+        raise ValueError(
+            f"row {start + i + 1}: Wrong timestamp spacing for episode {episode_index}. "
+            f"Deviation: float32 {error32_s[i]} s, float64 {error64_s[i]} s, limit {self.dataset.tolerance_s} s"
         )
 
     def _check_episode_rows(

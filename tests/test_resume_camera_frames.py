@@ -2109,18 +2109,25 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     marker = root / "meta/.cleanup-sync-failed"
     recorder = closing(_recorder(root, resume=True))
     failure = pytest.raises(error, match=reason)
+
+    def cleanup(rec: Recorder) -> None:
+        if replay:
+            rec.encode_replay_episode_and_cleanup(0)
+        else:
+            rec.consolidate(run_compute_stats=case != "new_stats")
+
     with recorder as rec:
         with patch("os.fsync", fail), failure:
-            if replay:
-                rec.encode_replay_episode_and_cleanup(0)
-            else:
-                rec.consolidate(run_compute_stats=case != "new_stats")
+            cleanup(rec)
         if case not in late:
             expected = "" if case == FRONT_VIDEO else json.dumps(str(target))
             assert marker.read_text() == expected
-            with pytest.raises(ValueError, match="sync-failed"):
-                _recorder(root, resume=True).close()
-            marker.unlink()
+            for dangling in (False, True):
+                if dangling:
+                    marker.symlink_to("missing")
+                with pytest.raises(ValueError, match="sync-failed"):
+                    _recorder(root, resume=True).close()
+                marker.unlink()
             with pytest.raises(ValueError, match="sync-failed"):
                 rec.consolidate()
             with pytest.raises(ValueError, match="sync-failed"):
@@ -2137,12 +2144,6 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
                 assert len(list(video.decode(video=0))) == 2
 
 
-def test_dangling_flush_marker(root: Path) -> None:
-    (root / "meta/.cleanup-sync-failed").symlink_to("missing")
-    with pytest.raises(ValueError, match="sync-failed"):
-        _recorder(root, resume=True).close()
-
-
 @pytest.fixture(params=[False, True])
 def split_batches(request: FixtureRequest, monkeypatch: MonkeyPatch) -> None:
     if request.param:
@@ -2155,9 +2156,9 @@ def split_batches(request: FixtureRequest, monkeypatch: MonkeyPatch) -> None:
 @pytest.mark.parametrize("column,value", [
     ("episode_index", 0), ("index", 0), ("task_index", 99),
     ("frame_index", 0), ("index", 1), ("action", [None] + [0] * 13),
-    ("timestamp", (-80e-6, 1 / 30 + 80e-6)),
-    ("timestamp", (-1e-6, 0.033432334661483765)),
-    ("timestamp", (0, 0.03323333337903023)),
+    ("timestamp", (-80e-6, 1 / 30 + 80e-6, "float32 0[.]00015999")),
+    ("timestamp", (-1e-6, 0.033432334661483765, "float64 0[.]0001000013")),
+    ("timestamp", (0, 0.03323333337903023, "float32 0[.]0001000016")),
     ("observation.state", [float("inf")] + [0] * 13),
     ("action", [None] * 14), ("observation.state", [float("inf")] * 14),
 ])
@@ -2169,12 +2170,11 @@ def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
     with closing(_recorder(root, resume=True)) as recorder:
         table = parquet.read_table(path)
         rows = table.to_pylist()
+        rows[-1][column] = value
         reason = rf" {re.escape(column)} for "
         if isinstance(value, tuple):
-            rows[0][column], rows[-1][column] = value
-            reason = "Wrong timestamp spacing"
-        else:
-            rows[-1][column] = value
+            reason = rf"Wrong timestamp spacing.*{value[2]}.*limit 0[.]0001 s"
+            rows[0][column], rows[-1][column] = value[:2]
         parquet.write_table(table.from_pylist(rows, table.schema), path)
         with pytest.raises(ValueError, match=reason):
             recorder.consolidate(run_compute_stats=True)
