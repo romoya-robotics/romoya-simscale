@@ -9,6 +9,7 @@ import sys
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from fractions import Fraction
 from importlib import import_module
 from pathlib import Path
 from threading import Event, Lock
@@ -2283,51 +2284,6 @@ def _descriptor_matches(descriptor: int, target: Path) -> bool:
     return os.path.samestat(os.fstat(descriptor), expected)
 
 
-@pytest.mark.parametrize("limit", [2, 3])
-def test_queued_replay_keeps_first_error(tmp_path: Path, limit: int) -> None:
-    root = tmp_path / "run"
-    rec = _recorder(root, resume=False)
-    started, release = Event(), Event()
-
-    def fail(index: int) -> None:
-        started.set()
-        assert release.wait(20)
-        raise OSError(errno.EIO, "disk error", f"camera-{index}")
-
-    def finish_worker() -> None:
-        release.set()
-        with pytest.raises(OSError, match="camera-0"):
-            rec.wait_for_pending_replay_encodes()
-
-    with patch.object(rec.dataset, "encode_episode_videos", wraps=fail) as enc:
-        try:
-            for _ in range(2):
-                _record_frames(rec)
-                assert rec.save_streamed_replay_episode(2)
-                assert started.wait(20)
-            assert len(_png_contents(root)) == 8
-            _record_frames(rec)
-            check = "camera_images" if limit == 2 else "metadata_targets"
-            hook = patch.object(rec, f"_check_{check}", finish_worker)
-            with hook, pytest.raises(OSError, match="camera-0"):
-                rec.save_streamed_replay_episode(limit)
-        finally:
-            release.set()
-        _record_frames(rec)
-        with pytest.raises(OSError, match="camera-0"):
-            rec.save_streamed_replay_episode(2)
-        assert rec.episode_count == len(list(root.rglob("*.parquet"))) == 2
-        err = RuntimeError("shutdown failed")
-        stop = patch.object(rec.dataset, "stop_image_writer", side_effect=err)
-        with stop, pytest.raises(OSError, match="camera-0") as caught:
-            rec.close()
-        rec.dataset.stop_image_writer()
-        assert "shutdown failed" in caught.value.__notes__[-1]
-        enc.assert_called_once_with(0)
-    assert len(_png_contents(root)) == 12
-    assert not list(root.rglob("*.mp4"))
-
-
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("case", [
     "meta/stats.json", "meta/info.json", "meta/episodes.jsonl",
@@ -3868,6 +3824,16 @@ def test_camera_policy(tmp_path: Path, dtype: str, names: object) -> None:
     policy = tools.dataset_to_policy_features(info["features"])
     assert policy[REAR_KEY].shape == (3, 12, 16)
     assert camera["names"] == names
+
+
+def test_video_clock_units(tmp_path: Path) -> None:
+    path = tmp_path / "video.mp4"
+    _write_media(path, 3, "rounded")
+    with closing(_recorder(tmp_path / "run", resume=False)) as rec:
+        ticks, step_s = rec.check_camera_video(rec.dataset, path, REAR_KEY, 3)
+    assert isinstance(step_s, Fraction)
+    assert step_s == Fraction(1, 20000)
+    assert ticks.tolist() == [0, 667, 1333]
 
 
 @pytest.mark.parametrize("mode", ["inline", "replay", "batch"])

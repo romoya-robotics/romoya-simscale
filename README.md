@@ -508,8 +508,6 @@ If a video is missing or resume moved it to `.resume_quarantine/`, check the PNG
 
 Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the source frames are gone, repeating cleanup still validates the saved table rows, even if notes remain in the camera folders. It skips the next table path check and does not encode or decode the videos again.
 
-Streamed replay checks for background failures before flushing images for a save and again before writing episode metadata. If a worker has failed at either check, the save raises the original error. Episodes already queued keep their PNGs. Waiting for replay, consolidating or closing the recorder repeats the error. Close the recorder and fix the cause. To rebuild saved episodes in Python, reopen with `resume=True` and call `consolidate()`.
-
 If `meta/.pending-flush` exists, resume and cleanup stop. Generation with `--resume --save_lerobot` checks the marker before changing the paired HDF5 file or clearing the completion flag. The recorder creates this marker before flushing the files and removes it before deleting PNGs. A disk error or interruption can leave the marker in place. A second flush can succeed even after data loss.
 
 Stop the writer and back up the recording. Repair the storage and verify affected files against a matching backup. If the failed path is unknown, check the entire recording. Restore damaged files. For a suspect video, you can instead verify every source PNG and move the video outside the dataset. Remove the marker only after verification and repairs. Reopen the recording and run `consolidate()` to rebuild missing videos.

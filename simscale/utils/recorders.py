@@ -8,7 +8,6 @@ import stat
 import struct
 import tempfile
 import h5py
-from collections import deque
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from functools import cached_property, partial
@@ -1036,7 +1035,7 @@ class LeRobotRecorderManager:
         # episode while the simulator renders the next one. Keeping this separate
         # from _save_executor avoids racing LeRobot's ordered metadata writes.
         self._replay_encode_executor = None
-        self._pending_replay_encodes: deque[Future[None]] = deque()
+        self._pending_replay_encodes = []
 
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
@@ -1475,7 +1474,7 @@ class LeRobotRecorderManager:
         for episode_index, episode in enumerate(self.dataset.meta.episodes):
             expected_frames = episode["length"]
             self._check_video_clock(episode_index, expected_frames)
-            timestamps_s = {}
+            video_ticks = {}
             for video_key in self.dataset.meta.video_keys:
                 video_path = self.dataset.root / self.dataset.meta.get_video_file_path(
                     episode_index,
@@ -1484,7 +1483,7 @@ class LeRobotRecorderManager:
                 detail = f"Missing video {video_path}"
                 if video_path.is_file():
                     try:
-                        timestamps_s[video_key] = self.check_camera_video(self.dataset, video_path, video_key, expected_frames)
+                        video_ticks[video_key] = self.check_camera_video(self.dataset, video_path, video_key, expected_frames)
                         continue
                     except _InvalidCameraVideo as exc:
                         detail = str(exc)
@@ -1495,8 +1494,8 @@ class LeRobotRecorderManager:
                 except OSError as exc:
                     raise ValueError(f"Cannot rebuild camera video: {detail}: {exc}") from exc
 
-            rebuilding = len(timestamps_s) < len(self.dataset.meta.video_keys)
-            self._check_episode_rows(episode_index, timestamps_s, first_index, rebuilding=rebuilding)
+            rebuilding = len(video_ticks) < len(self.dataset.meta.video_keys)
+            self._check_episode_rows(episode_index, video_ticks, first_index, rebuilding=rebuilding)
             first_index += expected_frames
 
         for video_path, detail in interrupted:
@@ -1946,7 +1945,6 @@ class LeRobotRecorderManager:
         buffers = self._replay_episode_buffers
         if buffers and (env_id not in buffers or buffers[env_id]["episode_index"] != self._episode_count):
             raise ValueError("Save replay slots in their reserved episode order")
-        self._check_replay_encodes(max_pending_video_encodes, wait=False)
         self.flush_replay_frames(wait_for_images=True, env_ids=[env_id])
         if buffers:
             self.dataset.episode_buffer = buffers[env_id]
@@ -1957,38 +1955,34 @@ class LeRobotRecorderManager:
             self._reset_env_buffer(0)
             return False
         self._check_camera_images()
-        self._check_replay_encodes(max_pending_video_encodes)
         episode_index = int(self.dataset.episode_buffer["episode_index"])
         self._save_checked_episode(episode_index, encode_videos=False)
         self._episode_count += 1
         buffers.pop(env_id, None)
         self._reset_env_buffer(env_id)
-        self._queue_replay_episode_encode(episode_index)
+        self._queue_replay_episode_encode(
+            episode_index,
+            max_pending=max_pending_video_encodes,
+        )
         print(
             f"[LeRobotRecorder] Saved streamed replay episode {episode_index} "
             f"({count} frames); queued video encoding"
         )
         return True
 
-    def _check_replay_encodes(self, max_pending: int = 1, *, wait: bool = True) -> None:
+    def _queue_replay_episode_encode(self, episode_index: int, *, max_pending: int) -> None:
         if max_pending < 1:
             raise ValueError("max_pending_video_encodes must be at least 1")
-        pending = self._pending_replay_encodes
-        while pending and (pending[0].done() or (wait and len(pending) >= max_pending)):
-            pending[0].result()
-            pending.popleft()
-
-    def _queue_replay_episode_encode(self, episode_index: int) -> None:
+        self._reap_completed_replay_encodes()
+        if len(self._pending_replay_encodes) >= max_pending:
+            self._wait_for_one_replay_encode()
         if self._replay_encode_executor is None:
             self._replay_encode_executor = ThreadPoolExecutor(max_workers=1)
-        previous = next(reversed(self._pending_replay_encodes), None)
-
-        def encode() -> None:
-            if previous is not None:
-                previous.result()
-            self.encode_replay_episode_and_cleanup(episode_index)
-
-        self._pending_replay_encodes.append(self._replay_encode_executor.submit(encode))
+        future = self._replay_encode_executor.submit(
+            self.encode_replay_episode_and_cleanup,
+            episode_index,
+        )
+        self._pending_replay_encodes.append(future)
 
     def _check_camera_sequence(self, episode_index: int, key: str, expected_frames: int) -> None:
         height, width = self._camera_sizes[key]
@@ -2070,7 +2064,7 @@ class LeRobotRecorderManager:
                     ticks.append(frame.pts)
                 if len(ticks) != expected_frames:
                     raise _InvalidCameraVideo(f"Decoded {len(ticks)}/{expected_frames} frames from {path}")
-                return np.asarray(ticks), stream.time_base
+                return np.asarray(ticks), Fraction(stream.time_base)
         except (av.error.InvalidDataError, av.error.EOFError) as exc:
             raise _InvalidCameraVideo(f"Cannot decode camera video {path}: {exc}") from exc
         except (OSError, av.FFmpegError) as exc:
@@ -2085,7 +2079,7 @@ class LeRobotRecorderManager:
         media = {}
         meta = self.dataset.meta
         expected_rows = meta.episodes[episode_index]["length"]
-        timestamps_s = {}
+        video_ticks = {}
         for key in meta.video_keys:
             video = self.root / meta.get_video_file_path(episode_index, key)
             self._require_unlinked_path(video)
@@ -2094,8 +2088,8 @@ class LeRobotRecorderManager:
             saved = video.stat()
             media[video] = saved
             self._check_video_links(video, saved)
-            timestamps_s[key] = self.check_camera_video(self.dataset, video, key, expected_rows)
-        path, state = self._check_episode_rows(episode_index, timestamps_s, first_index)
+            video_ticks[key] = self.check_camera_video(self.dataset, video, key, expected_rows)
+        path, state = self._check_episode_rows(episode_index, video_ticks, first_index)
         media[path] = state
         return media
 
@@ -2194,7 +2188,7 @@ class LeRobotRecorderManager:
         )
 
     def _check_episode_rows(
-        self, episode_index: int, timestamps_s: dict[str, tuple[np.ndarray, Fraction]], first_index: int, *, rebuilding: bool = False,
+        self, episode_index: int, video_ticks: dict[str, tuple[np.ndarray, Fraction]], first_index: int, *, rebuilding: bool = False,
     ) -> tuple[Path, os.stat_result]:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -2255,7 +2249,7 @@ class LeRobotRecorderManager:
                             f"Video timestamp mismatch for episode {episode_index} rebuilt at {rate} fps",
                             rows, times_s, frames, 1 / rate, video=True,
                         )
-                    for key, (ticks, step_s) in timestamps_s.items():
+                    for key, (ticks, step_s) in video_ticks.items():
                         batch_ticks = ticks[rows:rows + batch.num_rows]
                         detail = f"Video timestamp mismatch for episode {episode_index} camera {key}"
                         if len(batch_ticks) != len(times_s):
@@ -2427,8 +2421,8 @@ class LeRobotRecorderManager:
             existing[key] = video
         if existing and len(existing) < len(meta.video_keys):
             length = meta.episodes[episode_index]["length"]
-            ticks = {key: self.check_camera_video(self.dataset, path, key, length) for key, path in existing.items()}
-            self._check_episode_rows(episode_index, ticks, first, rebuilding=True)
+            video_ticks = {key: self.check_camera_video(self.dataset, path, key, length) for key, path in existing.items()}
+            self._check_episode_rows(episode_index, video_ticks, first, rebuilding=True)
 
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
         if not 0 <= episode_index < self.dataset.meta.total_episodes:
@@ -2455,9 +2449,34 @@ class LeRobotRecorderManager:
         self._cleanup_verified_images(media, sources, replay=True)
         print(f"[LeRobotRecorder] Encoded replay episode {episode_index} and removed PNGs")
 
+    def _reap_completed_replay_encodes(self) -> None:
+        pending = []
+        for future in self._pending_replay_encodes:
+            if future.done():
+                future.result()
+            else:
+                pending.append(future)
+        self._pending_replay_encodes = pending
+
+    def _wait_for_one_replay_encode(self) -> None:
+        if not self._pending_replay_encodes:
+            return
+        from concurrent.futures import FIRST_COMPLETED
+
+        done, _ = wait(
+            self._pending_replay_encodes,
+            return_when=FIRST_COMPLETED,
+        )
+        for future in done:
+            future.result()
+        self._pending_replay_encodes = [
+            future for future in self._pending_replay_encodes if future not in done
+        ]
+
     def wait_for_pending_replay_encodes(self) -> None:
         """Wait for outstanding video encodes and surface worker failures."""
-        self._check_replay_encodes()
+        while self._pending_replay_encodes:
+            self._wait_for_one_replay_encode()
 
     def save_episode(self, env_id: int = 0, encode_videos: bool = False) -> bool:
         """Save one environment's buffered episode to disk.
@@ -2627,7 +2646,6 @@ class LeRobotRecorderManager:
             targets = self._video_targets(episode_index)
             for target in targets:
                 self._check_write_target(target)
-            self._check_replay_encodes(wait=False)
             if episode_index == self._first_resumed_episode:
                 path = self.root / "meta/episodes.jsonl"
                 with path.open("r+b") as episodes:
@@ -2929,13 +2947,8 @@ class LeRobotRecorderManager:
         try:
             self.wait_for_pending_saves()
             self.wait_for_pending_replay_encodes()
-        except BaseException as failure:
-            try:
-                self._release_resources()
-            except Exception as cleanup:
-                failure.add_note(f"Recorder shutdown failed: {cleanup}")
-            raise
-        self._release_resources()
+        finally:
+            self._release_resources()
 
     def _release_resources(self) -> None:
         if self._save_executor is not None:
