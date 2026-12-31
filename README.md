@@ -432,7 +432,7 @@ LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSC
 
 Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
 
-Episode saves reject occupied frame, table and video destinations. They also reject symlinks in those paths inside the dataset. Episode saves and consolidation reject hard links to metadata files.
+Episode saves reject occupied frame, table and video destinations and symlinks in those paths inside the dataset. Table and video folders inside the dataset must not end in `.mp4` or `.parquet` because LeRobot counts matching folders as files during consolidation. Episode saves and consolidation reject hard links to metadata files.
 
 Before calling `LeRobotDataset.add_frame`, the recorder checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
 
@@ -450,9 +450,13 @@ Choose a recording folder whose full path contains none of `::`, `$`, `*`, `?` o
 
 Use the actual folder name, including any `%` characters. The recorder escapes them for FFmpeg when it builds the input pattern. Do not double them yourself.
 
-LeRobot reads episode data from `data/<folder>/<file>.parquet`. Every table must appear exactly once in the Hugging Face Datasets `train` split. A name such as `train-training-000000.parquet` can match twice. Use ordinary names such as `data/custom/row_000000.parquet`. Avoid hidden paths, folders starting with `__`, and split names such as `test` or `validation` in folders and filenames. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record. After writing a custom table, the recorder checks the training split again before publishing the episode. If that fails, stop the recorder. Back up the unpublished table and PNGs. Check that the template matches the saved tables and move the unpublished files outside the dataset before restarting with a corrected template. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
+LeRobot reads episode data from `data/<folder>/<file>.parquet`. Every table must appear exactly once in the Hugging Face Datasets `train` split. A name such as `train-training-000000.parquet` can match twice. Use ordinary names such as `data/custom/row_000000.parquet`. Avoid hidden paths, folders starting with `__`, and split names such as `test` or `validation` in folders and filenames. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record.
 
-Declare image and video shapes as `(height, width, 3)` with positive integer dimensions. Video height and width must be even.
+For custom paths, the recorder checks that each new table belongs at the end of the training split before publishing the episode. It reuses the previous table’s split check when only the values of ASCII digits change, as in `row_000009.parquet` to `row_000010.parquet`. Otherwise, it scans the split again.
+
+If validation fails, stop the recorder. Back up the unpublished table and PNGs. Check that the template matches the saved tables and move the unpublished files outside the dataset before restarting with a corrected template. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
+
+Use positive integer dimensions. Declare videos as `(height, width, 3)` with even height and width. For embedded images, use `(height, width, 3)` unless the first axis in `names` is `channel` or `channels`. In that case, use `(3, height, width)`.
 
 Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single names. LeRobot counts folders ending in `.mp4` or `.parquet` as media, so avoid those suffixes in folder names and camera keys. Camera keys also cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. Even an empty file blocks a new PNG, table or video write. Metadata write targets cannot be symlinks or hard links.
 

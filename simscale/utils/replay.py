@@ -513,7 +513,7 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
         except OSError as exc:
             if exc.errno is None:
                 exc.add_note(f"Cannot repair {manifest} at {target}")
-            elif exc.filename is None:
+            elif exc.filename is None or isinstance(exc.filename, int):
                 exc.filename = str(target)
             raise
         finally:
