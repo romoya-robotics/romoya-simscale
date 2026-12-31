@@ -2083,15 +2083,14 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     last = "episode_000000.mp4" if replay else "episode_000001.mp4"
     last_video = (root / REAR_VIDEO).with_name(last)
     sync = os.fsync
-    occurrence = 2 if case == "meta_final" else 1
+    remaining = 2 if case == "meta_final" else 1
     target = stats.parent if case == "meta_final" else target
-    attempts = 0
 
     def fail(fd: int) -> None:
-        nonlocal attempts
+        nonlocal remaining
         path = Path(f"/proc/self/fd/{fd}").readlink()
-        attempts += path == target
-        if case not in late and path == target and attempts == occurrence:
+        remaining -= path == target
+        if case not in late and path == target and remaining == 0:
             assert marker.is_file()
             if case == FRONT_VIDEO:
                 raise KeyboardInterrupt
@@ -2138,6 +2137,12 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
                 assert len(list(video.decode(video=0))) == 2
 
 
+def test_dangling_flush_marker(root: Path) -> None:
+    (root / "meta/.cleanup-sync-failed").symlink_to("missing")
+    with pytest.raises(ValueError, match="sync-failed"):
+        _recorder(root, resume=True).close()
+
+
 @pytest.fixture(params=[False, True])
 def split_batches(request: FixtureRequest, monkeypatch: MonkeyPatch) -> None:
     if request.param:
@@ -2149,8 +2154,10 @@ def split_batches(request: FixtureRequest, monkeypatch: MonkeyPatch) -> None:
 @pytest.mark.usefixtures("split_batches")
 @pytest.mark.parametrize("column,value", [
     ("episode_index", 0), ("index", 0), ("task_index", 99),
-    ("frame_index", 0), ("timestamp", None), ("index", 1),
-    ("action", [None] + [0] * 13),
+    ("frame_index", 0), ("index", 1), ("action", [None] + [0] * 13),
+    ("timestamp", (-80e-6, 1 / 30 + 80e-6)),
+    ("timestamp", (-1e-6, 0.033432334661483765)),
+    ("timestamp", (0, 0.03323333337903023)),
     ("observation.state", [float("inf")] + [0] * 13),
     ("action", [None] * 14), ("observation.state", [float("inf")] * 14),
 ])
@@ -2163,9 +2170,8 @@ def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
         table = parquet.read_table(path)
         rows = table.to_pylist()
         reason = rf" {re.escape(column)} for "
-        if column == "timestamp":
-            rows[0][column] -= 0.00008
-            rows[1][column] += 0.00008
+        if isinstance(value, tuple):
+            rows[0][column], rows[-1][column] = value
             reason = "Wrong timestamp spacing"
         else:
             rows[-1][column] = value
@@ -2991,33 +2997,29 @@ def test_video_time_near_table_tolerance(tmp_path: Path, case: str) -> None:
     assert not list(root.rglob("*.png"))
 
 
-@pytest.mark.parametrize("fault", ["open", "read", "damaged", "page"])
-def test_replay_table_errors(tmp_path: Path, fault: str) -> None:
-    damaged = fault in ("damaged", "page")
-    root = _saved_root(tmp_path)
+@pytest.mark.parametrize("fault", ["", ".iter_batches", 4, 24])
+def test_replay_table_errors(root: Path, fault: str | int) -> None:
     original = _png_contents(root)
     path = next(root.rglob("*.parquet"))
     with closing(_recorder(root, resume=True)) as rec:
-        if damaged:
-            data = bytearray(path.read_bytes())
-            offset = 4 if fault == "damaged" else 24
-            data[offset:offset + 8] = bytes(8)
-            path.write_bytes(data)
         io = OSError(5, "read I/O")
-        method = ".iter_batches" if fault == "read" else ""
-        target = f"pyarrow.parquet.ParquetFile{method}"
-        error = ValueError if damaged else OSError
-        guard = nullcontext() if damaged else patch(target, side_effect=io)
-        with guard, pytest.raises(error, match=re.escape(path.name)) as caught:
+        if isinstance(fault, int):
+            data = bytearray(path.read_bytes())
+            data[fault:fault + 8] = bytes(8)
+            path.write_bytes(data)
+            guard, error = nullcontext(), ValueError
+        else:
+            target = f"pyarrow.parquet.ParquetFile{fault}"
+            guard, error = patch(target, side_effect=io), OSError
+        with guard, pytest.raises(error, match=re.escape(path.name)) as e:
             rec.encode_replay_episode_and_cleanup(0)
-        assert damaged or (caught.value is io and "read I/O" in str(io))
+        assert error is ValueError or (e.value is io and "read I/O" in str(io))
     assert _png_contents(root) == original
 
 
 @pytest.mark.usefixtures("split_batches")
 @pytest.mark.parametrize("case", ["unknown", "unused", "both", "duplicate"])
-def test_cleanup_checks_declared_tasks(tmp_path: Path, case: str) -> None:
-    root = _saved_root(tmp_path)
+def test_cleanup_checks_declared_tasks(root: Path, case: str) -> None:
     original = _png_contents(root)
     episodes = root / "meta/episodes.jsonl"
     episode = json.loads(episodes.read_text())
@@ -3076,17 +3078,14 @@ def test_retry_bad_video(tmp_path: Path, existing: bool, damage: str) -> None:
             rear.parent.mkdir(parents=True, exist_ok=True)
             if damage == "alias":
                 rear.hardlink_to(front)
-            elif damage in ("partial", "interrupt"):
-                if damage == "partial":
-                    rear.write_bytes(b"incomplete")
-                raise OSError("interrupted")
-            elif damage in ("changed", "blocked", "ctrl_c"):
-                _write_media(rear, 2)
-                if damage != "changed":
-                    raise OSError("interrupted")
+            elif damage == "partial":
+                rear.write_bytes(b"incomplete")
+            elif damage not in ("missing", "interrupt"):
+                _write_media(rear, 2, "fps" if damage == "fps" else "none")
+            if damage == "changed":
                 os.utime(front, (1, 1))
-            elif damage == "fps":
-                _write_media(rear, 2, "fps")
+            if damage in ("partial", "interrupt", "blocked", "ctrl_c"):
+                raise OSError("interrupted")
 
         error, reason = {
             "fps": (RuntimeError, "fps"),

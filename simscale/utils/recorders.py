@@ -1476,7 +1476,7 @@ class LeRobotRecorderManager:
             raise ValueError(f"Dataset write target must be a regular file without links: {path}")
 
     def _check_sync_failure(self) -> None:
-        if self._sync_failed or self._sync_marker.exists():
+        if self._sync_failed or self._sync_marker.exists(follow_symlinks=False):
             raise ValueError(f"Interrupted disk flush. Inspect {self._sync_marker} before reopening.")
 
     def _check_metadata_targets(self) -> None:
@@ -2054,9 +2054,9 @@ class LeRobotRecorderManager:
                 before, timestamps_s[key] = checked[key]
                 if _file_state(before) != _file_state(saved):
                     raise ValueError(f"Camera video changed during encoding: {video}")
-            else:
-                timestamps_s[key] = self._check_camera_video(video, key, expected_rows)
-                checked[key] = saved, timestamps_s[key]
+                continue
+            timestamps_s[key] = self._check_camera_video(video, key, expected_rows)
+            checked[key] = saved, timestamps_s[key]
         path, state = self._check_episode_rows(episode_index, timestamps_s, first_index, rebuilding=bool(missing))
         media[path] = state
         return media
@@ -2141,9 +2141,11 @@ class LeRobotRecorderManager:
     def _check_timestamp_spacing(self, episode_index: int, start: int, times_s: np.ndarray) -> None:
         gaps_s = np.diff(times_s)
         step_s = 1 / self.dataset.fps
+        saved_gaps_s = np.diff(times_s.astype(np.float64))
+        compatible = np.abs(gaps_s - step_s) <= self.dataset.tolerance_s
         self._check_rows(
             f"Wrong timestamp spacing for episode {episode_index}",
-            start + 1, gaps_s, step_s, np.abs(gaps_s - step_s) <= self.dataset.tolerance_s,
+            start + 1, saved_gaps_s, step_s, compatible & (np.abs(saved_gaps_s - step_s) <= self.dataset.tolerance_s),
         )
 
     def _check_episode_rows(
