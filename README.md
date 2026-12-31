@@ -484,7 +484,7 @@ Consolidation and streamed replay recheck the PNG sequence before encoding a mis
 
 Resume and consolidation check every Parquet table, even after PNG cleanup. They check episode and frame numbers, global row indices, task indices, nulls and nonfinite values. Timestamps must start at zero and agree with the videos. When a video needs rebuilding, resume also checks the table against the expected video timestamps.
 
-Streamed replay checks one episode at a time. Consolidation checks the entire recording before removing any PNGs. The recorder flushes the tables, videos, LeRobot metadata and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
+Streamed replay checks one episode at a time. Consolidation checks the entire recording before removing any PNGs. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
 
 If a verified video exists, cleanup tolerates missing PNGs from an earlier cleanup. A directory, symbolic link or other nonregular entry at an expected frame path stops cleanup before it removes any images in that batch. Move the unexpected entry outside the recording and retry.
 
@@ -492,7 +492,13 @@ Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.res
 
 #### Recovering an interrupted recording
 
-If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. If a video is missing or damaged, the recorder can rebuild it from a complete set of valid PNGs for that camera and episode. If the PNGs are incomplete or damaged, restore the video or its source frames from a matching backup. If the camera folder changed, verify that the original folder and frames belong to this episode before restoring them. Streamed replay stops if a table already occupies the next unpublished episode's path. Back up that table before you resume.
+If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. If a camera folder changed, verify that the folder and frames belong to the episode before restoring them.
+
+If resume reports a timestamp mismatch between a video and its Parquet table, it leaves the video in place. Compare both files with a matching backup. Restore the damaged file before retrying.
+
+If a video is missing or resume moved it to `.resume_quarantine/`, check the PNGs for that camera and episode. With a complete set of valid PNGs, run consolidation after resuming to rebuild the video. If any frames are missing or damaged, restore the video or its source frames from a matching backup before resuming.
+
+Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the episode's camera folders are gone, repeating cleanup skips this check.
 
 After a disk flush error, repair the storage and verify the affected files against a backup before you retry. A successful second flush cannot recover lost writes.
 

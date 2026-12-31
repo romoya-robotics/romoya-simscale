@@ -2614,13 +2614,12 @@ class LeRobotRecorderManager:
         from lerobot.common.datasets.video_utils import get_video_info
 
         print("[LeRobotRecorder] Consolidating dataset...")
-        media = {}
-        first = 0
-        with working_video_tools_on_path():
+        with working_video_tools_on_path(), self._encoding_targets():
+            media = {}
+            first = 0
             for index, episode in enumerate(meta.episodes):
-                with self._encoding_targets(index):
-                    self.dataset.encode_episode_videos(index)
-                    media.update(self._check_episode_for_cleanup(index, first))
+                self.dataset.encode_episode_videos(index)
+                media.update(self._check_episode_for_cleanup(index, first))
                 first += episode["length"]
             updated = copy.deepcopy(meta.info)
             for key in meta.video_keys:

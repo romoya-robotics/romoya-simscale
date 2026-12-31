@@ -4,7 +4,6 @@ import os
 import pickle
 import re
 import subprocess
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from importlib import import_module
@@ -40,11 +39,6 @@ REAR_VIDEO = f"videos/chunk-000/{REAR_KEY}/episode_000000.mp4"
 REAR_IMAGES = f"images/{REAR_KEY}/episode_000000"
 REAR_FRAME = f"{REAR_IMAGES}/frame_000001.png"
 FRONT_VIDEO = "videos/chunk-000/observation.images.rgb1/episode_000000.mp4"
-
-
-def _bind_video_encoder(ds: object) -> Callable[[int], object]:
-    assert isinstance(ds, RecordingDataset)
-    return ds.encode_episode_videos
 
 
 def _recorder(root: Path, *, resume: bool, fps: float = 30) -> Recorder:
@@ -425,6 +419,13 @@ def test_deferred_path_checks_are_linear(tmp_path: Path) -> None:
         assert (tmp_path / "backup").read_bytes() == original
         assert len(list(root.rglob("*.png"))) == 40
 
+        (tmp_path / "backup").unlink()
+        last = (root / REAR_VIDEO).with_name("episode_000009.mp4")
+        _write_media(last, 2)
+        with pytest.raises(ValueError, match="already exists"):
+            recorder.consolidate()
+        assert list(root.rglob("*.mp4")) == [last]
+        assert len(list(root.rglob("*.png"))) == 40
 
 
 def test_resume_quarantines_unpublished_next_table(tmp_path: Path) -> None:
@@ -1896,7 +1897,8 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
     with outcome as error, closing(_recorder(root, resume=False)) as recorder:
         _record_frames(recorder, n)
         length = 1 if damage == "short" else n
-        real_encode = _bind_video_encoder(recorder.dataset)
+        assert isinstance(recorder.dataset, RecordingDataset)
+        real_encode = recorder.dataset.encode_episode_videos
         injected = False
 
         def encode(index: int) -> object:
@@ -1950,7 +1952,8 @@ def test_preserve_replaced_folder(tmp_path: Path, replay: bool) -> None:
     root = _saved_root(tmp_path)
     images = root / REAR_IMAGES
     with closing(_recorder(root, resume=True)) as rec:
-        encode = _bind_video_encoder(rec.dataset)
+        assert isinstance(rec.dataset, RecordingDataset)
+        encode = rec.dataset.encode_episode_videos
 
         def swap(index: int) -> object:
             result = encode(index)
