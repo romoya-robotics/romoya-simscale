@@ -14,6 +14,10 @@ from typing import Iterator
 _FFMPEG_DIR_ENV = "SIMSCALE_FFMPEG_DIR"
 _VERIFIED_TOOLS: set[tuple] = set()
 _VERIFY_LOCK = threading.Lock()
+_PATH_LOCK = threading.Lock()
+_path_users = 0
+_active_dir: Path | None = None
+_original_path: str | None = None
 
 
 def _run_tool(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -120,18 +124,24 @@ def find_working_video_tools() -> Path:
 @contextmanager
 def working_video_tools_on_path() -> Iterator[Path]:
     """Temporarily put a verified FFmpeg tool pair first on ``PATH``."""
+    global _path_users, _active_dir, _original_path
     tool_dir = find_working_video_tools()
-    original_path = os.environ.get("PATH")
-
-    os.environ["PATH"] = (
-        str(tool_dir)
-        if not original_path
-        else f"{tool_dir}{os.pathsep}{original_path}"
-    )
+    with _PATH_LOCK:
+        if not _path_users:
+            _original_path = os.environ.get("PATH")
+            os.environ["PATH"] = os.pathsep.join(filter(None, (str(tool_dir), _original_path)))
+            _active_dir = tool_dir
+        elif tool_dir != _active_dir:
+            raise RuntimeError(f"Cannot select FFmpeg in {tool_dir} while {_active_dir} is in use")
+        _path_users += 1
     try:
         yield tool_dir
     finally:
-        if original_path is None:
-            os.environ.pop("PATH", None)
-        else:
-            os.environ["PATH"] = original_path
+        with _PATH_LOCK:
+            _path_users -= 1
+            if not _path_users:
+                if _original_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = _original_path
+                _active_dir = _original_path = None
