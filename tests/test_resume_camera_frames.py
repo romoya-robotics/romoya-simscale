@@ -2341,21 +2341,19 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     if case == "interrupt":
         target = root / FIRST_TABLE
     marker = root / "meta/.pending-flush"
+    warning = "Verify.*interrupted flush.*" + re.escape(str(marker))
     last = "episode_000000.mp4" if replay else "episode_000001.mp4"
     last_video = (root / REAR_VIDEO).with_name(last)
     sync = os.fsync
-    flushed = False
 
     def fail(fd: int) -> None:
-        nonlocal flushed
         if case == "interrupt" and _descriptor_matches(fd, target):
             assert marker.is_file()
             raise KeyboardInterrupt(str(target))
         if case not in late and _descriptor_matches(fd, target):
             raise OSError(5, "Input/output error")
         sync(fd)
-        flushed |= case == "alter_stats" and _descriptor_matches(fd, stats)
-        if flushed and _descriptor_matches(fd, stats.parent):
+        if case == "alter_stats" and _descriptor_matches(fd, stats):
             stats.write_text("{}")
         if case == "alter_mp4" and _descriptor_matches(fd, last_video):
             target.write_bytes(b"corrupt")
@@ -2379,13 +2377,13 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
         with patch("os.fsync", fail), failure:
             cleanup(rec)
         if case not in late:
-            with pytest.raises(ValueError, match=re.escape(str(marker))):
+            with pytest.raises(ValueError, match=warning):
                 rec.encode_replay_episode_and_cleanup(0)
-            with pytest.raises(ValueError, match=re.escape(str(marker))):
+            with pytest.raises(ValueError, match=warning):
                 rec.consolidate()
     assert _png_contents(root) == original
     if case not in late:
-        with pytest.raises(ValueError, match=re.escape(str(marker))):
+        with pytest.raises(ValueError, match=warning):
             _recorder(root, resume=True).close()
         assert _png_contents(root) == original
     if case == "alter_mp4":

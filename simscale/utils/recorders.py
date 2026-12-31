@@ -2429,7 +2429,8 @@ class LeRobotRecorderManager:
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
         if not 0 <= episode_index < self.dataset.meta.total_episodes:
             raise ValueError(f"Unknown replay episode: {episode_index}")
-        self._check_write_target(self._flush_marker)
+        self._require_unlinked_path(self._flush_marker)
+        check_lerobot_flush(self.root)
         sources = self._episode_sources(range(episode_index, episode_index + 1))
         first = sum(ep["length"] for ep in self.dataset.meta.episodes[:episode_index])
         self._check_encoding_sources(episode_index, first)
@@ -2687,7 +2688,8 @@ class LeRobotRecorderManager:
         self.wait_for_pending_saves()
         self._raise_if_save_failed()
         self.wait_for_pending_replay_encodes()
-        self._check_write_target(self._flush_marker)
+        self._require_unlinked_path(self._flush_marker)
+        check_lerobot_flush(self.root)
         self._check_metadata_targets()
         self._check_cleanup_markers(self.root / "images", self.root / ".resume_quarantine", consolidating=True)
 

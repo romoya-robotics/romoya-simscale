@@ -16,7 +16,7 @@ PENDING_FLUSH = "meta/.pending-flush"
 def check_lerobot_flush(root: Path) -> None:
     marker = root / PENDING_FLUSH
     if marker.exists(follow_symlinks=False):
-        raise ValueError(f"Verify the recording before resuming after an interrupted flush: {marker}")
+        raise ValueError(f"Verify the recording against a backup after an interrupted flush: {marker}")
 
 
 def is_finalized_success(episode: h5py.Group) -> bool:
