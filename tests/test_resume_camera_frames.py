@@ -1922,7 +1922,7 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
         previous = json.loads(info_path.read_text())
         feature = previous["features"][REAR_KEY]
         assert not feature.get("info")
-        previous["fps"] = 30.00001
+        previous["fps"] = feature["video_info"]["video.fps"] = 30.00001
         feature["info"] = {"video.fps": 60}
         info_path.write_text(json.dumps(previous))
         with closing(_recorder(root, resume=True, fps=30.00001)) as resumed:
@@ -1933,13 +1933,14 @@ def test_video_cleanup(tmp_path: Path, mode: str, damage: str) -> None:
         assert json.loads(info_path.read_text())["fps"] == 30.00001
     elif not valid:
         return
-    info = json.loads(info_path.read_text())["features"][REAR_KEY]["info"]
+    feature = json.loads(info_path.read_text())["features"][REAR_KEY]
+    info = feature["info"]
     assert (info["video.width"], info["video.height"]) == (16, 12)
     custom = json.loads((root / "meta/metadata.json").read_text())
     video = custom["modalities"]["video"]["rgb2"]
     with av.open(str(root / REAR_VIDEO)) as stream:
-        assert stream.streams.video[0].average_rate == 30
-    assert info["video.fps"] == video["fps"] == 30
+        assert stream.streams.video[0].average_rate == info["video.fps"] == 30
+    assert feature["video_info"]["video.fps"] == video["fps"] == 30
     assert info["video.codec"] == video["codec"] == "h264"
     assert info["video.pix_fmt"] == video["pixel_format"] == "yuv420p"
 
@@ -2082,10 +2083,9 @@ def test_replay_rejects_damaged_files(
             info["total_episodes"] = 2.0
             path.write_text(json.dumps(info))
         elif damage == b"bool":
-            first, second = path.read_text().splitlines()
-            row = json.loads(first)
-            row["episode_index"] = False
-            path.write_text(f"{json.dumps(row)}\n{second}\n")
+            rows = list(map(json.loads, path.read_text().splitlines()))
+            rows[0]["episode_index"] = False
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
         else:
             path.write_bytes(damage)
         with pytest.raises(ValueError, match=reason):

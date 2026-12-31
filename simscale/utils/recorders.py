@@ -721,11 +721,8 @@ def _read_task_map(path: Path, source: BinaryIO) -> dict[int, str]:
         if type(index) is not int or index in tasks or not isinstance(row.get("task"), str):
             raise ValueError(f"Invalid task in {path} at record {line}: {row}")
         tasks[index] = row["task"]
-    for index in tasks:
-        if not 0 <= index < len(tasks):
-            raise ValueError(f"{path} has invalid task_index={index!r}")
-    if not tasks or len(set(tasks.values())) != len(tasks):
-        raise ValueError(f"{path} requires a nonempty one-to-one task_index mapping, got {tasks!r}")
+    if not tasks or len(set(tasks.values())) != len(tasks) or any(i not in tasks for i in range(len(tasks))):
+        raise ValueError(f"{path} requires unique tasks and consecutive task_index values from zero, got {tasks!r}")
     return tasks
 
 
@@ -2617,7 +2614,10 @@ class LeRobotRecorderManager:
             updated = copy.deepcopy(meta.info)
             for key in meta.video_keys:
                 path = self.dataset.root / meta.get_video_file_path(0, key)
-                updated["features"][key]["info"] = get_video_info(path) | {"video.fps": float(_ffmpeg_rate(meta.fps))}
+                feature = updated["features"][key]
+                feature["info"] = get_video_info(path) | {"video.fps": float(_ffmpeg_rate(meta.fps))}
+                if isinstance(feature.get("video_info"), dict):
+                    feature["video_info"]["video.fps"] = feature["info"]["video.fps"]
             self._check_metadata_targets()
             previous = meta.info
             meta.info = updated
