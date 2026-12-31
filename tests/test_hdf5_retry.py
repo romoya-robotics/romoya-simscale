@@ -677,6 +677,7 @@ def test_failed_pair_stops_other_environments(
 def _set_mock_lerobot_paths(dataset: Mock) -> None:
     def data_path(index: int) -> Path:
         return Path(f"data/chunk/episode_{index:06d}.parquet")
+    dataset.flush_failed = False
     dataset.features = {"action": {"shape": (14,)}}
     dataset.meta = Mock(chunks_size=1000, camera_keys=[], video_keys=[])
     dataset.meta.get_data_file_path.side_effect = data_path

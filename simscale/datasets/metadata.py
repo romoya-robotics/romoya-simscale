@@ -13,9 +13,9 @@ import h5py
 PENDING_FLUSH = "meta/.pending-flush"
 
 
-def check_lerobot_flush(root: Path) -> None:
+def check_lerobot_flush(root: Path, *, failed: bool = False, check_disk: bool = True) -> None:
     marker = root / PENDING_FLUSH
-    if marker.exists(follow_symlinks=False):
+    if failed or (check_disk and marker.exists(follow_symlinks=False)):
         raise ValueError(f"Verify the recording against a backup after an interrupted flush: {marker}")
 
 
