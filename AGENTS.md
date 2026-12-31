@@ -1,5 +1,18 @@
 # Rules for Codex, Claude Code, and their subagents
 
+## Required standard for every change
+
+**Every change to code, documentation, or design must meet all four standards in full. Never overcomplicate a change.**
+
+- **Correct.** Meet every requirement. Verify each new or changed behavior and claim as the applicable guides require.
+- **Optimal.** Choose the simplest design and implementation that meet every requirement. Look for something to reuse or remove before you add. Add options, layers, and base classes only for current needs.
+- **Clean.** Leave no dead code, duplication, or unrelated edits in the change.
+- **Efficient.** Prefer the most efficient option for the expected workload. Use runtime and memory measurements to justify extra complexity. In docs, use the fewest words that keep the meaning clear.
+
+If a guide requires you to skip a check, you may commit without that check. Explain the skip in the PR and label what remains unverified.
+Fix every known violation before committing. If you cannot fix one, stop and report it to the user and in any open PR.
+Reviewers must report every violation as a finding.
+
 ## Required guides
 
 Before every task, whenever the task changes, and before each review fix, reread this file and the [review guide](docs/agents/review.md) in full.
@@ -36,10 +49,8 @@ If you cannot read a required guide, stop the affected work. Name the guide and 
 
 ## Design and write code
 
-- Choose the simplest correct design and implementation that meet the requirements. Preserve backward compatibility unless a breaking change is explicitly required.
+- Preserve backward compatibility unless a breaking change is explicitly required.
 - Give each module a clear responsibility and interface. Use design patterns only when they make code easier to extend, test, debug, or maintain.
-- Prefer the most efficient option for the expected workload. Use runtime and memory measurements to justify extra complexity.
-- Look for code to reuse or remove. Add options, layers, and base classes only for current needs.
 - Validate external data once when constructing records. Then trust the types.
 - When an operation fails, raise a specific error naming the bad value. Never hide failures or substitute defaults.
 - Include units in physical quantity names, such as `mass_kg`.
