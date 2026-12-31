@@ -782,7 +782,11 @@ def test_resume_after_partial_png_cleanup(
     with closing(_recorder(root, resume=True)) as resumed:
         if replay:
             resumed.encode_replay_episode_and_cleanup(0)
-            _shift_timestamps(next(root.rglob("*.parquet")))
+            table = next(root.rglob("*.parquet"))
+            table.with_name("episode_000001.parquet").touch()
+            with patch("av.open", side_effect=AssertionError):
+                resumed.encode_replay_episode_and_cleanup(0)
+            _shift_timestamps(table)
             with pytest.raises(ValueError, match="Wrong timestamp"):
                 resumed.encode_replay_episode_and_cleanup(0)
         else:
@@ -1964,10 +1968,8 @@ def test_preserve_replaced_folder(tmp_path: Path, replay: bool) -> None:
                 images.mkdir()
             return result
 
-        with (
-            patch.object(rec.dataset, "encode_episode_videos", swap),
-            pytest.raises(ValueError, match="image directory changed"),
-        ):
+        error = pytest.raises(ValueError, match="image directory changed")
+        with patch.object(rec.dataset, "encode_episode_videos", swap), error:
             if replay:
                 rec.encode_replay_episode_and_cleanup(0)
             else:
@@ -2020,11 +2022,9 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
 
     error = ValueError if case in late else OSError
     reason = "video changed" if case == "alter_mp4" else re.escape(str(target))
-    with (
-        closing(_recorder(root, resume=True)) as rec,
-        patch("os.fsync", fail),
-        pytest.raises(error, match=reason),
-    ):
+    recorder = closing(_recorder(root, resume=True))
+    failure = pytest.raises(error, match=reason)
+    with recorder as rec, patch("os.fsync", fail), failure:
         if replay:
             rec.encode_replay_episode_and_cleanup(0)
         else:
