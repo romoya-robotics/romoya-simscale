@@ -277,3 +277,77 @@ def test_resume_state(tmp_path: Path, case: str) -> None:
         for key in ("action", "state"):
             assert mapping[key]["left_arm"]["end"] == 6
             assert metadata["modalities"][key]["right_gripper"]["shape"] == [1]
+
+
+@pytest.mark.parametrize("key", ["action", "observation.state"])
+@pytest.mark.parametrize("matrix", [True, False])
+def test_numeric_columns(tmp_path: Path, key: str, matrix: bool) -> None:
+    root = tmp_path / "run"
+    features = {key: {"dtype": "int64", "shape": (14,), "names": None}}
+    with closing(Recorder("local/test", str(root), features=features)) as rec:
+        rec.start_recording()
+        row = torch.arange(14).reshape(1, 14)
+        if matrix:
+            row = row.unsqueeze(-1)
+        rec.record_frame({
+            "left_arm_joint_pos": row[:, :7],
+            "right_arm_joint_pos": row[:, 7:],
+        }, row + 1)
+        if matrix:
+            with pytest.raises(ValueError, match=key + r".*episode 0 frame 0"):
+                rec.flush_replay_frames()
+            assert not list(root.rglob("*.parquet"))
+            return
+        assert rec.save_streamed_replay_episode()
+    table = import_module("pyarrow.parquet").read_table(root / "data")
+    expected = range(1, 15) if key == "action" else range(14)
+    assert table[key].to_pylist() == [list(expected)]
+
+
+@pytest.mark.parametrize("name", ["front", "front.observation.images.rgb"])
+def test_camera_metadata(tmp_path: Path, name: str) -> None:
+    root = tmp_path / "run"
+    key = f"observation.images.{name}"
+    lookup = Mock(return_value=name)
+    robot = Mock(camera_names=["top"], camera_lerobot_key=lookup)
+    features = {key: {"dtype": "video", "shape": (12, 16, 3)}}
+    rec = Recorder(
+        "local/test", str(root), features=features, robot_spec=robot
+    )
+    with closing(rec):
+        rec.start_recording()
+        image = torch.zeros(1, 12, 16, 3, dtype=torch.uint8)
+        rec.record_frame({"top_camera_rgb": image}, torch.ones(1, 14))
+        assert rec.save_streamed_replay_episode()
+        rec.consolidate()
+    meta = root / "meta"
+    assert "names" not in features[key]
+    saved = json.loads((meta / "info.json").read_text())["features"][key]
+    assert saved["names"] == ["height", "width", "channels"]
+    mapping = json.loads((meta / "modality.json").read_text())["video"]
+    details = json.loads((meta / "metadata.json").read_text())["modalities"]
+    assert mapping == {name: {"original_key": key}}
+    assert details["video"][name]["resolution"] == [12, 16]
+    (path,) = root.rglob("*.mp4")
+    assert path.parent.name == key
+    with av.open(str(path)) as video:
+        assert len(list(video.decode())) == 1
+
+
+@pytest.mark.parametrize("dtype", ["image", "video"])
+@pytest.mark.parametrize(
+    "names", [None, [], {"height": 0, "width": 1, "channels": 2}, "wrong"]
+)
+def test_camera_policy(tmp_path: Path, dtype: str, names: object) -> None:
+    camera = {"dtype": dtype, "shape": (12, 16, 3), "names": names}
+    root = str(tmp_path / "run")
+    if names == "wrong":
+        with pytest.raises(ValueError, match="rgb2"):
+            Recorder("local/test", root, features={REAR_KEY: camera}).close()
+        return
+    tools = import_module("lerobot.common.datasets.utils")
+    Recorder("local/test", root, features={REAR_KEY: camera}).close()
+    info = json.loads((tmp_path / "run/meta/info.json").read_text())
+    policy = tools.dataset_to_policy_features(info["features"])
+    assert policy[REAR_KEY].shape == (3, 12, 16)
+    assert camera["names"] == names

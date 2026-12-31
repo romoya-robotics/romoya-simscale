@@ -680,8 +680,10 @@ class ManualControlRecorderManager(StreamingRecorderManager):
 
 def _channels_first(key: str, feature: dict) -> bool:
     names = feature.get("names")
-    if not isinstance(names, (tuple, list)) or not names:
+    if names is None or (isinstance(names, (list, tuple, dict)) and not names):
         return False
+    if not isinstance(names, (list, tuple, dict)):
+        raise ValueError(f"Invalid axis names for {key}: {names!r}")
     axes = tuple("channels" if name == "channel" else name for name in names)
     if feature["dtype"] == "image" and axes == ("channels", "height", "width"):
         return True
@@ -802,6 +804,7 @@ class LeRobotRecorderManager:
         if features is None:
             features = self._get_default_bimanual_features(image_downsample_factor)
 
+        features = features.copy()
         self._camera_sizes = {}
         for key, feature in features.items():
             if (dtype := feature["dtype"]) in ("video", "image"):
@@ -815,6 +818,8 @@ class LeRobotRecorderManager:
                 if width <= 0 or height <= 0 or (dtype == "video" and (width % 2 or height % 2)):
                     raise ValueError(f"Invalid {dtype} size {width}x{height} for {key}. Dimensions must be positive and video dimensions must also be even.")
                 self._camera_sizes[key] = height, width
+                axes = ["channels", "height", "width"] if first else ["height", "width", "channels"]
+                features[key] = {**feature, "names": axes}
         self.features = features
 
         existing_episode_count = None
@@ -1283,11 +1288,12 @@ class LeRobotRecorderManager:
             env_id: Environment index whose slice is extracted.
 
         Returns:
-            A dict of LeRobot feature keys for this environment: ``action`` (14,),
-            ``observation.state`` (14,) when complete, and each available
-            ``observation.images.*`` as an ``(H, W, 3)`` uint8 array.
+            The numeric columns and available RGB observations for this environment.
+            The save path checks retained rows against the dataset schema.
         """
-        frame = {"action": actions_np[env_id].copy()}
+        frame = {}
+        if "action" in self.dataset.features:
+            frame["action"] = actions_np[env_id].copy()
 
         def _env_slice(value):
             if value is None:
@@ -1303,9 +1309,9 @@ class LeRobotRecorderManager:
         left_gripper = _env_slice(policy_obs.get("left_gripper_state"))
         right_gripper = _env_slice(policy_obs.get("right_gripper_state"))
 
-        if left_joint_pos is not None and right_joint_pos is not None:
-            target = self._storage_dtypes.get("observation.state")
-            join_dtype = object if target is not None and target.kind in "iu" else None
+        target = self._storage_dtypes.get("observation.state")
+        if target is not None and left_joint_pos is not None and right_joint_pos is not None:
+            join_dtype = object if target.kind in "iu" else None
             if left_gripper is not None and right_gripper is not None:
                 state = np.concatenate([
                     left_joint_pos,
@@ -1315,8 +1321,7 @@ class LeRobotRecorderManager:
                 ], dtype=join_dtype)
             else:
                 state = np.concatenate([left_joint_pos, right_joint_pos], dtype=join_dtype)
-            if len(state) == 14:
-                frame["observation.state"] = state
+            frame["observation.state"] = state
 
         # Map each camera's policy RGB obs (<name>_camera_rgb) to its LeRobot key
         # (observation.images.<lerobot_key>), both from the robot config.
@@ -1642,6 +1647,10 @@ class LeRobotRecorderManager:
         for key, dtype in self._storage_dtypes.items():
             if (values := frame.get(key)) is None:
                 raise ValueError(f"Missing {key} for episode {buffer['episode_index']} frame {buffer['size']}")
+            expected = tuple(self.dataset.meta.features[key]["shape"])
+            if values.shape != expected:
+                raise ValueError(f"{key} episode {buffer['episode_index']} frame {buffer['size']} "
+                                 f"has shape {values.shape}. Expected {expected}")
             valid = np.isfinite(values.astype(float) if values.dtype == object else values)
             reason = "Nonfinite"
             if dtype.kind in "biu" and values.dtype != dtype and valid.all():
@@ -1820,9 +1829,8 @@ class LeRobotRecorderManager:
             modality["action"]["right_gripper"] = {"original_key": "action", "start": 13, "end": 14}
 
         for key in self.dataset.meta.video_keys:
-            if "rgb" in key:
-                video_name = key.replace("observation.images.", "")
-                modality["video"][video_name] = {"original_key": key}
+            video_name = key.removeprefix("observation.images.")
+            modality["video"][video_name] = {"original_key": key}
 
         with open(meta_dir / "modality.json", "w") as f:
             json.dump(modality, f, indent=4)
@@ -1855,17 +1863,15 @@ class LeRobotRecorderManager:
                 }
 
         metadata["modalities"]["video"] = {}
-        for key in self.dataset.meta.video_keys:
-            if "rgb" in key:
-                video_name = key.replace("observation.images.", "")
-                shape = features[key]["shape"]
-                metadata["modalities"]["video"][video_name] = {
-                    "resolution": [shape[0], shape[1]],
-                    "channels": shape[2] if len(shape) > 2 else 1,
-                    "fps": float(self.fps),
-                    "codec": "h264",
-                    "pixel_format": "yuv420p"
-                }
+        for video_name, source in modality["video"].items():
+            height, width, channels = features[source["original_key"]]["shape"]
+            metadata["modalities"]["video"][video_name] = {
+                "resolution": [height, width],
+                "channels": channels,
+                "fps": float(self.fps),
+                "codec": "h264",
+                "pixel_format": "yuv420p"
+            }
 
         if "observation.state" in features:
             metadata["modalities"]["state"] = {
