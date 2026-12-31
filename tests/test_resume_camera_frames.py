@@ -711,9 +711,7 @@ def test_rescan_rejects_other_episode_link(tmp_path: Path, kind: str) -> None:
 @pytest.mark.parametrize("metadata_name", [
     "stats.json", "embodiment.json", "modality.json", "metadata.json",
 ])
-def test_consolidation_keeps_video_and_sources_when_metadata_is_linked(
-    root: Path, metadata_name: str
-) -> None:
+def test_linked_metadata_keeps_media(root: Path, metadata_name: str) -> None:
     original_pngs = _png_contents(root)
     with closing(_recorder(root, resume=True)) as recorder:
         videos = (root / FRONT_VIDEO, root / REAR_VIDEO)
@@ -2781,20 +2779,24 @@ def test_replay_detects_alias_added_after_video_index(tmp_path: Path) -> None:
             path = root / "videos/chunk-000" / key / f"episode_{index:06d}.mp4"
             _write_media(path, 2)
             files[path] = path.read_bytes()
-    original = {
-        path: path.read_bytes()
-        for path in (root / "images").rglob("episode_000000/*.png")
-    }
+    frames = (root / "images").rglob("episode_000000/*.png")
+    original = {path: _regular_bytes(path) for path in frames}
     assert len(original) == 4
     with closing(_recorder(root, resume=True)) as recorder:
         recorder.encode_replay_episode_and_cleanup(1)
         assert _png_contents(root) == original
         _assert_files_preserved(files)
+        states = (path.stat() for path in files)
+        assert len({(s.st_dev, s.st_ino) for s in states}) == len(files)
         rear1.unlink()
         os.link(front0, rear1)
         files[rear1] = files[front0]
-        with pytest.raises(ValueError, match="shares a file"):
+        with pytest.raises(ValueError) as caught:
             recorder.encode_replay_episode_and_cleanup(0)
+        assert str(caught.value) in {
+            f"Camera video {front0} shares a file with {rear1}",
+            f"Camera video {rear1} shares a file with {front0}",
+        }
 
     assert _png_contents(root) == original
     assert os.path.samestat(rear1.lstat(), front0.lstat())
@@ -2894,9 +2896,7 @@ def test_invalid_media_layout(
 
 
 @pytest.mark.parametrize("encode_videos", [False, True])
-def test_unsaved_episode_rejects_existing_video(
-    root: Path, encode_videos: bool
-) -> None:
+def test_video_collision_keeps_pngs(root: Path, encode_videos: bool) -> None:
     future = (root / REAR_VIDEO).with_name("episode_000001.mp4")
     previous = _saved_episode_files(root)
     expected: dict[Path, tuple[int, int, int]] = {}
