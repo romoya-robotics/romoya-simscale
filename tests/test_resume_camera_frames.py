@@ -2044,28 +2044,31 @@ def test_saved_backups_need_one_scan(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("no_links", [False, True])
-@pytest.mark.parametrize("collision", [False, True])
+@pytest.mark.parametrize("clash,index", [(False, 0), (True, 0), (False, 1)])
 @pytest.mark.parametrize("restart", [False, True])
 def test_retry_after_one_camera(
-    tmp_path: Path, collision: bool, restart: bool, no_links: bool,
+    tmp_path: Path, clash: bool, index: int, restart: bool, no_links: bool,
 ) -> None:
     root = tmp_path / "recording"
-    front, rear = root / FRONT_VIDEO, root / REAR_VIDEO
+    name = f"episode_{index:06d}.mp4"
+    front = (root / FRONT_VIDEO).with_name(name)
+    rear = (root / REAR_VIDEO).with_name(name)
     foreign = tmp_path / "other.mp4"
     _write_media(foreign, 2, "mp41")
     expected = foreign.stat().st_ino, foreign.read_bytes()
 
     def interrupted(src: Path, path: Path, *_a: object, **_kw: object) -> None:
-        if REAR_KEY in src.parts:
-            if not collision:
+        if REAR_KEY in src.parts and src.name == rear.stem:
+            if not clash:
                 raise OSError("interrupted")
             os.link(foreign, rear)
         _write_media(path, 2)
 
     with closing(_recorder(root, resume=False)) as recorder:
-        _record_frames(recorder)
-        assert recorder.save_episode()
-        recorder.wait_for_pending_saves()
+        for _ in range(index + 1):
+            _record_frames(recorder)
+            assert recorder.save_episode()
+            recorder.wait_for_pending_saves()
         original = _png_contents(root)
         unsupported = patch.object(
             Path, "hardlink_to", side_effect=OSError(errno.ENOTSUP, "link"),
@@ -2073,14 +2076,18 @@ def test_retry_after_one_camera(
         with (
             unsupported if no_links else nullcontext(),
             patch("simscale.utils.recorders.encode_video_frames", interrupted),
-            pytest.raises(FileExistsError) if collision
+            pytest.raises(FileExistsError) if clash
             else pytest.raises(OSError, match="interrupted"),
         ):
             recorder.consolidate()
         images = _png_contents(root)
-        assert len(images) == 4 and images == original
-        first = front.read_bytes()
-        if not collision:
+        assert len(images) == 4 * (index + 1) and images == original
+        published = {
+            p: (p.stat().st_ino, p.read_bytes())
+            for p in root.rglob("*.mp4") if p != rear
+        }
+        assert len(published) == 2 * index + 1
+        if not clash:
             rear.hardlink_to(foreign)
         with pytest.raises(ValueError, match=r"publication.*rgb2"):
             _recorder(root, resume=True).close()
@@ -2096,9 +2103,10 @@ def test_retry_after_one_camera(
     if restart:
         with closing(_recorder(root, resume=True)) as resumed:
             resumed.consolidate()
-    _assert_camera_videos(front, rear, reused_front=True)
+    _assert_camera_videos(front, rear, reused_front=True, episode=index)
     assert front.is_file() and rear.is_file()
-    assert front.read_bytes() == first
+    for path, expected_video in published.items():
+        assert (path.stat().st_ino, path.read_bytes()) == expected_video
     assert not list(root.rglob(".publishing-*"))
     assert not list(root.rglob("*.png"))
 
@@ -2970,11 +2978,12 @@ def test_wrong_table_type_names_column(tmp_path: Path) -> None:
 
 
 def _assert_camera_videos(
-    front: Path, rear: Path, *, reused_front: bool = False
+    front: Path, rear: Path, *, reused_front: bool = False, episode: int = 0,
 ) -> None:
     timestamp_tolerance_s = 100e-6
     front_levels = (0, 0) if reused_front else (10, 20)
-    for path, levels in ((front, front_levels), (rear, (245, 235))):
+    rear_levels = (245 - 16 * episode, 235 - 16 * episode)
+    for path, levels in ((front, front_levels), (rear, rear_levels)):
         with av.open(str(path)) as video:
             assert video.metadata["major_brand"] in {"isom", "mp41", "mp42"}
             assert not video.streams.audio
