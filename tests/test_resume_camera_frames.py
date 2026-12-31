@@ -2283,7 +2283,8 @@ def _descriptor_matches(descriptor: int, target: Path) -> bool:
     return os.path.samestat(os.fstat(descriptor), expected)
 
 
-def test_queued_replay_keeps_first_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("limit", [2, 3])
+def test_queued_replay_keeps_first_error(tmp_path: Path, limit: int) -> None:
     root = tmp_path / "run"
     rec = _recorder(root, resume=False)
     started, release = Event(), Event()
@@ -2306,9 +2307,10 @@ def test_queued_replay_keeps_first_error(tmp_path: Path) -> None:
                 assert started.wait(20)
             assert len(_png_contents(root)) == 8
             _record_frames(rec)
-            hook = patch.object(rec, "_check_metadata_targets", finish_worker)
+            check = "camera_images" if limit == 2 else "metadata_targets"
+            hook = patch.object(rec, f"_check_{check}", finish_worker)
             with hook, pytest.raises(OSError, match="camera-0"):
-                rec.save_streamed_replay_episode(3)
+                rec.save_streamed_replay_episode(limit)
         finally:
             release.set()
         _record_frames(rec)
@@ -3880,11 +3882,9 @@ def test_failed_encoder(tmp_path: Path, mode: str, bad_fps: bool) -> None:
 
     error = RuntimeError if bad_fps else OSError
     match = "episode-0.*60/1 fps, expected 30" if bad_fps else "encoder failed"
-    with (
-        patch("simscale.utils.recorders.encode_video_frames", fail),
-        pytest.raises(error, match=match),
-        closing(_recorder(root, resume=False)) as rec,
-    ):
+    encode = patch("simscale.utils.recorders.encode_video_frames", fail)
+    rec = _recorder(root, resume=False)
+    with encode, pytest.raises(error, match=match), closing(rec):
         _record_frames(rec)
         if mode == "replay":
             assert rec.save_streamed_replay_episode()
@@ -3894,6 +3894,7 @@ def test_failed_encoder(tmp_path: Path, mode: str, bad_fps: bool) -> None:
                 rec.consolidate()
     assert len(_png_contents(root)) == 4
     assert not (root / FRONT_VIDEO).exists()
+    assert not list(root.rglob(".encoding-*"))
     with closing(_recorder(root, resume=True)) as retry:
         retry.consolidate()
     _assert_camera_videos(root / FRONT_VIDEO, root / REAR_VIDEO)
@@ -3925,18 +3926,25 @@ def test_declared_tasks(root: Path, extra: str) -> None:
 
 
 @pytest.mark.parametrize("video,fps,frames,dtype,tail,error", [
+    (True, 30, 1, "int64", None, "timestamp"),
+    (True, 3e-4, 3, "float", None, "timestamp"),
+    (False, 1 / 49, 2, "uint64", [0, 49], None),
+    (False, 2e-19, 3, "uint64", None, "10000000000000000000"),
+    (False, 2e-19, 2, "uint64", [0, 5 * 10**18], None),
+    (False, 2e-19, 2, "uint64", [0, 10**19], "10000000000000000000"),
     (True, 30, 1, "float64", [0.000099999999], "Video timestamp"),
     (True, 625, 40, "float32", [0.06085, 0.0625], "Video timestamp"),
     (False, 625, 40, "float32", [0.06085, 0.0625], None),
     (True, 30, 2, "float32", [-1e-6, 0.033432335], "timestamp spacing"),
     (True, 179, 2, "float32", [5.981276e-12, 0.005486592], None),
+    (False, 1e-310, 1, "float32", [0.0], None),
     (False, 1e-16, 6, "int64", [4 * 10**16, 5 * 10**16], None),
     (False, 1.048576e-14, 96, "int64", [94 * 5**20, 95 * 5**20], None),
     (False, 1e-16, 2, "int64", [0, 10**16 + 1], "10000000000000001"),
 ])
 def test_timestamp_limits(
     tmp_path: Path, video: bool, fps: float, frames: int, dtype: str,
-    tail: list[float], error: str | None,
+    tail: list[float] | None, error: str | None,
 ) -> None:
     root = tmp_path / "run"
     features = import_module("lerobot.common.datasets.utils").DEFAULT_FEATURES
@@ -3950,6 +3958,11 @@ def test_timestamp_limits(
     schema = patch.dict(features["timestamp"], dtype=dtype)
     with schema, closing(open_recorder(False)) as rec:
         _record_frames(rec, frames)
+        if tail is None:
+            with pytest.raises(ValueError, match=error):
+                rec.save_streamed_replay_episode()
+            assert not list(root.rglob("*.parquet"))
+            return
         if dtype == "int64":
             rec.flush_replay_frames()
             step_s = round(1 / fps)
@@ -4008,15 +4021,3 @@ def test_video_matches_table(tmp_path: Path, existing: bool) -> None:
         (root / REAR_VIDEO).unlink(missing_ok=True)
         rec.consolidate()
     assert not list(root.rglob("*.png"))
-
-
-@pytest.mark.parametrize("dtype,fps,n", [("int64", 30, 1), ("float", 3e-4, 3)])
-def test_save_bad_time(tmp_path: Path, dtype: str, fps: float, n: int) -> None:
-    root = tmp_path / "run"
-    features = import_module("lerobot.common.datasets.utils").DEFAULT_FEATURES
-    schema = patch.dict(features["timestamp"], dtype=dtype)
-    with schema, closing(_recorder(root, resume=False, fps=fps)) as rec:
-        _record_frames(rec, n)
-        with pytest.raises(ValueError, match="timestamp"):
-            rec.save_streamed_replay_episode()
-        assert not list(root.rglob("*.parquet"))
