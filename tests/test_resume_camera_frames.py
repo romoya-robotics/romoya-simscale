@@ -9,6 +9,7 @@ import sys
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from fractions import Fraction
 from importlib import import_module
 from pathlib import Path
 from threading import Event, Lock
@@ -16,6 +17,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import av
+import numpy as np
 import pytest
 import torch
 from av.error import PermissionError as AVPermissionError
@@ -1449,8 +1451,11 @@ def test_camera_free_rate(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("video,fps,frames,reason", [
     (True, 0.0003, 4, r"row 3.*timestamp spacing"),
+    (True, np.float64(3 / 3073), 4, r"row 3.*timestamp spacing"),
     (False, 0.0003, 4, r"row 3.*timestamp spacing"),
+    (False, 1 / 3000.00008, 3, r"row 2.*Wrong timestamp"),
     (True, 16384 / 517753, 34, "drift"),
+    (True, 114688 / 969405, 232, "drift"),
 ])
 def test_unreadable_timing_stops_publication(
     tmp_path: Path, video: bool, fps: float, frames: int, reason: str,
@@ -1532,6 +1537,7 @@ def test_rebuild_matches_saved_rows_before_quarantine(
 
 @pytest.mark.parametrize("step_s,append_frames", [
     (1000.0002, 0), (1000.00005, 4), (1000.00004, 3),
+    (1030.001, 3),
 ])
 def test_legacy_clock_drift(
     tmp_path: Path, step_s: float, append_frames: int,
@@ -2037,32 +2043,71 @@ def test_saved_backups_need_one_scan(tmp_path: Path) -> None:
     assert not list(root.rglob("*.png"))
 
 
-def test_retry_after_one_camera_encoded(tmp_path: Path) -> None:
+@pytest.mark.parametrize("no_links", [False, True])
+@pytest.mark.parametrize("clash,index", [(False, 0), (True, 0), (False, 1)])
+@pytest.mark.parametrize("restart", [False, True])
+def test_retry_after_one_camera(
+    tmp_path: Path, clash: bool, index: int, restart: bool, no_links: bool,
+) -> None:
     root = tmp_path / "recording"
     front, rear = root / FRONT_VIDEO, root / REAR_VIDEO
+    if index:
+        name = f"episode_{index:06d}.mp4"
+        front, rear = front.with_name(name), rear.with_name(name)
+    foreign = tmp_path / "other.mp4"
+    _write_media(foreign, 2, "mp41")
+    expected = foreign.stat().st_ino, foreign.read_bytes()
 
-    def interrupted(index: int) -> None:
-        assert index == 0
-        _write_media(front, 2)
-        raise OSError("interrupted")
+    def interrupted(src: Path, path: Path, *_a: object, **_kw: object) -> None:
+        if REAR_KEY in src.parts and src.name == rear.stem:
+            if not clash:
+                raise OSError("interrupted")
+            foreign.rename(rear)
+        _write_media(path, 2)
 
     with closing(_recorder(root, resume=False)) as recorder:
+        if index:
+            _record_frames(recorder)
+            assert recorder.save_episode()
         _record_frames(recorder)
         assert recorder.save_episode()
+        recorder.wait_for_pending_saves()
+        original = _png_contents(root)
+        link_error = OSError(errno.ENOTSUP, "link")
+        unsupported = patch.object(Path, "hardlink_to", side_effect=link_error)
         with (
-            patch.object(recorder.dataset, "encode_episode_videos",
-                         interrupted),
-            pytest.raises(OSError, match="interrupted"),
+            unsupported if no_links else nullcontext(),
+            patch("simscale.utils.recorders.encode_video_frames", interrupted),
+            pytest.raises(FileExistsError) if clash
+            else pytest.raises(OSError, match="interrupted"),
         ):
             recorder.consolidate()
         images = _png_contents(root)
-        _write_media(rear, 2)
+        assert len(images) == 4 * (index + 1) and images == original
+        videos = (p for p in root.rglob("*.mp4") if p != rear)
+        published = {p: (p.stat().st_ino, p.read_bytes()) for p in videos}
+        assert len(published) == 2 * index + 1
+        if not clash:
+            foreign.rename(rear)
+        with pytest.raises(ValueError, match=r"publication.*rgb2"):
+            _recorder(root, resume=True).close()
+        assert _png_contents(root) == images
+        assert (rear.stat().st_ino, rear.read_bytes()) == expected
         with pytest.raises(ValueError, match=r"already exists.*rgb2"):
             recorder.consolidate()
         assert _png_contents(root) == images
+        assert (rear.stat().st_ino, rear.read_bytes()) == expected
         rear.rename(tmp_path / "unexpected.mp4")
-        recorder.consolidate()
+        if not restart:
+            recorder.consolidate()
+    if restart:
+        with closing(_recorder(root, resume=True)) as resumed:
+            resumed.consolidate()
+    _assert_camera_videos(front, rear, reused_front=True, episode=index)
     assert front.is_file() and rear.is_file()
+    for path, expected_video in published.items():
+        assert (path.stat().st_ino, path.read_bytes()) == expected_video
+    assert not list(root.rglob(".publishing-*"))
     assert not list(root.rglob("*.png"))
 
 
@@ -2270,6 +2315,7 @@ def _descriptor_matches(descriptor: int, target: Path) -> bool:
     "meta/tasks.jsonl", "meta", "videos", "videos/chunk-000", REAR_VIDEO,
     f"videos/chunk-000/{REAR_KEY}", "data", "data/chunk-000", ".", "..",
     FIRST_TABLE, "alter_stats", "alter_mp4",
+    "interrupt", "cleanup", "final", "removed", "encode", "published",
 ])
 def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     root = _saved_root(tmp_path, 2)
@@ -2279,28 +2325,74 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
         stats.write_text('{"x":[1]}')
     late = {"alter_stats": stats, "alter_mp4": root / FRONT_VIDEO}
     target = late.get(case, (root / case).resolve())
+    if case == "interrupt":
+        target = root / FIRST_TABLE
+    if case in ("cleanup", "final", "removed"):
+        target = stats.parent
+    if case in ("encode", "published"):
+        target = (root / REAR_IMAGES).parent
+    marker = root / "meta/.pending-flush"
+    warning = "Verify.*interrupted flush.*" + re.escape(str(marker))
     last = "episode_000000.mp4" if replay else "episode_000001.mp4"
     last_video = (root / REAR_VIDEO).with_name(last)
     sync = os.fsync
+    stats_done = metadata_synced = False
 
     def fail(fd: int) -> None:
-        if case not in late and _descriptor_matches(fd, target):
+        nonlocal stats_done, metadata_synced
+        armed = case not in ("final", "published") or metadata_synced
+        if case == "cleanup":
+            armed = last_video.is_file()
+        if case == "removed":
+            armed = not marker.exists()
+        if armed and case not in late and _descriptor_matches(fd, target):
+            if case == "interrupt":
+                assert marker.is_file()
+                raise KeyboardInterrupt(str(target))
+            if case == "encode":
+                assert (target / ".publishing-0").is_dir()
+                assert not (root / REAR_VIDEO).exists()
+            if case == "published":
+                assert not (target / ".publishing-0").exists()
             raise OSError(5, "Input/output error")
         sync(fd)
-        if case == "alter_stats" and _descriptor_matches(fd, stats.parent):
+        metadata_synced |= _descriptor_matches(fd, root / "meta/tasks.jsonl")
+        stats_done |= case == "alter_stats" and _descriptor_matches(fd, stats)
+        if stats_done and _descriptor_matches(fd, stats.parent):
             stats.write_text("{}")
         if case == "alter_mp4" and _descriptor_matches(fd, last_video):
             target.write_bytes(b"corrupt")
 
     error = ValueError if case in late else OSError
     reason = "video changed" if case == "alter_mp4" else re.escape(str(target))
+    if case == "interrupt":
+        error = KeyboardInterrupt
+    if case == "alter_stats":
+        reason = "changed after validation.*stats[.]json"
     recorder = closing(_recorder(root, resume=True))
     failure = pytest.raises(error, match=reason)
-    with recorder as rec, patch("os.fsync", fail), failure:
+
+    def cleanup(rec: Recorder) -> None:
         if replay:
             rec.encode_replay_episode_and_cleanup(0)
         else:
             rec.consolidate(run_compute_stats=True)
+
+    with recorder as rec:
+        with patch("os.fsync", fail), failure:
+            cleanup(rec)
+        if case not in late:
+            with pytest.raises(ValueError, match=warning):
+                rec.encode_replay_episode_and_cleanup(0)
+            with pytest.raises(ValueError, match=warning):
+                rec.consolidate()
+            with pytest.raises(ValueError, match=warning):
+                _recorder(root, resume=True).close()
+            assert _png_contents(root) == original
+            marker.rename(tmp_path / "saved-marker")
+            with pytest.raises(ValueError, match=warning):
+                _record_frames(rec)
+                rec.save_streamed_replay_episode()
     assert _png_contents(root) == original
     if case == "alter_mp4":
         with closing(_recorder(root, resume=True)) as resumed:
@@ -2319,6 +2411,12 @@ def test_missing_table_stops_replay_before_encoding(root: Path) -> None:
     assert len(original) == 4
 
     with closing(_recorder(root, resume=True)) as recorder:
+        error = OSError(errno.EIO, "read failed")
+        read = patch("pyarrow.parquet.ParquetFile", side_effect=error)
+        with read, pytest.raises(OSError, match=re.escape(str(table))) as exc:
+            recorder.encode_replay_episode_and_cleanup(0)
+        assert exc.value.errno == errno.EIO
+        assert _png_contents(root) == original
         table.unlink()
         missing = re.escape(f"Missing dataset media: {table}")
         with (
@@ -2542,6 +2640,8 @@ def test_missing_declared_table_column_keeps_sources(
         ((-99, 0, -99), "none", "none", None),
         ((-83,) * 3, "rounded", "rounded", None),
         ((83,) * 3, "rounded", "rounded", None),
+        ((84,) * 3, "missing", "rounded", "Video timestamp mismatch"),
+        ((84,) * 3, "missing", "missing", "Video timestamp mismatch"),
         ((84,) * 3, "rounded", "none", r"Video timestamp mismatch .*\.rgb1"),
         ((84,) * 3, "none", "rounded", r"Video timestamp mismatch .*\.rgb2"),
     ],
@@ -2549,6 +2649,7 @@ def test_missing_declared_table_column_keeps_sources(
         "gap", "shift", "absolute", "table-late-limit", "table-early-limit",
         "table-early-front", "table-early-rear", "table-early-both",
         "valid", "table-early-rounded", "table-late-rounded",
+        "existing-rear", "staged-front",
         "table-late-front", "table-late-rear",
     ],
 )
@@ -2573,6 +2674,27 @@ def test_replay_cleanup_requires_valid_timing(
                 time_s + offset_us / 1_000_000
                 for time_s, offset_us in zip(times_s, offsets_us, strict=True)
             ]
+        if front == "missing":
+            def fake(_: Path, out: Path, *_a: object, **_k: object) -> None:
+                _write_media(out, frames, "rounded")
+
+            path = root / REAR_VIDEO
+            if rear == "rounded":
+                _write_media(path, frames, rear)
+                check = recorder.check_camera_video
+                pts, t_s = check(recorder.dataset, path, REAR_KEY, frames)
+                assert isinstance(t_s, Fraction) and t_s == Fraction(1, 20000)
+                assert pts.tolist() == [0, 667, 1333]
+            target = "simscale.utils.recorders.encode_video_frames"
+            guard = patch(target, fake) if rear == "missing" else nullcontext()
+            with guard, pytest.raises(ValueError, match=error):
+                recorder.consolidate()
+            assert not (root / FRONT_VIDEO).exists()
+            assert _png_contents(root) == original
+            path.unlink(missing_ok=True)
+            recorder.consolidate()
+            assert not list(root.rglob("*.png"))
+            return
         _write_media(root / FRONT_VIDEO, frames, front)
         _write_media(root / REAR_VIDEO, frames, rear)
         outcome = (
@@ -2891,11 +3013,12 @@ def test_wrong_table_type_names_column(tmp_path: Path) -> None:
 
 
 def _assert_camera_videos(
-    front: Path, rear: Path, *, reused_front: bool = False
+    front: Path, rear: Path, *, reused_front: bool = False, episode: int = 0,
 ) -> None:
     timestamp_tolerance_s = 100e-6
     front_levels = (0, 0) if reused_front else (10, 20)
-    for path, levels in ((front, front_levels), (rear, (245, 235))):
+    rear_levels = (245 - 16 * episode, 235 - 16 * episode)
+    for path, levels in ((front, front_levels), (rear, rear_levels)):
         with av.open(str(path)) as video:
             assert video.metadata["major_brand"] in {"isom", "mp41", "mp42"}
             assert not video.streams.audio
@@ -3775,3 +3898,127 @@ def test_camera_policy(tmp_path: Path, dtype: str, names: object) -> None:
     policy = tools.dataset_to_policy_features(info["features"])
     assert policy[REAR_KEY].shape == (3, 12, 16)
     assert camera["names"] == names
+
+
+@pytest.mark.parametrize("mode", ["inline", "replay", "batch"])
+@pytest.mark.parametrize("bad_fps", [False, True])
+def test_failed_encoder(tmp_path: Path, mode: str, bad_fps: bool) -> None:
+    root = tmp_path / "run"
+
+    def fail(_src: Path, path: Path, *_a: object, **_kw: object) -> None:
+        _write_media(path, 2, "fps" if bad_fps else "none")
+        if not bad_fps:
+            raise OSError("encoder failed")
+
+    error = RuntimeError if bad_fps else OSError
+    match = "episode-0.*60/1 fps, expected 30" if bad_fps else "encoder failed"
+    encode = patch("simscale.utils.recorders.encode_video_frames", fail)
+    rec = _recorder(root, resume=False)
+    with encode, pytest.raises(error, match=match), closing(rec):
+        _record_frames(rec)
+        if mode == "replay":
+            assert rec.save_streamed_replay_episode()
+        else:
+            assert rec.save_episode(encode_videos=mode == "inline")
+            if mode == "batch":
+                rec.consolidate()
+    assert len(_png_contents(root)) == 4
+    assert not (root / FRONT_VIDEO).exists()
+    assert not list(root.rglob(".encoding-*"))
+    note = next(root.rglob(".publishing-0")) / "note"
+    note.touch()
+    with closing(_recorder(root, resume=True)) as retry:
+        with pytest.raises(ValueError, match="publication marker"):
+            retry.consolidate()
+        assert not (root / FRONT_VIDEO).exists()
+        note.rename(tmp_path / "saved")
+        retry.consolidate()
+    _assert_camera_videos(root / FRONT_VIDEO, root / REAR_VIDEO)
+    assert not list(root.rglob("*.png"))
+
+
+@pytest.mark.parametrize("extra", ["duplicate", "unknown", "unused", "used"])
+def test_declared_tasks(root: Path, extra: str) -> None:
+    original = _png_contents(root)
+    episodes = root / "meta/episodes.jsonl"
+    row = json.loads(episodes.read_text())
+    row["tasks"].append(row["tasks"][0] if extra == "duplicate" else "other")
+    episodes.write_text(json.dumps(row) + "\n")
+    if extra in ("unused", "used"):
+        info = root / "meta/info.json"
+        data = json.loads(info.read_text())
+        info.write_text(json.dumps(data | {"total_tasks": 2}))
+        with (root / "meta/tasks.jsonl").open("a") as stream:
+            stream.write('{"task_index":1,"task":"other"}\n')
+    if extra == "used":
+        with _edit_episode_table(root) as columns:
+            columns["task_index"][1] = 1
+        with closing(_recorder(root, resume=True)) as rec:
+            rec.consolidate()
+        assert not list(root.rglob("*.png"))
+    else:
+        _assert_index_rejected(root, r"task.*episode 0.*meta/episodes[.]jsonl")
+        assert _png_contents(root) == original
+
+
+@pytest.mark.parametrize("video,fps,frames,dtype,tail,error", [
+    (False, 1 / 2048.000244140625, 4, "float64", None,
+     r"row 3: 2048[.]00048828125.*expected 2048[.]000244140625.*LeRobot"),
+    (True, 30, 1, "int64", None, "timestamp"),
+    (True, 3e-4, 3, "float", None, "timestamp"),
+    (False, 1 / 49, 2, "uint64", [0, 49], None),
+    (False, 2e-19, 3, "uint64", None, "10000000000000000000"),
+    (False, 2e-19, 2, "uint64", [0, 5 * 10**18], None),
+    (False, 2e-19, 2, "uint64", [0, 10**19], "10000000000000000000"),
+    (True, 30, 1, "float64", [0.000099999999], "Video timestamp"),
+    (True, 625, 40, "float32", [0.06085, 0.0625], "Video timestamp"),
+    (False, 625, 40, "float32", [0.06085, 0.0625], None),
+    (True, 30, 2, "float32", [-1e-6, 0.033432335], "timestamp spacing"),
+    (True, 179, 2, "float32", [5.981276e-12, 0.005486592], None),
+    (False, 1e-310, 1, "float32", [0.0], None),
+    (False, 1e-16, 6, "int64", [4 * 10**16, 5 * 10**16], None),
+    (False, 1.048576e-14, 96, "int64", [94 * 5**20, 95 * 5**20], None),
+    (False, 1e-16, 2, "int64", [0, 10**16 + 1], "10000000000000001"),
+])
+def test_timestamp_limits(
+    tmp_path: Path, video: bool, fps: float, frames: int, dtype: str,
+    tail: list[float] | None, error: str | None,
+) -> None:
+    root = tmp_path / "run"
+    features = import_module("lerobot.common.datasets.utils").DEFAULT_FEATURES
+
+    def open_recorder(resume: bool) -> Recorder:
+        if video:
+            return _recorder(root, resume=resume, fps=fps)
+        return Recorder("local/run", str(root), fps=fps, use_videos=False,
+                        robot_spec=Mock(camera_names=[]), resume=resume)
+
+    schema = patch.dict(features["timestamp"], dtype=dtype)
+    with schema, closing(open_recorder(False)) as rec:
+        _record_frames(rec, frames)
+        if tail is None:
+            with pytest.raises(ValueError, match=error):
+                rec.save_streamed_replay_episode()
+            assert not list(root.rglob("*.parquet"))
+            return
+        if dtype == "int64":
+            rec.flush_replay_frames()
+            step_s = round(1 / fps)
+            buffer = vars(rec.dataset)["episode_buffer"]
+            buffer["timestamp"] = [i * step_s for i in range(frames)]
+            assert rec.save_streamed_replay_episode()
+        else:
+            assert rec.save_episode()
+    with _edit_episode_table(root) as columns:
+        columns["timestamp"][-2:] = tail
+    if error:
+        images = _png_contents(root) if video else {}
+        with pytest.raises(ValueError, match=error) as caught:
+            open_recorder(True).close()
+        assert str(root / FIRST_TABLE) in str(caught.value)
+        if video:
+            assert len(images) == frames * 2 and _png_contents(root) == images
+    else:
+        with closing(open_recorder(True)) as rec:
+            rec.consolidate()
+        assert not list(root.rglob("*.png"))
