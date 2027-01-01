@@ -888,28 +888,25 @@ class _ReplayMediaWatch:
             self._mounts = select.poll()
             self._mounts.register(mounts, select.POLLPRI)
             if not _local_replay_mount(mounts, self.root_state.st_dev):
-                self.close()
                 return
             self._mask = (
                 flags.ONLYDIR | flags.DONT_FOLLOW | flags.ATTRIB | flags.DELETE | flags.DELETE_SELF
                 | flags.MOVE_SELF | flags.MOVED_FROM | flags.MOVED_TO
             )
-            self.events = INotify(nonblocking=True)
-            self._resources.callback(self.events.close)
+            events = INotify(nonblocking=True)
+            self._resources.callback(events.close)
             self._video_mask = flags.DONT_FOLLOW | flags.MODIFY | flags.CLOSE_WRITE | flags.ATTRIB
-            self._folders[root] = self.events.add_watch(root, self._mask)
+            self._folders[root] = events.add_watch(root, self._mask)
+            self.events = events
         except (ImportError, OSError):
-            self.close()
-        except BaseException:
-            self.close()
-            raise
+            return
+        finally:
+            if self.events is None:
+                self._resources.close()
 
-    def watch(self, path: Path, device: int, *, video: bool) -> None:
-        if self.events is None:
-            return
+    def watch(self, path: Path, device: int, *, video: bool) -> bool:
         if device != self.root_state.st_dev:
-            self.close()
-            return
+            return False
         folder = self.root
         try:
             for part in path.relative_to(self.root).parts:
@@ -920,11 +917,11 @@ class _ReplayMediaWatch:
                         self.events.add_watch(path, self._video_mask)
                 elif folder not in self._folders:
                     self._folders[folder] = self.events.add_watch(folder, self._mask)
-                    if folder.stat().st_dev != self.root_state.st_dev:
-                        self.close()
-                        return
+                    if folder.stat().st_dev != device:
+                        return False
         except OSError:
-            self.close()
+            return False
+        return True
 
     def changed(self) -> bool:
         if self.events is None:
@@ -2755,13 +2752,7 @@ class LeRobotRecorderManager:
             elif watch.events is not None:
                 watch.prefix = missing[0][0] if missing else meta.total_episodes
             self._check_write_target(self.root / meta.get_data_file_path(meta.total_episodes))
-            for index, key, video in missing:
-                try:
-                    self._check_camera_sequence(index, key, meta.episodes[index]["length"], sync=True)
-                except OSError as exc:
-                    if exc.errno is not None or exc.filename is not None:
-                        raise
-                    raise ValueError(f"Cannot rebuild missing camera video {video}: {exc}") from exc
+            self._check_pending_replay_sources(missing)
             if watch.events is not None:
                 self._replay_watch = watch
         except BaseException:
@@ -2795,13 +2786,24 @@ class LeRobotRecorderManager:
                         raise ValueError(f"Missing dataset media: {path}") from exc
                     if not stat.S_ISREG(saved.st_mode):
                         raise ValueError(f"Dataset media is not a regular file: {path}")
-                    if watch is not None:
-                        watch.watch(path, saved.st_dev, video=key is not None)
+                    if watch is not None and not watch.watch(path, saved.st_dev, video=key is not None):
+                        watch.close()
+                        watch = None
                     _register_media(identities, path, saved)
                     if key is not None and path not in current and self._synced_videos.get(path) != _file_state(saved):
                         _sync_media(path, self.root.resolve(), synced)
                         self._synced_videos[path] = _file_state(saved)
         return missing
+
+    def _check_pending_replay_sources(self, missing: list[tuple[int, str, Path]]) -> None:
+        meta = self.dataset.meta
+        for index, key, video in missing:
+            try:
+                self._check_camera_sequence(index, key, meta.episodes[index]["length"], sync=True)
+            except OSError as exc:
+                if exc.errno is not None or exc.filename is not None:
+                    raise
+                raise ValueError(f"Cannot rebuild missing camera video {video}: {exc}") from exc
 
     def _check_encoding_sources(self, episode_index: int, first: int) -> None:
         meta = self.dataset.meta
@@ -2839,14 +2841,16 @@ class LeRobotRecorderManager:
         self._raise_if_save_failed()
         self.wait_for_pending_replay_encodes()
         if self._first_resumed_episode:
-            self._encode_replay_episodes(range(self._first_resumed_episode))
+            self._encode_replay_episodes(range(self._first_resumed_episode), resume=True)
+            print("[LeRobotRecorder] Batch cleanup complete")
 
     def encode_replay_episode_and_cleanup(self, episode_index: int) -> None:
         if not 0 <= episode_index < self.dataset.meta.total_episodes:
             raise ValueError(f"Unknown replay episode: {episode_index}")
         self._encode_replay_episodes(range(episode_index, episode_index + 1))
+        print(f"[LeRobotRecorder] Verified replay episode {episode_index}")
 
-    def _encode_replay_episodes(self, episodes: range) -> None:
+    def _encode_replay_episodes(self, episodes: range, *, resume: bool = False) -> None:
         self._require_unlinked_path(self._flush_marker)
         with self._metadata_write_lock:
             check_lerobot_flush(self.root, failed=self.dataset.flush_failed)
@@ -2859,14 +2863,10 @@ class LeRobotRecorderManager:
             media.update(files)
             image_dirs.update(sources)
             first += meta.episodes[index]["length"]
-            if len(episodes) > 1:
+            if resume:
                 print(f"[LeRobotRecorder] Verified replay episode {index} media. Batch cleanup pending.")
         self._cleanup_verified_images(media, image_dirs, replay=True)
         self._last_replay_media = digests
-        if len(episodes) == 1:
-            print(f"[LeRobotRecorder] Verified replay episode {episodes.start}")
-        else:
-            print(f"[LeRobotRecorder] Batch cleanup complete for {len(episodes)} episodes")
 
     def _verify_replay_episode(
         self, episode_index: int, first: int,
@@ -3417,9 +3417,14 @@ class LeRobotRecorderManager:
         if self._replay_encode_executor is not None:
             self._replay_encode_executor.shutdown(wait=True)
             self._replay_encode_executor = None
-        if self._replay_watch is not None:
-            self._replay_watch.close()
-            self._replay_watch = None
+        watch, self._replay_watch = self._replay_watch, None
+        try:
+            if watch is not None:
+                watch.close()
+        finally:
+            self._release_frames()
+
+    def _release_frames(self) -> None:
         try:
             if getattr(self.dataset, "image_writer", None) is not None:
                 self.dataset.stop_image_writer()

@@ -21,6 +21,7 @@ from pathlib import Path
 from shutil import copytree
 from struct import pack
 from threading import Event, Lock
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import DEFAULT, Mock, patch
 
@@ -5832,11 +5833,12 @@ def test_save_during_consolidation(root: Path) -> None:
         resumed.consolidate()
 
 
-@pytest.mark.parametrize("damaged", [False, True])
+@pytest.mark.parametrize("count,damaged", [(1, False), (3, False), (3, True)])
 def test_finish_resumed_replay_together(
-    tmp_path: Path, damaged: bool, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, count: int, damaged: bool,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    root = _saved_root(tmp_path, 3)
+    root = _saved_root(tmp_path, count)
     original = _png_contents(root)
     history = root / "meta/episodes.jsonl"
     tables = sorted(root.rglob("*.parquet"))
@@ -5860,38 +5862,55 @@ def test_finish_resumed_replay_together(
             rec.finish_replay_resume()
         output = capsys.readouterr().out
         assert "Batch cleanup complete" in output
-        for index in range(3):
+        for index in range(count):
             assert f"Verified replay episode {index}" in output
         assert not list(root.rglob("*.png"))
         assert flushes.count(history) == 1
         assert all(path in flushes for path in tables)
-        assert len(list(root.rglob("*.mp4"))) == 6
+        assert len(list(root.rglob("*.mp4"))) == 2 * count
         _record_frames(rec)
         assert rec.save_streamed_replay_episode()
         rec.wait_for_pending_replay_encodes()
         assert not list(root.rglob("*.png"))
         rec.consolidate()
     videos = list(root.rglob("*.mp4"))
-    assert len(videos) == 8
+    assert len(videos) == 2 * (count + 1)
     for path in videos:
         with av.open(str(path)) as video:
             assert len(list(video.decode(video=0))) == 2
 
 
+def test_restart_batch_cleanup(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path, 3)
+    unlink = Path.unlink
+
+    def interrupt(path: Path, missing_ok: bool = False) -> None:
+        if path.suffix == ".png" and len(list(root.rglob("*.png"))) == 7:
+            raise PermissionError("interrupted cleanup")
+        unlink(path, missing_ok=missing_ok)
+
+    with closing(_recorder(root, resume=True)) as rec, patch.object(
+        Path, "unlink", interrupt,
+    ), pytest.raises(PermissionError, match="interrupted cleanup"):
+        rec.finish_replay_resume()
+    videos = {p: p.read_bytes() for p in root.rglob("*.mp4")}
+    assert len(videos) == 6
+    with closing(_recorder(root, resume=True)) as rec:
+        rec.finish_replay_resume()
+    _assert_files_preserved(videos)
+    assert not list(root.rglob("*.png"))
+
+
 @contextmanager
-def _replay_watches(
-    root: Path, *watchers: Mock, fs: str = "ext4",
-) -> Generator[Mock]:
+def _watches(root: Path, *watchers: Mock, fs: str = "ext4") -> Generator[Mock]:
     device = root.stat().st_dev
     number = f"{os.major(device)}:{os.minor(device)}"
-    if fs == "other":
+    if fs == "dev":
         number, fs = "0:0", "ext4"
-    mounts = f"34 1 {number} / /data rw - {fs} /dev/disk rw\n"
+    data = f"34 1 {number} / /data rw - {fs} /dev/disk rw\n".encode()
 
     def read(path: object, *_args: object, **_kwargs: object) -> object:
-        if path == "/proc/self/mountinfo":
-            return io.BytesIO(mounts.encode())
-        return DEFAULT
+        return io.BytesIO(data) if path == "/proc/self/mountinfo" else DEFAULT
 
     for watcher in watchers:
         watcher.read.return_value = []
@@ -5915,34 +5934,29 @@ def _save_for_cleanup(rec: Recorder) -> None:
     "exhausted", "read",
 ])
 def test_replay_reuses_only_watched_media(root: Path, event: str) -> None:
-    watchers = [Mock(), Mock()] if event == "unavailable" else [Mock()]
     full = OSError(errno.ENOSPC, "full")
+    watchers = [Mock()]
     if event == "unavailable":
-        for watcher in watchers:
-            watcher.add_watch.side_effect = full
+        watchers = [Mock(add_watch=Mock(side_effect=full)) for _ in range(2)]
     if event == "table":
         def descriptor(path: Path, _mask: int) -> int:
             return path.stat().st_ino
 
         watchers[0].add_watch.side_effect = descriptor
-    with (
-        _replay_watches(root, *watchers) as monitor,
-        closing(_recorder(root, resume=True)) as rec,
-    ):
+    rec = _recorder(root, resume=True)
+    with _watches(root, *watchers) as monitor, closing(rec):
         if event == "queued":
             _record_frames(rec)
             assert rec.save_episode()
         rec.finish_replay_resume()
         if event in ("quiet", "queued"):
             flags = import_module("inotify_simple").flags
-            required = (
+            mask = (
                 flags.DELETE | flags.DELETE_SELF | flags.ATTRIB
                 | flags.MOVED_FROM | flags.MOVED_TO | flags.MOVE_SELF
             )
-            folders = {
-                call.args[0] for call in watchers[0].add_watch.call_args_list
-                if call.args[1] & required == required
-            }
+            calls = watchers[0].add_watch.call_args_list
+            folders = {c.args[0] for c in calls if c.args[1] & mask == mask}
             assert {root, (root / FRONT_VIDEO).parent} <= folders
             assert monitor.register.call_args.args[1] & select.POLLPRI
             if event == "queued":
@@ -5950,7 +5964,6 @@ def test_replay_reuses_only_watched_media(root: Path, event: str) -> None:
                 assert _png_contents(root)
             assert _next_cleanup_reused_video(root, rec)
             second = (root / FRONT_VIDEO).with_name("episode_000001.mp4")
-            calls = watchers[0].add_watch.call_args_list
             assert {root / FRONT_VIDEO, second} <= {c.args[0] for c in calls}
         else:
             _save_for_cleanup(rec)
@@ -5962,8 +5975,8 @@ def test_replay_reuses_only_watched_media(root: Path, event: str) -> None:
             elif event == "table":
                 table = root / FIRST_TABLE
                 table.unlink()
-                change = Mock(wd=table.parent.stat().st_ino)
-                change.name = table.name
+                wd = table.parent.stat().st_ino
+                change = SimpleNamespace(wd=wd, name=table.name)
                 watchers[0].read.return_value = [change]
                 reason = "Missing dataset media"
             else:
@@ -5976,9 +5989,7 @@ def test_replay_reuses_only_watched_media(root: Path, event: str) -> None:
             elif event == "mount":
                 monitor.poll.return_value = [(1, select.POLLPRI)]
             elif event == "changed":
-                change = Mock()
-                change.name = ""
-                watchers[0].read.return_value = [change]
+                watchers[0].read.return_value = [SimpleNamespace(name="")]
             original = _png_contents(root)
             with pytest.raises(ValueError, match=reason):
                 rec.encode_replay_episode_and_cleanup(1)
@@ -6007,10 +6018,8 @@ def test_replay_watch_recovery(root: Path, missing_folder: bool) -> None:
         return 1
 
     failed.add_watch.side_effect = add_watch
-    with (
-        _replay_watches(root, failed, ready),
-        closing(_recorder(root, resume=True)) as rec,
-    ):
+    rec = _recorder(root, resume=True)
+    with _watches(root, failed, ready), closing(rec):
         if missing_folder:
             rec.encode_replay_episode_and_cleanup(0)
         else:
@@ -6025,15 +6034,30 @@ def test_replay_watch_recovery(root: Path, missing_folder: bool) -> None:
     ready.close.assert_called_once()
 
 
-@pytest.mark.parametrize("fs,expected", [
-    ("ext4", True), ("tmpfs", True), ("nfs", False), ("other", False),
-])
-def test_replay_mount(root: Path, fs: str, expected: bool) -> None:
-    with (
-        closing(_recorder(root, resume=True)) as rec,
-        _replay_watches(root, Mock(), Mock(), fs=fs),
-    ):
-        rec.finish_replay_resume()
+@pytest.mark.parametrize("fs", ["ext4", "tmpfs", "nfs", "dev", "mixed", "io"])
+def test_replay_mount(root: Path, fs: str) -> None:
+    mixed = fs in {"mixed", "io"}
+    original = Path.stat
+
+    def device(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        saved = original(path, follow_symlinks=follow_symlinks)
+        if mixed and path == (root / FRONT_VIDEO).parent:
+            dev = saved.st_dev + 1
+            return os.stat_result((*saved[:2], dev, *saved[3:]))
+        return saved
+
+    watcher = Mock()
+    mount = "ext4" if mixed else fs
+    rec = _recorder(root, resume=True)
+    with closing(rec), _watches(root, watcher, Mock(), fs=mount):
+        with patch.object(Path, "stat", device):
+            if fs == "io":
+                watcher.close.side_effect = OSError("watch close failed")
+                with pytest.raises(OSError, match="watch close failed"):
+                    rec.finish_replay_resume()
+                return
+            rec.finish_replay_resume()
+        expected = fs in {"ext4", "tmpfs"}
         assert _next_cleanup_reused_video(root, rec) == expected
 
 
@@ -6059,10 +6083,9 @@ def test_native_replay_media_checks(root: Path, backup: bool) -> None:
                 raise
         return run
 
+    local_mount = "simscale.utils.recorders._local_replay_mount"
     with (
-        patch(
-            "simscale.utils.recorders._local_replay_mount", return_value=True,
-        ),
+        patch(local_mount, return_value=True),
         patch.object(create, "add_watch", observe(create.add_watch)),
         patch.object(native, "INotify", side_effect=observe(create)) as init,
         patch("select.poll", return_value=Mock(poll=Mock(return_value=[]))),
@@ -6092,33 +6115,11 @@ def test_native_replay_media_checks(root: Path, backup: bool) -> None:
         assert _png_contents(root) == original
 
 
-def test_replay_checks_media_on_another_device(root: Path) -> None:
-    folder = (root / FRONT_VIDEO).parent
-    original = Path.stat
-
-    def device(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
-        saved = original(path, follow_symlinks=follow_symlinks)
-        if path != folder:
-            return saved
-        fields = list(saved)
-        fields[2] += 1
-        return os.stat_result(fields)
-
-    with (
-        closing(_recorder(root, resume=True)) as rec,
-        _replay_watches(root, Mock(), Mock()),
-    ):
-        with patch.object(Path, "stat", device):
-            rec.finish_replay_resume()
-        assert not _next_cleanup_reused_video(root, rec)
-
-
 def test_replay_watch_reports_invalid_api(root: Path) -> None:
-    watcher = Mock()
-    watcher.add_watch.side_effect = AttributeError("bad API")
+    watcher = Mock(add_watch=Mock(side_effect=AttributeError("bad API")))
     with (
         closing(_recorder(root, resume=True)) as rec,
-        _replay_watches(root, watcher) as monitor,
+        _watches(root, watcher) as monitor,
         pytest.raises(AttributeError, match="bad API"),
     ):
         rec.finish_replay_resume()
@@ -6144,3 +6145,16 @@ def test_resume_reports_pending_failure(root: Path, encode: bool) -> None:
     with failure if encode else nullcontext():
         rec.close()
     _assert_files_preserved(original)
+
+
+def test_replay_watch_close_failure(root: Path) -> None:
+    watcher = Mock(close=Mock(side_effect=OSError("watch close failed")))
+    rec = _recorder(root, resume=True)
+    with _watches(root, watcher), closing(rec):
+        rec.finish_replay_resume()
+        rec.enable_disk_buffering()
+        _record_frames(rec)
+        with pytest.raises(OSError, match="watch close failed"):
+            rec.close()
+        assert rec.dataset.image_writer is None
+        assert not list(root.parent.glob("lerobot_frames_*"))
