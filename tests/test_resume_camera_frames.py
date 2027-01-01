@@ -2366,12 +2366,20 @@ def test_replay_submit_interrupted(
     assert not list(root.rglob("*.mp4"))
 
 
-def test_replay_table_write_failed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_replay_table_write_failed(tmp_path: Path, ordinary: bool) -> None:
     root = tmp_path / "run"
     rec = _recorder(root, resume=False)
     _record_frames(rec)
     error = OSError(errno.ENOSPC, "disk full", str(root / FIRST_TABLE))
     fault = patch.object(rec.dataset, "_save_episode_table", side_effect=error)
+    if ordinary:
+        with fault, closing(rec):
+            assert rec.save_episode()
+            for error_type in (OSError, RuntimeError):
+                with pytest.raises(error_type, match="disk full"):
+                    rec.flush_replay_frames()
+        return
     with fault, pytest.raises(OSError, match="disk full"):
         rec.save_streamed_replay_episode()
     for op in (
@@ -2418,14 +2426,8 @@ def test_interrupted_replay_manifest(tmp_path: Path, published: bool) -> None:
 def test_incomplete_replay_metadata_blocks_cleanup(tmp_path: Path) -> None:
     root = tmp_path / "run"
     rec = _recorder(root, resume=False)
-    release = Event()
-    encode = rec.encode_replay_episode_and_cleanup
     module = import_module("lerobot.common.datasets.lerobot_dataset")
     write = module.write_json
-
-    def delay(index: int) -> None:
-        assert release.wait(20)
-        encode(index)
 
     def interrupt(data: dict[str, object], path: Path) -> None:
         write(data, path)
@@ -2433,20 +2435,12 @@ def test_incomplete_replay_metadata_blocks_cleanup(tmp_path: Path) -> None:
             release.set()
             raise OSError(errno.EIO, "interrupted", str(path))
 
-    with patch.object(rec, "encode_replay_episode_and_cleanup", delay):
-        try:
-            _record_frames(rec)
-            assert rec.save_streamed_replay_episode(2)
-            _record_frames(rec)
-            with (
-                patch.object(module, "write_json", interrupt),
-                pytest.raises(OSError, match="interrupted") as caught,
-            ):
-                rec.save_streamed_replay_episode(2)
-        finally:
-            release.set()
-        with pytest.raises(ValueError, match=r"episodes\.jsonl"):
-            rec.close()
+    with _hold_encode(rec, 2, fail=False) as release:
+        fault = patch.object(module, "write_json", interrupt)
+        with fault, pytest.raises(OSError, match="interrupted") as caught:
+            rec.save_streamed_replay_episode(2)
+    with pytest.raises(ValueError, match=r"episodes\.jsonl"):
+        rec.close()
     assert any("episodes.jsonl" in note for note in caught.value.__notes__)
     assert rec.episode_count == 1
     assert len(_png_contents(root)) == 8
@@ -2465,10 +2459,9 @@ def test_status_error(tmp_path: Path, error: type[BaseException]) -> None:
     status = patch("simscale.utils.recorders.print", interrupt, create=True)
     with status, pytest.raises(error):
         rec.save_streamed_replay_episode()
-    with pytest.raises(error):
-        rec.save_streamed_replay_episode()
-    with pytest.raises(error):
-        rec.close()
+    for op in (rec.save_streamed_replay_episode, rec.close):
+        with pytest.raises(error):
+            op()
     assert not list(root.rglob("*.png"))
     for video_path in (FRONT_VIDEO, REAR_VIDEO):
         with av.open(str(root / video_path)) as video:
@@ -2476,14 +2469,17 @@ def test_status_error(tmp_path: Path, error: type[BaseException]) -> None:
 
 
 @contextmanager
-def _pending_failure(rec: Recorder, limit: int) -> Generator[Event]:
+def _hold_encode(rec: Recorder, limit: int, *, fail: bool) -> Generator[Event]:
     release = Event()
+    encode = rec.encode_replay_episode_and_cleanup
 
-    def fail(index: int) -> None:
+    def delay(index: int) -> None:
         assert release.wait(20)
-        raise OSError(f"camera-{index}")
+        if fail:
+            raise OSError(f"camera-{index}")
+        encode(index)
 
-    with patch.object(rec, "encode_replay_episode_and_cleanup", fail):
+    with patch.object(rec, "encode_replay_episode_and_cleanup", delay):
         try:
             _record_frames(rec)
             assert rec.save_streamed_replay_episode(limit)
@@ -2497,7 +2493,7 @@ def _pending_failure(rec: Recorder, limit: int) -> Generator[Event]:
 def test_replay_failure_during_wait(tmp_path: Path, interrupt: bool) -> None:
     root = tmp_path / "run"
     rec = _recorder(root, resume=False)
-    with _pending_failure(rec, 1) as release:
+    with _hold_encode(rec, 1, fail=True) as release:
         wait = rec.wait_for_pending_replay_encodes
 
         def unblock() -> None:
@@ -2510,8 +2506,7 @@ def test_replay_failure_during_wait(tmp_path: Path, interrupt: bool) -> None:
             if interrupt:
                 with pytest.raises(KeyboardInterrupt) as caught:
                     rec.close()
-                notes = getattr(caught.value, "__notes__", [])
-                assert any("camera-0" in note for note in notes)
+                assert any("camera-0" in n for n in caught.value.__notes__)
             else:
                 with pytest.raises(OSError, match="camera-0"):
                     rec.save_episode()
@@ -2525,7 +2520,7 @@ def test_replay_failure_during_wait(tmp_path: Path, interrupt: bool) -> None:
 def test_replay_dual_failure(tmp_path: Path, early: bool) -> None:
     root = tmp_path / "run"
     rec = _recorder(root, resume=False)
-    with _pending_failure(rec, 2) as release:
+    with _hold_encode(rec, 2, fail=True) as release:
         pool = vars(rec)["_replay_encode_executor"]
         job = vars(rec)["_pending_replay_encodes"][0]
         exception = job.exception
@@ -2583,11 +2578,11 @@ def test_queued_replay_keeps_first_error(tmp_path: Path, stage: str) -> None:
     worker = patch.object(rec, "encode_replay_episode_and_cleanup", wraps=fail)
     with worker as enc:
         try:
-            for _ in range(2):
+            for _ in range(3):
                 _record_frames(rec)
-                assert rec.save_streamed_replay_episode(2)
+                assert rec.save_streamed_replay_episode(3)
                 assert started.wait(20)
-            assert len(_png_contents(root)) == 8
+            assert len(_png_contents(root)) == 12
             _record_frames(rec)
             images = [weakref.ref(frame[REAR_KEY])
                       for frame in vars(rec)["_episode_frames"][0]]
@@ -2596,7 +2591,7 @@ def test_queued_replay_keeps_first_error(tmp_path: Path, stage: str) -> None:
                 exception = oldest.exception
 
                 def unblock() -> BaseException | None:
-                    assert len(_png_contents(root)) == 12
+                    assert len(_png_contents(root)) == 16
                     release.set()
                     return exception()
 
@@ -2605,13 +2600,13 @@ def test_queued_replay_keeps_first_error(tmp_path: Path, stage: str) -> None:
                 original = getattr(rec, stage)
                 hook = patch.object(rec, stage, finish_worker)
             with hook, pytest.raises(OSError, match="camera-0"):
-                rec.save_streamed_replay_episode(2 if stage == "full" else 3)
+                rec.save_streamed_replay_episode(3 if stage == "full" else 4)
         finally:
             release.set()
         _record_frames(rec)
         with pytest.raises(OSError, match="camera-0"):
-            rec.save_streamed_replay_episode(2)
-        assert rec.episode_count == len(list(root.rglob("*.parquet"))) == 2
+            rec.save_streamed_replay_episode(3)
+        assert rec.episode_count == len(list(root.rglob("*.parquet"))) == 3
         images.append(weakref.ref(vars(rec)["_episode_frames"][0][0][REAR_KEY]))
         err = OSError(errno.EIO, "shutdown failed", "writer.log")
         stop = patch.object(rec.dataset, "stop_image_writer", side_effect=err)
@@ -2622,7 +2617,8 @@ def test_queued_replay_keeps_first_error(tmp_path: Path, stage: str) -> None:
         assert "shutdown failed" in caught.value.__notes__[-1]
         assert "writer.log" in caught.value.__notes__[-1]
         enc.assert_called_once_with(0)
-    expected = 8 if stage == "_add_checked_frame" else 12
+        assert sum(f.name == "run" for f in caught.traceback) == 1
+    expected = 12 if stage == "_add_checked_frame" else 16
     assert len(_png_contents(root)) == expected
     assert not list(root.rglob("*.mp4"))
 
