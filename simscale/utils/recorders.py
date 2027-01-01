@@ -770,7 +770,7 @@ _MEDIA_SUFFIXES = (".mp4", ".parquet")
 
 
 def _media_digest(path: Path) -> tuple[os.stat_result, bytes]:
-    with _open_regular_file(path) as source:
+    with _report_io_path(path), _open_regular_file(path) as source:
         return os.fstat(source.fileno()), hashlib.file_digest(source, "sha256").digest()
 
 

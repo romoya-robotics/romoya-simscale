@@ -2978,16 +2978,22 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
                 assert len(list(video.decode(video=0))) == 2
 
 
-def test_missing_table_stops_replay_before_encoding(root: Path) -> None:
+@pytest.mark.parametrize("reader", [
+    "hashlib.file_digest", "pyarrow.parquet.ParquetFile",
+])
+def test_missing_table_stops_replay_before_encoding(
+    root: Path, reader: str,
+) -> None:
     table = root / FIRST_TABLE
     original = _png_contents(root)
     assert len(original) == 4
 
     with closing(_recorder(root, resume=True)) as recorder:
         error = OSError(errno.EIO, "read failed")
-        read = patch("pyarrow.parquet.ParquetFile", side_effect=error)
+        read = patch(reader, side_effect=error)
         with read, pytest.raises(OSError, match=re.escape(str(table))) as exc:
             recorder.encode_replay_episode_and_cleanup(0)
+        assert exc.value is error
         assert exc.value.errno == errno.EIO
         assert _png_contents(root) == original
         table.unlink()
@@ -5384,8 +5390,9 @@ def test_retry_detects_same_size_corruption(root: Path) -> None:
         video = root / FRONT_VIDEO
         with _unchanged_file_state(video):
             video.write_bytes(bytes(video.stat().st_size))
-            with pytest.raises(RuntimeError, match=re.escape(str(video))):
-                rec.encode_replay_episode_and_cleanup(0)
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match=re.escape(str(video))):
+                    rec.encode_replay_episode_and_cleanup(0)
 
 
 def test_replay_rechecks_earlier_embedded_images(tmp_path: Path) -> None:
