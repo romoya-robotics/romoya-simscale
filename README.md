@@ -497,17 +497,29 @@ Before encoding, streamed replay checks the video paths for the current episode.
 
 #### Checks before removing source images
 
+LeRobot rewrites `meta/info.json` in place during consolidation. If you call `consolidate()` directly, wait for pending saves and back up this file outside the recording first. If a write stops partway through, restore the matching backup before retrying.
+
 Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. The decoded dimensions must still match after applying EXIF orientation. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
 
-Resume and consolidation check every Parquet table, even after PNG cleanup. They check episode and frame numbers, global row indices, task indices, nulls and nonfinite values. The recorder allows a 100-microsecond tolerance when checking that timestamps start at zero and match the videos. When a video needs rebuilding, resume also checks the table against the expected video timestamps.
+Resume and consolidation check every Parquet table, even after PNG cleanup. They verify episode numbers, frame numbers and global row indices. They reject nulls and nonfinite values. Each episode must list exactly the tasks its rows use, once each. Each task must appear in `meta/tasks.jsonl`.
 
-Streamed replay checks one episode at a time. Consolidation checks the entire recording before removing any PNGs. Resume and consolidation decode every video again to catch damage after cleanup. This can take time on long recordings. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
+Before saving and on readback, the recorder checks each timestamp against `frame_index / fps` seconds. Each timestamp and each gap between consecutive frames must be within 0.1 ms of the expected value. The recorder also checks gaps using LeRobot's arithmetic. LeRobot rounds floating-point timestamps to 32 bits before subtracting them. Integer timestamps must fit both the saved column and LeRobot's signed 64-bit integers. LeRobot subtracts them before rounding the gap.
+
+Video lookup requires a floating-point timestamp column. Each video timestamp must differ from its table timestamp by **less than 0.1 ms**. The difference must also stay below the limit when LeRobot rounds both timestamps and the limit to 32-bit floats in seconds. Resume checks both conditions before rebuilding missing videos.
+
+The recorder encodes each missing video in a temporary directory beside its destination. It decodes the result before publishing it without overwriting an existing file. Before deleting source PNGs, replay and consolidation decode the published video again to catch damage after publication. Use storage that supports hard links or the Linux `renameat2` operation with `RENAME_NOREPLACE`. If encoding fails, keep the PNGs and any previously verified videos. An abrupt stop can leave a `.encoding-*/video.MP4` file beside the destination. Once the recorder has stopped, move leftover staging directories outside the recording before copying or uploading it. Never use a staged file as a finished video.
+
+Streamed replay checks one episode at a time. Consolidation checks the entire recording before removing any PNGs. Resume and consolidation decode every video again to catch damage after cleanup. This can take time on long recordings. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. Before deleting PNGs, it removes the pending flush marker and syncs its directory. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
 
 If a verified video exists, cleanup tolerates missing PNGs from an earlier cleanup. A directory, symbolic link or other nonregular entry at an expected frame path stops cleanup before it removes any images in that batch. Move the unexpected entry outside the recording and retry.
 
 Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.resume_quarantine/` before consolidation. LeRobot counts those names across the dataset.
 
 #### Recovering an interrupted recording
+
+Before encoding, the recorder creates an empty `.publishing-<episode_index>` directory in the camera folder under `images/`. It removes the directory after publishing the video. If the marker remains, stop the recorder and back up the recording. Move any unexpected contents of the marker directory outside the dataset. If the video also exists, resume stops. Verify the complete PNG sequence before moving the disputed video outside the dataset. Leave the empty marker in place, then resume and consolidate to rebuild the video.
+
+If the PNGs are incomplete or damaged, replace the disputed video from a matching backup. Verify the camera, episode, frame contents and timing before removing the empty `.publishing-<episode_index>` directory and resuming. If you cannot verify either source, keep the backup and the marker and start a new recording.
 
 If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. If a camera folder changed, verify that the folder and frames belong to the episode before restoring them.
 
@@ -517,7 +529,11 @@ If a video is missing or resume moved it to `.resume_quarantine/`, check the PNG
 
 Streamed replay checks the next unpublished episode's table path before deleting PNGs. If a table already exists there, cleanup stops. Back up that table before you resume. Once the source frames are gone, repeating cleanup still validates the saved table rows, even if notes remain in the camera folders. It skips the next table path check and does not encode or decode the videos again.
 
-After a disk flush error, repair the storage and verify the affected files against a backup before you retry. A successful second flush cannot recover lost writes.
+If `meta/.pending-flush` exists, resume and cleanup stop. Generation with `--resume --save_lerobot` checks this marker before changing the paired HDF5 file or clearing the completion flag.
+
+The recorder creates `meta/.pending-flush` before it syncs the publication marker and again before it flushes the recording for PNG cleanup. After a power loss, the marker can reappear even if the earlier flush succeeded. A failed flush blocks further saves and cleanup in that session. If storage prevents the recorder from restoring the marker, a new session cannot detect the failure.
+
+If the marker exists or a flush fails, stop the writer and back up the recording. Repair any storage faults and verify affected files against a matching backup. A second flush can succeed even after data loss. If the failed path is unknown, check the entire recording. Restore damaged files. For a suspect video, you can instead verify every source PNG and move the video outside the dataset. Remove the marker only after verification and repairs. Reopen the recording and run `consolidate()` to rebuild missing videos.
 
 For saved episodes, `meta/tasks.jsonl` must contain at least one task. Each task name and each index must appear exactly once. Indices must be consecutive integers starting at zero. The task count must match `total_tasks` in `meta/info.json`. Resume checks these requirements before moving files.
 
@@ -540,13 +556,15 @@ If two expected videos share one file, verify that both original PNG sequences a
 
 A replacement MP4 must have major brand `isom`, `mp41` or `mp42`, one H.264 video stream in `yuv420p` format and no audio. Every frame must decode. The resolution, frame rate, frame count and timestamps must match the recording. New video recordings use the same frame rate for the table and the video. If FFmpeg rounds a requested rate, the recorder prints the rate it uses. For example, `30.00001` becomes `30`, while `30000 / 1001` and `29.97` remain distinct rates.
 
-Use a finite, positive frame rate even for recordings without video. When resuming in Python, pass the original requested frame rate or the rate saved in `meta/info.json`. Resume keeps the saved rate. Before moving a damaged video, resume checks the expected timestamps of the rebuilt video against the saved table. Even when the reported rates match, rounding can give a frame different timestamps in the table and the video. If they differ by 0.0001 seconds or more, resume stops and leaves the video in place. The recorder also checks for drift before publishing each new episode. Re-encoding at the same rate cannot correct the drift.
+Use a finite, positive frame rate even for recordings without video. When resuming in Python, pass the original requested rate or the rate saved in `meta/info.json`. Resume keeps the saved rate. If a rebuilt video would drift out of sync, resume leaves the damaged video in place. Re-encoding at the same rate cannot correct the drift.
 
-LeRobot stores timestamps as 32-bit floating-point values. In a long episode, rounding can push the gap between consecutive frames outside LeRobot’s tolerance of 0.0001 seconds, even without video. The recorder checks those gaps before publishing the episode. If the check fails, keep the original files and record shorter episodes in a new folder.
+LeRobot uses 32-bit timestamps by default. On resume, the recorder checks new timestamps in the saved column type before appending. Long episodes can exceed the timing limits. If rounding causes a failure, keep the original files and record shorter episodes in a new folder.
 
 When you restore a video, check that it belongs to the same camera, episode and run. The recorder cannot distinguish different footage with matching dimensions, format and timing. It may reuse a misplaced MP4 and delete the original PNGs. Keep a backup until you verify playback.
 
-If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset. Retry generation with `--resume`. For replay, `--resume` works only with batched state-render-only replay. Keep the MP4 copy until you verify the rebuilt video.
+If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. If the path ends in `.encoding-*/video.MP4`, the recorder discards the temporary file and keeps the PNGs. Fix the decoder or file access problem before retrying.
+
+The recorder leaves published videos in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset. Keep that copy until you verify the rebuilt video. Retry generation with `--resume`. For replay, `--resume` works only with batched state-render-only replay.
 
 If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original compatible video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
 
