@@ -2593,7 +2593,7 @@ class LeRobotRecorderManager:
         print(f"[LeRobotRecorder] Encoded replay episode {episode_index} and removed PNGs")
 
     def wait_for_pending_replay_encodes(self) -> None:
-        """Wait for replay encodes and report any replay save or encode failure."""
+        """Wait for outstanding video encodes and surface worker failures."""
         self._check_replay_encodes()
 
     def save_episode(self, env_id: int = 0, encode_videos: bool = False) -> bool:
@@ -2835,8 +2835,8 @@ class LeRobotRecorderManager:
         """
         self.wait_for_pending_saves()
         self._raise_if_save_failed()
-        self._check_metadata_targets()
         self.wait_for_pending_replay_encodes()
+        self._check_metadata_targets()
         self._require_unlinked_path(self._flush_marker)
         check_lerobot_flush(self.root, failed=self.dataset.flush_failed)
         self._check_cleanup_markers(self.root / "images", self.root / ".resume_quarantine", consolidating=True)

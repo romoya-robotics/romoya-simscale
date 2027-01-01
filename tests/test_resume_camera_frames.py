@@ -86,6 +86,14 @@ def _record_frames(
             rec.flush_replay_frames(env_ids=[1])
 
 
+def _record_second_environment(rec: Recorder) -> None:
+    arm = torch.full((2, 7), 49.0)
+    rgb = torch.full((2, 12, 16, 3), 49, dtype=torch.uint8)
+    rec.record_frame({"rgb1_camera_rgb": rgb, "rgb2_camera_rgb": rgb,
+                      "left_arm_joint_pos": arm, "right_arm_joint_pos": arm},
+                     arm.repeat(1, 2), env_ids=[1])
+
+
 @pytest.mark.parametrize("w,h,factor", [(45, 34, 1), (46, 33, 1), (0, 2, 1),
                                         (2, 0, 1), (2, 2, 0), (2, 2, -1)])
 def test_video_size(tmp_path: Path, w: int, h: int, factor: int) -> None:
@@ -145,6 +153,12 @@ def test_retry_blocked_replay_frame(tmp_path: Path, batched: bool) -> None:
         denied = patch(probe, side_effect=PermissionError)
         with denied, pytest.raises(PermissionError):
             recorder.flush_replay_frames(env_ids=[0])
+        if not batched:
+            _record_second_environment(recorder)
+            with pytest.raises(ValueError, match="one environment"):
+                recorder.save_streamed_replay_episode()
+            assert len(vars(recorder)["_episode_frames"][1]) == 1
+            recorder.discard_episode(1)
         rows = [[10, 20], [70, 80]] if batched else [[10, 20]]
         for slot in range(len(rows)):
             assert recorder.save_streamed_replay_episode(env_id=slot)
@@ -2628,7 +2642,8 @@ def test_replay_table_write_failed(rec: Recorder, ordinary: bool) -> None:
     with fault, pytest.raises(OSError, match="disk full") as exc, closing(rec):
         rec.save_streamed_replay_episode()
     assert "save_streamed_replay_episode" in [f.name for f in exc.traceback]
-    _assert_stopped(rec, error)
+    with patch.object(rec, "_check_metadata_targets", side_effect=OSError):
+        _assert_stopped(rec, error)
     assert rec.episode_count == 0
     assert len(_png_contents(rec.root)) == 4
     assert not (rec.root / FIRST_TABLE).exists()
@@ -2721,11 +2736,7 @@ def test_interrupted_queue_wait(rec: Recorder, method: str) -> None:
     rec.wait_for_pending_replay_encodes()
     rec.flush_replay_frames()
     assert rec.episode_count == 1 and len(_png_contents(rec.root)) == 4
-    arm = torch.full((2, 7), 49.0)
-    rgb = torch.full((2, 12, 16, 3), 49, dtype=torch.uint8)
-    rec.record_frame({"rgb1_camera_rgb": rgb, "rgb2_camera_rgb": rgb,
-                      "left_arm_joint_pos": arm, "right_arm_joint_pos": arm},
-                     arm.repeat(1, 2), env_ids=[1])
+    _record_second_environment(rec)
     with pytest.raises(RuntimeError, match="unfinished"):
         rec.save_episode(1)
     assert rec.save_streamed_replay_episode()
@@ -2751,10 +2762,9 @@ def test_replay_failure_during_wait(rec: Recorder, interrupt: bool) -> None:
             wait()
 
         error = KeyboardInterrupt if interrupt else OSError
-        op = rec.close if interrupt else rec.save_episode
         hook = patch.object(rec, "wait_for_pending_replay_encodes", unblock)
         with hook, pytest.raises(error, match="camera-0"):
-            op()
+            (rec.close if interrupt else rec.save_episode)()
     with pytest.raises(OSError, match="camera-0"):
         rec.close()
     assert rec.episode_count == 1
