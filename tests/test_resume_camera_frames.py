@@ -21,6 +21,7 @@ import torch
 from av.error import PermissionError as AVPermissionError
 from PIL import Image
 
+from simscale.datasets.lerobot import LeRobotDataset
 from simscale.utils.recorders import LeRobotRecorderManager as Recorder
 from simscale.utils.recorders import RecordingDataset
 from simscale.utils.video_tools import find_working_video_tools as find_tools
@@ -243,6 +244,98 @@ def _saved_root(tmp_path: Path, count: int = 1) -> Path:
             _record_frames(recorder)
             assert recorder.save_episode()
     return root
+
+
+@pytest.fixture
+def playback_root(tmp_path: Path) -> Path:
+    root = tmp_path / "recording"
+    with closing(_recorder(root, resume=False)) as recorder:
+        _record_frames(recorder)
+        assert recorder.save_streamed_replay_episode()
+    return root
+
+
+def test_lerobot_camera_playback(playback_root: Path) -> None:
+    dataset = RecordingDataset(
+        "local/recording", playback_root, local_files_only=True,
+    )
+    assert len(dataset) == 2
+    for index, level in enumerate((10, 20)):
+        sample = dataset[index]
+        levels = {"observation.images.rgb1": level, REAR_KEY: 255 - level}
+        for key, expected in levels.items():
+            frame = sample[key]
+            assert frame.shape == (3, 12, 16)
+            assert frame.dtype == torch.float32
+            assert frame.mean().item() * 255 == pytest.approx(expected, abs=4)
+
+
+def test_lerobot_camera_timestamps(playback_root: Path) -> None:
+    offsets = [1 / 30, 0.0, -1 / 30]
+    dataset = LeRobotDataset(
+        "local/recording", playback_root, local_files_only=True,
+        delta_timestamps={
+            REAR_KEY: offsets, "action": offsets, "timestamp": offsets,
+        },
+    )
+    sample = dataset[0]
+    assert sample["timestamp"].tolist() == pytest.approx([1 / 30, 0, 0])
+    front = sample["observation.images.rgb1"]
+    assert front.mean().item() * 255 == pytest.approx(10, abs=4)
+    assert sample["action"][:, 0].tolist() == [20, 10, 10]
+    frames = sample[REAR_KEY]
+    assert frames.shape == (3, 3, 12, 16)
+    means = frames.mean(dim=(1, 2, 3)) * 255
+    assert means.tolist() == pytest.approx([235, 245, 245], abs=4)
+
+
+def test_lerobot_camera_seek_rgb(tmp_path: Path) -> None:
+    root = tmp_path / "recording"
+    with closing(_recorder(root, resume=False)) as recorder:
+        _record_frames(recorder, 12)
+        assert recorder.save_streamed_replay_episode()
+    subprocess.run([
+        find_tools() / "ffmpeg", "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=blue:s=16x12:r=30",
+        "-vf", "drawbox=color=red:t=fill:enable='eq(n,10)'",
+        "-frames:v", "12", "-c:v", "libx264", "-g", "3", root / REAR_VIDEO,
+    ], check=True)
+    dataset = LeRobotDataset("local/recording", root, local_files_only=True)
+    sample = dataset[10]
+    rgb = sample[REAR_KEY].mean(dim=(1, 2)) * 255
+    assert rgb.tolist() == pytest.approx([255, 0, 0], abs=4)
+    front = sample["observation.images.rgb1"]
+    assert front.mean().item() * 255 == pytest.approx(110, abs=4)
+
+
+def test_lerobot_camera_backend(playback_root: Path) -> None:
+    with pytest.raises(ValueError, match="invalid"):
+        LeRobotDataset(
+            "local/recording", playback_root, local_files_only=True,
+            video_backend="invalid",
+        )
+
+
+def test_lerobot_camera_corruption(playback_root: Path) -> None:
+    dataset = LeRobotDataset(
+        "local/recording", playback_root, local_files_only=True,
+    )
+    with patch("av.open") as opened:
+        video = opened.return_value.__enter__.return_value
+        video.streams.video = [Mock(time_base=1 / 30)]
+        frame = Mock(pts=0, time=0, is_corrupt=True)
+        video.decode.return_value = iter([frame])
+        with pytest.raises(ValueError, match="Corrupt"):
+            dataset[0]
+
+
+def test_lerobot_camera_missing_frame(playback_root: Path) -> None:
+    _write_media(playback_root / REAR_VIDEO, 1)
+    dataset = LeRobotDataset(
+        "local/recording", playback_root, local_files_only=True,
+    )
+    with pytest.raises(ValueError, match=re.escape(REAR_VIDEO)):
+        dataset[1]
 
 
 def test_resume_keeps_cameras_outside_requested_subset(tmp_path: Path) -> None:

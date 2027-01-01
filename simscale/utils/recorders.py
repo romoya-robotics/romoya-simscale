@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, BinaryIO, Mapping, Sequence
 import numpy as np
 import torch
 import cv2
-from lerobot.common.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from lerobot.common.datasets.video_utils import encode_video_frames
 from PIL import Image
 
@@ -32,6 +32,7 @@ from isaaclab.envs import ManagerBasedEnv
 from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManagerCfg
 
 from simscale.configs.schema import RecordingCfg
+from simscale.datasets.lerobot import LeRobotDataset
 from simscale.datasets.metadata import is_finalized_success
 from simscale.robot.spec import get_robot
 from simscale.utils.video_tools import working_video_tools_on_path
