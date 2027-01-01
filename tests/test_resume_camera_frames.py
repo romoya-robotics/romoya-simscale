@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from fractions import Fraction
-from functools import partial
+from functools import partial, partialmethod
 from importlib import import_module
 from multiprocessing import get_context
 from pathlib import Path
@@ -233,10 +233,12 @@ def _write_media(path: Path, frames: int, damage: str = "none") -> None:
 
 
 @contextmanager
-def _edit_episode_table(root: Path) -> Generator[dict[str, list[Any]]]:
+def _edit_episode_table(
+    root: Path, table_path: str = FIRST_TABLE,
+) -> Generator[dict[str, list[Any]]]:
     arrow = import_module("pyarrow")
     parquet = import_module("pyarrow.parquet")
-    path = root / FIRST_TABLE
+    path = root / table_path
     with parquet.ParquetFile(path) as source:
         table = source.read()
     columns = table.to_pydict()
@@ -3163,6 +3165,58 @@ def test_rejects_other_episode_task(root: Path, indices: list[int]) -> None:
             recorder.encode_replay_episode_and_cleanup(0)
     assert _png_contents(root) == original
     _assert_index_rejected(root, error)
+    assert _png_contents(root) == original
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("column,values,message", [
+    ("action", [[0] * 14, None], "Null value in action for episode 1"),
+    (
+        "action", [[0] * 14, [0] * 13 + [None]],
+        "Null value in action for episode 1",
+    ),
+    (
+        "observation.state", [[0] * 14, [0] * 13 + [float("inf")]],
+        r"Nonfinite value in observation[.]state for episode 1: inf",
+    ),
+    (
+        "timestamp", [0, float("nan")],
+        "Nonfinite value in timestamp for episode 1: nan",
+    ),
+    ("timestamp", [0, None], "Null value in timestamp for episode 1"),
+    ("task_index", [0, None], "Null value in task_index for episode 1"),
+    (
+        "task_index", [0, 99],
+        r"99, expected one of \[0\][.] Wrong task_index for episode 1",
+    ),
+    (
+        "frame_index", [0, 0],
+        "0, expected 1[.] Wrong frame_index for episode 1",
+    ),
+    ("index", [2, 1], "1, expected 3[.] Wrong index for episode 1"),
+    (
+        "timestamp", [-0.00008, 1 / 30 + 0.00008],
+        ".*Wrong timestamp spacing for episode 1",
+    ),
+])
+def test_invalid_last_batch_preserves_all_sources(
+    tmp_path: Path, column: str, values: list[object], message: str,
+    batch_size: int,
+) -> None:
+    root = _saved_root(tmp_path, 2)
+    original = _png_contents(root)
+    reader = import_module("pyarrow.parquet").ParquetFile
+    batches = partialmethod(reader.iter_batches, batch_size=batch_size)
+    with closing(_recorder(root, resume=True)) as rec:
+        for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
+            _write_media(video.with_name("episode_000001.mp4"), 2)
+        with _edit_episode_table(root, NEXT_TABLE) as columns:
+            columns[column] = values
+        with (
+            patch.object(reader, "iter_batches", batches),
+            pytest.raises(ValueError, match=rf"row 1: {message}$"),
+        ):
+            rec.consolidate()
     assert _png_contents(root) == original
 
 

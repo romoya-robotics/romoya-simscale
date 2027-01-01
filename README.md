@@ -527,6 +527,8 @@ Consolidation and streamed replay recheck the PNG sequence before encoding a mis
 
 Resume and consolidation check every Parquet table, even after PNG cleanup. They verify episode numbers, frame numbers and global row indices. They reject nulls and nonfinite values. Each episode must list exactly the tasks its rows use, once each. Each task must appear in `meta/tasks.jsonl`.
 
+In Parquet validation errors, `row` counts from zero within the episode. The `index` column counts from zero across the dataset. On resume, LeRobot can reject a damaged table before the recorder reports a row.
+
 Before saving and on readback, the recorder checks each timestamp against `frame_index / fps` seconds. Each timestamp and each gap between consecutive frames must be within 0.1 ms of the expected value. The recorder also checks gaps using LeRobot's arithmetic. LeRobot rounds floating-point timestamps to 32 bits before subtracting them. Integer timestamps must fit both the saved column and LeRobot's signed 64-bit integers. LeRobot subtracts them before rounding the gap.
 
 Video lookup requires a floating-point timestamp column. Each video timestamp must differ from its table timestamp by **less than 0.1 ms**. The difference must also stay below the limit when LeRobot rounds both timestamps and the limit to 32-bit floats in seconds. Resume checks both conditions before rebuilding missing videos.
