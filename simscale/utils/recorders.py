@@ -935,7 +935,6 @@ class _ReplayMediaWatch:
                 or any(not event.name or (event.wd, event.name) in self._names for event in self.events.read(timeout=0))
             )
         except OSError:
-            self.close()
             return True
 
     def close(self) -> None:
