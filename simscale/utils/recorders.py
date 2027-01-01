@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import struct
+import sys
 import tempfile
 import traceback
 import h5py
@@ -25,7 +26,7 @@ from typing import TYPE_CHECKING, BinaryIO, Mapping, Sequence
 import numpy as np
 import torch
 import cv2
-from lerobot.common.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from lerobot.common.datasets.video_utils import encode_video_frames
 from PIL import Image
 
@@ -36,6 +37,7 @@ from isaaclab.envs import ManagerBasedEnv
 from isaaclab.envs.mdp.recorders.recorders_cfg import ActionStateRecorderManagerCfg
 
 from simscale.configs.schema import RecordingCfg
+from simscale.datasets.lerobot import LeRobotDataset
 from simscale.datasets.metadata import PENDING_FLUSH, check_lerobot_flush, is_finalized_success
 from simscale.robot.spec import get_robot
 from simscale.utils.video_tools import working_video_tools_on_path
@@ -1094,6 +1096,7 @@ class LeRobotRecorderManager:
         # from _save_executor avoids racing LeRobot's ordered metadata writes.
         self._replay_encode_executor = None
         self._replay_save_error: BaseException | None = None
+        self._replay_origin = None, None
         self._pending_replay_encodes: deque[Future[bool]] = deque()
 
         if features is None:
@@ -1723,14 +1726,23 @@ class LeRobotRecorderManager:
                for name in self._robot_spec.camera_names},
         }
 
+    def _check_unfinished_replay(self, env_id: int | None = None) -> None:
+        slots = self._replay_episode_buffers or {0: self.dataset.episode_buffer}
+        buffers = slots.values() if env_id is None else (slots.get(env_id, {}),)
+        if not self._pending_saves and any("size" in buffer and buffer["size"] for buffer in buffers):
+            self._raise_if_save_failed()
+            self._check_replay_encodes(wait=False)
+            raise RuntimeError("Save the unfinished replay episode or close the recorder before continuing")
+
     def start_recording(self):
         """Open a recording session and clear all per-environment frame buffers.
 
         Frames are buffered separately per environment so that parallel data
         generation (one independent trial per environment) can be de-interleaved
         into separate episodes. The session remains open across per-environment
-        episode saves; calling this again resets every buffer.
+        episode saves. Finish any flushed replay episode before restarting.
         """
+        self._check_unfinished_replay()
         for frames in self._episode_frames.values():
             if isinstance(frames, DiskFrameBuffer):
                 frames.close()
@@ -1953,7 +1965,9 @@ class LeRobotRecorderManager:
         self._raise_if_save_failed()
         buffers = self._replay_episode_buffers
         if not buffers and any(frames for env_id, frames in self._episode_frames.items() if env_id != 0):
-            raise ValueError("Streaming replay supports one environment at a time")
+            new_frames = len(self._episode_frames.get(0, ())) > self._discard_last_n_frames
+            if new_frames or not self.dataset.episode_buffer["size"] or env_ids is None or tuple(env_ids) != (0,):
+                raise ValueError("Streaming replay supports one environment at a time")
         if max_pending_images < 1:
             raise ValueError("max_pending_images must be positive")
         slots = list(buffers) if buffers else [0]
@@ -2038,10 +2052,7 @@ class LeRobotRecorderManager:
             buffers.pop(env_id, None)
             self._reset_env_buffer(env_id)
             self._queue_replay_episode_encode(episode_index)
-            print(
-                f"[LeRobotRecorder] Saved streamed replay episode {episode_index} "
-                f"({count} frames); queued video encoding"
-            )
+            print(f"[LeRobotRecorder] Saved streamed replay episode {episode_index} ({count} frames); queued video encoding")
             return True
         except BaseException as exc:
             meta = self.dataset.meta
@@ -2051,6 +2062,9 @@ class LeRobotRecorderManager:
                     self.wait_for_pending_replay_encodes()
                 raise
             self._replay_save_error = exc
+            origin = traceback.extract_tb(exc.__traceback__, limit=-1)[0]
+            exc.add_note(f"Streamed replay save failed for episode {episode_index} at {origin.filename}:{origin.lineno}")
+            self._replay_origin = None, exc.__context__
             if metadata_advanced and self._episode_count == episode_index:
                 try:
                     self._check_saved_metadata(meta)
@@ -2066,6 +2080,8 @@ class LeRobotRecorderManager:
         while pending and (pending[0].done() or (max_pending is not None and len(pending) >= max_pending)):
             error = pending[0].exception()
             if error is not None:
+                if self._replay_origin[0] is None:
+                    self._replay_origin = error.__traceback__, error.__context__
                 if self._replay_save_error is not None:
                     details = _error_details(error)
                     error.add_note(f"Replay save also failed: {_error_details(self._replay_save_error)}")
@@ -2079,7 +2095,10 @@ class LeRobotRecorderManager:
         if max_pending < 1:
             raise ValueError("max_pending_video_encodes must be at least 1")
         if (error := self._reap_replay_encodes(max_pending if wait else None)) is not None:
-            raise error
+            if sys.exception() is error:
+                raise
+            origin, error.__context__ = self._replay_origin
+            raise error.with_traceback(origin)
 
     def _queue_replay_episode_encode(self, episode_index: int) -> None:
         previous = next(reversed(self._pending_replay_encodes), None)
@@ -2607,6 +2626,7 @@ class LeRobotRecorderManager:
             if error is not None:
                 raise error
         self._raise_if_save_failed()
+        self._check_unfinished_replay()
         self.wait_for_pending_replay_encodes()
 
         frames = self._episode_frames.get(env_id, [])
@@ -2794,15 +2814,13 @@ class LeRobotRecorderManager:
     def discard_episode(self, env_id: int = 0) -> None:
         """Discard one environment's buffered episode without saving.
 
-        Only this environment's buffered frames are dropped; the recording session
-        stays open and other environments are unaffected. Buffered frames live in
-        this manager (not the LeRobotDataset), so nothing needs to be flushed from
-        the dataset's own frame buffer here.
+        Flushed replay frames must be saved first. Other environments are unaffected.
 
         Args:
             env_id: Environment index whose buffered episode to discard.
         """
         if self._recording_active and env_id in self._episode_frames:
+            self._check_unfinished_replay(env_id)
             self._reset_env_buffer(env_id)
             print(f"[LeRobotRecorder] Discarded current episode (env {env_id})")
 
@@ -3055,11 +3073,9 @@ class LeRobotRecorderManager:
                 self._release_resources()
             except Exception as cleanup:
                 failure.add_note(f"Recorder shutdown failed: {_error_details(cleanup)}")
-            try:
-                self._check_replay_encodes(wait=False)
-            except BaseException as replay:
-                if replay is not failure:
-                    failure.add_note(f"Replay also failed: {_error_details(replay)}")
+            replay = self._reap_replay_encodes(None)
+            if replay is not None and replay is not failure:
+                failure.add_note(f"Replay also failed: {_error_details(replay)}")
             raise
         self._release_resources()
 
