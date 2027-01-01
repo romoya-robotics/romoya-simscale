@@ -303,7 +303,8 @@ def _access_acl(path: Path | int) -> bytes | None:
 
 
 def copy_permissions(path: Path, original: os.stat_result, fd: int) -> os.stat_result:
-    os.fchown(fd, original.st_uid, original.st_gid)
+    owner = original.st_uid, original.st_gid
+    os.fchown(fd, *owner)
     expected = _access_acl(path)
     if expected is not None:
         os.setxattr(fd, _ACCESS_ACL, expected)
@@ -311,10 +312,7 @@ def copy_permissions(path: Path, original: os.stat_result, fd: int) -> os.stat_r
         os.removexattr(fd, _ACCESS_ACL)
     os.fchmod(fd, stat.S_IMODE(original.st_mode))
     actual = os.fstat(fd)
-    if (
-        (actual.st_uid, actual.st_gid, actual.st_mode) != (original.st_uid, original.st_gid, original.st_mode)
-        or _access_acl(fd) != expected
-    ):
+    if (actual.st_uid, actual.st_gid) != owner or actual.st_mode != original.st_mode or _access_acl(fd) != expected:
         raise PermissionError(errno.EPERM, "Cannot preserve ownership or permissions", path)
     return actual
 

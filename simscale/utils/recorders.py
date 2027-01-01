@@ -1208,6 +1208,8 @@ class LeRobotRecorderManager:
                         raise ValueError(f"{episodes_path} is not empty, expected zero episodes")
                     if self.root.is_symlink():
                         raise ValueError(f"Cannot back up a symlink. Resume from the dataset directory instead: {self.root}")
+                    if self.root.name == "..":
+                        raise ValueError(f"Cannot back up {self.root}. Use the actual dataset path.")
                     backup = Path(tempfile.mkdtemp(prefix=".interrupted-", dir=self.root.parent.resolve(strict=True)))
                     self.root.rename(backup / "dataset")
                     print(f"[LeRobotRecorder] Preserved interrupted dataset {self.root} at {backup / 'dataset'}")
@@ -1854,8 +1856,9 @@ class LeRobotRecorderManager:
         if self._recording_active:
             raise RuntimeError("Configure disk buffering before starting recording")
         if self._frame_spool is None:
+            root = self.root.resolve(strict=True) if self.root.name == ".." else self.root
             self._frame_spool = tempfile.TemporaryDirectory(
-                prefix="lerobot_frames_", dir=self.root.parent.resolve(strict=True)
+                prefix="lerobot_frames_", dir=root.parent.resolve(strict=True)
             )
         print(f"[LeRobotRecorder] Disk frame buffering: {self._frame_spool.name}")
 
@@ -2723,7 +2726,8 @@ class LeRobotRecorderManager:
         if not 0 <= episode_index < self.dataset.meta.total_episodes:
             raise ValueError(f"Unknown replay episode: {episode_index}")
         self._require_unlinked_path(self._flush_marker)
-        check_lerobot_flush(self.root, failed=self.dataset.flush_failed)
+        with self._metadata_write_lock:
+            check_lerobot_flush(self.root, failed=self.dataset.flush_failed)
         sources = self._episode_sources(range(episode_index, episode_index + 1))
         first = sum(self.dataset.meta.episodes[i]["length"] for i in range(episode_index))
         meta = self.dataset.meta
@@ -3009,7 +3013,7 @@ class LeRobotRecorderManager:
         meta = self.dataset.meta
         self._check_live_media(meta)
         info = self.root / "meta/info.json"
-        original = self._check_saved_metadata(meta)[info]
+        original = self._check_saved_metadata(meta, check_stats=not run_compute_stats)[info]
         sources = self._episode_sources(range(meta.total_episodes))
         first = 0
         for index in range(meta.total_episodes):

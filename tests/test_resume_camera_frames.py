@@ -3519,6 +3519,7 @@ def test_bad_later_row(tmp_path: Path, column: str, value: object) -> None:
      "Expected numeric values"),
     ("meta/stats.json", ACTION_STATS.replace("1.0", "2", 1).encode(),
      "Statistic action.mean .*does not match"),
+    ("meta/.pending-table-flush", b"", "pending-table-flush"),
     ("data/chunk-000/episode_000002.parquet", b"partial", r"000002\.parquet"),
 ])
 def test_replay_file(tmp_path: Path, file: str, data: bytes, msg: str) -> None:
@@ -5633,21 +5634,21 @@ def test_failed_table_flush(root: Path, target: str, close: bool) -> None:
 
 def test_replay_flushes_each_video_once(root: Path) -> None:
     sync = os.fsync
-    videos: list[Path] = []
+    mp4s: list[Path] = []
 
     def track(fd: int) -> None:
         sync(fd)
-        path = Path(f"/proc/self/fd/{fd}").readlink()
-        if path.suffix == ".mp4":
-            videos.append(path)
+        if (path := Path(f"/proc/self/fd/{fd}").readlink()).suffix == ".mp4":
+            mp4s.append(path)
 
     link = root.parent / "link"
     link.symlink_to(root / "meta", target_is_directory=True)
     with closing(_recorder(link / "..", resume=True)) as rec:
+        rec.enable_disk_buffering()
+        assert len(list(root.parent.glob("lerobot_frames_*"))) == 1
         with patch("os.fsync", track):
             rec.encode_replay_episode_and_cleanup(0)
-        expected = [root / FRONT_VIDEO, root / REAR_VIDEO]
-        assert sorted(videos) == sorted(expected)
+        assert sorted(mp4s) == sorted([root / FRONT_VIDEO, root / REAR_VIDEO])
         assert not list(root.rglob(".encoding-*"))
         rec.consolidate()
     assert not list(root.rglob(".video-info-*"))
@@ -5685,8 +5686,7 @@ def test_info_replacement_failure(root: Path, failure: str) -> None:
     with _preserve_pngs(root) as rec, fault, failure_check as caught:
         rec.consolidate()
     assert info.read_bytes() == (b"{}" if failure == "edit" else before)
-    if failure == "mode":
-        assert info.stat().st_mode & 0o7777 == 0o2640
+    assert failure != "mode" or info.stat().st_mode & 0o7777 == 0o2640
     if failure in ("flush", "close"):
         assert isinstance(caught.value, OSError)
         assert failed == [caught.value.filename]
@@ -5726,8 +5726,7 @@ def test_retry_info_mode(root: Path, mode: int, unsupported: bool) -> None:
         k: v for k, v in BASE_STATS["action"].items() if k != missing
     }}) for missing in BASE_STATS["action"]],
     *[(k, BASE_STATS | {k: dict.fromkeys(BASE_STATS["action"], [0.0] * n)})
-      for k, n in [("action", 0), ("action", 1), ("action", 13),
-                   (REAR_KEY, 1)]],
+    for k, n in [("action", 0), ("action", 1), ("action", 13), (REAR_KEY, 1)]],
     ("observation.state", {k: BASE_STATS[k] for k in ("action", "timestamp")}),
     ("action", {}),
     ("x", BASE_STATS | {"x": {}}),
@@ -5746,6 +5745,7 @@ def test_invalid_stats(
             else:
                 rec.consolidate()
         assert _png_contents(root) == original
+        assert replay or not list(root.rglob("*.mp4"))
         assert os.path.samestat(before, (root / "meta/info.json").stat())
         assert not (root / "meta/metadata.json").exists()
         rec.consolidate(run_compute_stats=True)
