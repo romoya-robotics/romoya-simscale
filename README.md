@@ -347,6 +347,18 @@ If the first joint readings differ from the reset pose, replay checks the later 
 
 If the log says `Replay timing is ambiguous`, compare the named episode's first moving frame with the source before using the export. The observed joints fit both layouts and the first state matches the initial scene. Replay assumes the recorder saved states before each action. If it saved them afterward and the first action changed nothing, motion can appear one frame early.
 
+Batched replay records each saved episode in `meta/replay_sources.jsonl` and syncs the row to disk before saving the next episode. Keep this manifest in a regular file without hard links or symbolic links. The `meta/` directory cannot be a symbolic link.
+
+To resume a stopped export, repeat the original command with `--resume`. This requires `--replay_mode state`, `--state_render_only`, and a batch size greater than one.
+
+If `meta/info.json` reports zero episodes, `meta/episodes.jsonl` must be empty or missing. Use the actual dataset directory because the recorder refuses to move a symbolic link. It moves the dataset to a backup beside the output folder, prints the backup path, and starts fresh without parsing the old manifest.
+
+If the dataset contains saved episodes, replay checks them against the source. It rejects invalid JSON, duplicate keys, mismatched source IDs or frame counts, extra rows, and gaps of more than one row. If all requested episodes are saved and the manifest is complete, replay can finish with a read-only manifest. Appending episodes requires write access to the manifest.
+
+Replay can restore a missing final row or newline. Repair needs write access to `meta/`. When replacing an existing manifest, replay preserves its owner, group, permission bits, and POSIX access control list. If repair stops midway, it can leave a `.replay_sources.jsonl.*.tmp` file. Resume ignores these files.
+
+If replay cannot restore those permissions or sync the temporary file to disk, the original manifest stays in place. If replay cannot sync the `meta/` directory after replacement, the repaired manifest is already in place. Fix the access or storage problem and retry with `--resume`.
+
 With `--state_render_only --camera_renderer isaac_rtx --device cuda:0`, replay uses Isaac Lab’s transform conversion to keep camera views aligned with recorded poses between physics steps. Physics stays on the GPU.
 
 To watch the replay on a machine with a display, omit `--headless`. Keep `--enable_cameras` to record the camera views.

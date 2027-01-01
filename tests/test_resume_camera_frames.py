@@ -4,16 +4,19 @@ import json
 import os
 import pickle
 import re
+import signal
 import subprocess
 import sys
 import traceback
 import weakref
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from fractions import Fraction
 from importlib import import_module
+from multiprocessing import get_context
 from pathlib import Path
+from struct import pack
 from threading import Event, Lock
 from typing import Any
 from unittest.mock import Mock, patch
@@ -29,9 +32,20 @@ from torch.utils.data import DataLoader
 from simscale.datasets.lerobot import LeRobotDataset
 from simscale.utils.recorders import LeRobotRecorderManager as Recorder
 from simscale.utils.recorders import RecordingDataset
+from simscale.utils.replay import replay_state_batches, validate_replay_prefix
 from simscale.utils.video_tools import find_working_video_tools as find_tools
 from simscale.utils.video_tools import working_video_tools_on_path as on_path
 
+NEXT_TABLE = "data/chunk-000/episode_000001.parquet"
+DEMOS = ["demo_0", "demo_1"]
+MANIFEST_ROW = json.dumps({
+    "episode_index": 0, "source_episode_id": 0, "rendered_frames": 3,
+    "source_episode_name": "demo_0", "retained_frames": 2,
+})
+SECOND_ROW = dict(json.loads(MANIFEST_ROW), episode_index=1,
+                  source_episode_id=1, source_episode_name="demo_1")
+LINE_1 = MANIFEST_ROW.encode() + b"\n"
+LINE_2 = json.dumps(SECOND_ROW).encode()
 INVALID_PNG_FORMATS = ("gray", "rgba", "rgb48be", "pal8")
 BAD_IMAGES = ("payload", "crc", "size", *INVALID_PNG_FORMATS)
 DATASET_CLASS = "simscale.utils.recorders.RecordingDataset"
@@ -815,6 +829,15 @@ def test_replay_rejects_late_video_symlink(root: Path) -> None:
 
     assert rear.readlink() == front
     assert _regular_bytes(front) == original_video
+    assert _png_contents(root) == original
+
+
+@contextmanager
+def _preserve_pngs(root: Path, count: int = 1) -> Generator[Recorder]:
+    original = _png_contents(root)
+    assert len(original) == 4 * count
+    with closing(_recorder(root, resume=True)) as recorder:
+        yield recorder
     assert _png_contents(root) == original
 
 
@@ -4567,3 +4590,502 @@ def test_timestamp_limits(
         with closing(open_recorder(True)) as rec:
             rec.consolidate()
         assert not list(root.rglob("*.png"))
+
+
+def _link_front_video_backup(root: Path) -> None:
+    _write_media(root / FRONT_VIDEO, 2)
+    (root.parent / "backup.mp4").hardlink_to(root / FRONT_VIDEO)
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("relative", [
+    "videos/chunk-000/other/preview.mp4", "data/chunk-000/train.parquet.bak",
+    "videos/chunk-000/other/preview.parquet", "videos/preview.mp4",
+])
+def test_reject_extra_media(root: Path, relative: str, replay: bool) -> None:
+    with _preserve_pngs(root) as recorder:
+        extra = root / relative
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_bytes(b"extra")
+        if replay:
+            _link_front_video_backup(root)
+        message = "Unexpected dataset media: " + re.escape(str(extra))
+        with pytest.raises(ValueError, match=message):
+            if replay:
+                recorder.encode_replay_episode_and_cleanup(0)
+            else:
+                recorder.consolidate(run_compute_stats=True)
+
+    assert extra.read_bytes() == b"extra"
+    if not replay:
+        assert not any((root / v).exists() for v in (FRONT_VIDEO, REAR_VIDEO))
+
+
+@pytest.mark.parametrize("target", [
+    FIRST_TABLE, FRONT_VIDEO, "meta/info.json", "meta/episodes.jsonl", "meta",
+])
+def test_sync_failure_preserves_pngs(root: Path, target: str) -> None:
+    real_fsync = os.fsync
+
+    def fail_sync(descriptor: int) -> None:
+        if _descriptor_matches(descriptor, root / target):
+            raise OSError(f"cannot flush {root / target}")
+        real_fsync(descriptor)
+
+    with _preserve_pngs(root) as recorder:
+        for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
+            _write_media(video, 2)
+        error = pytest.raises(OSError, match="cannot flush")
+        with patch("os.fsync", fail_sync), error:
+            recorder.encode_replay_episode_and_cleanup(0)
+
+
+def _clean_recording(root: Path) -> None:
+    with closing(_recorder(root, resume=True)) as recorder:
+        recorder.encode_replay_episode_and_cleanup(0)
+    assert not list(root.rglob("*.png"))
+    assert len(list(root.rglob("*.mp4"))) == 2
+
+
+def test_replay_accepts_integral_float_fps(root: Path) -> None:
+    info_path = root / "meta/info.json"
+    info = dict(json.loads(info_path.read_text()), fps=30.0)
+    info_path.write_text(json.dumps(info))
+    for video in (root / FRONT_VIDEO, root / REAR_VIDEO):
+        _write_media(video, 2)
+    _clean_recording(root)
+
+
+def _save_during_sync(root: Path) -> None:
+    next_table, sync = root / NEXT_TABLE, os.fsync
+    with closing(_recorder(root, resume=True)) as recorder:
+        def save_next(fd: int) -> None:
+            sync(fd)
+            if _descriptor_matches(fd, root / FRONT_VIDEO):
+                _record_frames(recorder)
+                assert recorder.save_episode()
+                recorder.wait_for_pending_saves()
+
+        with patch("os.fsync", save_next):
+            recorder.encode_replay_episode_and_cleanup(0)
+        assert next_table.is_file()
+        assert len(_png_contents(root)) == 4
+        recorder.encode_replay_episode_and_cleanup(1)
+
+    assert next_table.is_file()
+    assert not list(root.rglob("*.png"))
+
+
+def _save_during_cleanup(root: Path) -> None:
+    waiting, lock, rmdir = Event(), Lock(), Path.rmdir
+    with closing(_recorder(root, resume=True)) as recorder:
+        publish = Mock(wraps=recorder.dataset.save_episode)
+
+        def acquire() -> None:
+            if not lock.acquire(blocking=False):
+                waiting.set()
+                lock.acquire()
+
+        def remove(folder: Path) -> None:
+            if folder == root / REAR_IMAGES:
+                _record_frames(recorder)
+                assert recorder.save_episode()
+                assert waiting.wait(10)
+                publish.assert_not_called()
+            rmdir(folder)
+
+        with (
+            patch.object(recorder, "_metadata_write_lock") as guard,
+            patch.object(recorder.dataset, "save_episode", publish),
+            patch.object(Path, "rmdir", remove),
+        ):
+            guard.__enter__.side_effect = acquire
+            guard.__exit__.side_effect = lock.__exit__
+            recorder.encode_replay_episode_and_cleanup(0)
+            recorder.wait_for_pending_saves()
+        publish.assert_called_once()
+        assert not (root / REAR_IMAGES).exists()
+        assert len(_png_contents(root)) == 4
+
+
+def _manifest_fifo_at_open(root: Path) -> None:
+    real_open = os.open
+
+    def swap(path: str, flags: int, mode: int) -> int:
+        os.mkfifo(path)
+        return real_open(path, flags, mode)
+
+    with patch("os.open", swap), pytest.raises(OSError) as error:
+        _replay_manifest(root / "meta/replay_sources.jsonl", 1, [0])
+    assert error.value.errno == errno.ENXIO
+
+
+def _video_fifo_during_sync(root: Path) -> None:
+    with _preserve_pngs(root) as recorder:
+        front, real_fsync = root / FRONT_VIDEO, os.fsync
+        for video in (front, root / REAR_VIDEO):
+            _write_media(video, 2)
+
+        def replace_after_metadata_sync(descriptor: int) -> None:
+            real_fsync(descriptor)
+            synced = _descriptor_matches(descriptor, root / "meta/info.json")
+            if synced and not front.is_fifo():
+                front.unlink()
+                os.mkfifo(front)
+                signal.alarm(3)
+
+        error = f"Camera video changed after validation: {front}"
+        change = patch("os.fsync", replace_after_metadata_sync)
+        with change, pytest.raises(ValueError, match=re.escape(error)):
+            recorder.encode_replay_episode_and_cleanup(0)
+        signal.alarm(0)
+        assert front.is_fifo()
+
+
+@pytest.mark.parametrize("fn,limit_s", [
+    (_clean_recording, 30), (_manifest_fifo_at_open, 30),
+    (_save_during_sync, 45), (_save_during_cleanup, 45),
+    (_video_fifo_during_sync, 30),
+])
+def test_cleanup(root: Path, fn: Callable[[Path], None], limit_s: int) -> None:
+    root = Path(os.path.relpath(root)) if fn is _clean_recording else root
+    process = get_context("spawn").Process(target=fn, args=(root,))
+    process.start()
+    process.join(limit_s)
+    if process.is_alive():
+        process.kill()
+        process.join()
+        pytest.fail(f"Blocked in {fn.__name__}")
+    assert process.exitcode == 0
+
+
+@pytest.mark.parametrize("relative", ["meta/info.json", NEXT_TABLE])
+def test_changed_episode(root: Path, relative: str) -> None:
+    with _preserve_pngs(root) as recorder:
+        path = root / relative
+        if relative == NEXT_TABLE:
+            data, msg = (root / FIRST_TABLE).read_bytes(), re.escape(str(path))
+        else:
+            info = dict(json.loads(path.read_text()), total_episodes=2)
+            data, msg = json.dumps(info).encode(), r"info.json|episodes.jsonl"
+        path.write_bytes(data)
+        with pytest.raises(ValueError, match=msg):
+            recorder.encode_replay_episode_and_cleanup(0)
+    assert path.read_bytes() == data
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_rescan_needs_other_table(tmp_path: Path, directory: bool) -> None:
+    root = _saved_root(tmp_path, 2)
+    with _preserve_pngs(root, 2) as recorder:
+        other = root / NEXT_TABLE
+        other.unlink()
+        _link_front_video_backup(root)
+        if directory:
+            other.mkdir()
+            _write_media(root / REAR_VIDEO, 2)
+        error = "not a regular file" if directory else "Missing dataset media"
+        message = f"{error}: {re.escape(str(other))}"
+        with pytest.raises(ValueError, match=message):
+            recorder.encode_replay_episode_and_cleanup(0)
+
+
+def test_changed_video_blocks_consolidation(root: Path) -> None:
+    with _preserve_pngs(root) as recorder:
+        real_consolidate = recorder.dataset.consolidate
+        video = root / FRONT_VIDEO
+        message = f"Dataset media changed after validation: {video}"
+
+        def corrupt_video(**options: bool) -> None:
+            real_consolidate(**options)
+            video.write_bytes(b"video changed")
+
+        change = patch.object(recorder.dataset, "consolidate", corrupt_video)
+        with change, pytest.raises(ValueError, match=re.escape(message)):
+            recorder.consolidate(run_compute_stats=True)
+
+
+def _replay_manifest(
+    path: Path, count: int, ids: list[int], save: Mock | None = None
+) -> int:
+    env, source = Mock(num_envs=2, device="cpu"), Mock()
+    env.observation_manager.compute.return_value = {"policy": {}}
+    recorder = env.lerobot_recorder
+    recorder._discard_first_n_frames, recorder._discard_last_n_frames = 1, 0
+    episode = source.load_episode.return_value
+    episode.data = {"actions": torch.zeros(3, 14)}
+    episode.get_action.return_value = episode.data["actions"][0]
+    episode.get_initial_state.return_value = {}
+    episode.get_state.return_value = {}
+    recorder.episode_count = count
+
+    def advance(_limit: int, **_options: int) -> None:
+        recorder.episode_count += 1
+
+    recorder.save_streamed_replay_episode = save or advance
+    return replay_state_batches(env, Mock(), source, DEMOS, ids, [], Mock(),
+                                manifest_path=path)
+
+
+def _validate_saved_replay(root: Path, count: int = 1, start: int = 0) -> None:
+    src, actions = Mock(), torch.tensor([[0.0], [10.0], [20.0]]).expand(3, 14)
+    src.load_episode.return_value.data = {"actions": actions}
+    ids = list(range(start, start + count))
+    validate_replay_prefix(root, src, DEMOS, ids, count, 1, 0)
+
+
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+@pytest.mark.parametrize("operation", ["repair", "create", "resume", "append"])
+def test_manifest_preserves_linked_video(
+    root: Path, link: Callable[[Path, Path], None], operation: str
+) -> None:
+    _clean_recording(root)
+    front, manifest = root / FRONT_VIDEO, root / "meta/replay_sources.jsonl"
+    original = front.read_bytes()
+    if operation == "repair":
+        link(front, root / "meta/replay_sources.jsonl.tmp")
+        _validate_saved_replay(root, start=1)
+        expected = dict(SECOND_ROW, episode_index=0, recovered_after_save=True)
+        assert json.loads(manifest.read_text()) == expected
+    else:
+        link(front, manifest)
+        with pytest.raises(ValueError, match="private regular file"):
+            _validate_saved_replay(root)
+        ids = [0] if operation == "append" else []
+        with pytest.raises(ValueError, match="private regular file"):
+            _replay_manifest(manifest, int(operation != "create"), ids)
+    assert front.read_bytes() == original
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_manifest_linked_at_open(tmp_path: Path, count: int) -> None:
+    manifest, backup = tmp_path / "replay_sources.jsonl", tmp_path / "backup"
+    manifest.write_bytes(b"keep")
+    real_open = os.open
+
+    def link_at_open(path: str, flags: int, mode: int) -> int:
+        backup.hardlink_to(path)
+        return real_open(path, flags, mode)
+
+    error = pytest.raises(ValueError, match="private regular file")
+    with patch("os.open", link_at_open), error:
+        _replay_manifest(manifest, count, [0])
+    assert backup.read_bytes() == manifest.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("data,detail", [
+    (b"", "prefix has 0 rows, expected 1 or 2"),
+    (LINE_1 + LINE_2 + b"\n{}", "prefix has 3 rows, expected 1 or 2"),
+    *((LINE_1 + bad, "invalid JSON") for bad in [b"{", b"\xff", b"[" * 10000]),
+    (LINE_1 + b"null", "episode_index"), (LINE_1 + b"{}", "episode_index"),
+    (LINE_1 + b'{"source_episode_id":99,' + LINE_2[1:], "source_episode_id"),
+    *((LINE_1 + json.dumps({**SECOND_ROW, k: v}).encode(), k) for k, v in [
+        ("episode_index", True), ("source_episode_id", 0), ("env_id", -1),
+        ("rendered_frames", 2), ("retained_frames", 1),
+        ("recovered_after_save", "false"), ("source_episode_name", "demo_0"),
+    ]),
+    (LINE_1 + b'{"env_id":NaN,' + LINE_2[1:], "NaN"),
+])
+def test_invalid_manifest(tmp_path: Path, data: bytes, detail: str) -> None:
+    path = _saved_root(tmp_path, 2) / "meta/replay_sources.jsonl"
+    path.write_bytes(data)
+    loc = ": " if detail.startswith("prefix") else ":2.*"
+    with pytest.raises(ValueError, match=re.escape(str(path)) + loc + detail):
+        _validate_saved_replay(path.parents[1], 2)
+
+
+@pytest.mark.parametrize("failure", [
+    "read", "fstat", "getxattr", "fchown", "fchmod", "mode",
+    "file", "replace", "dir", "clash",
+])
+def test_retry_manifest_repair(root: Path, failure: str) -> None:
+    manifest = root / "meta/replay_sources.jsonl"
+    row, complete = MANIFEST_ROW.encode(), (MANIFEST_ROW + "\n").encode()
+    manifest.write_bytes(row)
+    manifest.chmod(0o640)
+    stale = root / "meta/.replay_sources.jsonl.x.tmp"
+    stale.write_bytes(b"keep")
+    sync = os.fsync
+    name = manifest if failure == "getxattr" else None
+    fault_error = OSError(errno.EIO, "interrupted", name)
+
+    def interrupt(fd: int) -> None:
+        directory = _descriptor_matches(fd, manifest.parent)
+        if failure == ("dir" if directory else "file"):
+            raise fault_error
+        sync(fd)
+
+    error, message, code = OSError, "interrupted", errno.EIO
+    if failure == "clash":
+        mock = patch("simscale.utils.replay.uuid4", return_value=Mock(hex="x"))
+        error, message, code = FileExistsError, "replay_sources", errno.EEXIST
+    elif failure == "read":
+        source = Mock(read=Mock(side_effect=fault_error))
+        mock = patch("simscale.utils.recorders._open_regular_file",
+                     return_value=nullcontext(source))
+    elif failure == "mode":
+        def wrong_mode(fd: int, _: int) -> None:
+            os.chmod(fd, 0o600)
+        mock = patch("os.fchmod", wrong_mode)
+        error, message, code = PermissionError, "Cannot preserve", errno.EPERM
+    elif failure in {"dir", "file"}:
+        mock = patch("os.fsync", interrupt)
+    else:
+        mock = patch(f"os.{failure}", side_effect=fault_error)
+    with mock, pytest.raises(error, match=message) as err:
+        _validate_saved_replay(root)
+    assert err.value.errno == code
+    target = Path(err.value.filename)
+    if failure not in {"mode", "dir", "getxattr", "read", "fstat"}:
+        assert target.parent == manifest.parent
+        assert target.match(".replay_sources.jsonl.*.tmp")
+    else:
+        assert target == (manifest.parent if failure == "dir" else manifest)
+    assert manifest.read_bytes() == (complete if failure == "dir" else row)
+    assert manifest.stat().st_mode & 0o777 == 0o640
+    assert list(stale.parent.glob(".replay_sources.jsonl.*.tmp")) == [stale]
+    _validate_saved_replay(root)
+    assert manifest.read_bytes() == complete
+    assert manifest.stat().st_mode & 0o777 == 0o640
+    assert stale.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("kind", ["access", "default", "unsupported"])
+def test_manifest_acl(root: Path, kind: str) -> None:
+    path = root / "meta/replay_sources.jsonl"
+    path.write_text(MANIFEST_ROW)
+    if kind == "unsupported":
+        with patch("os.getxattr", side_effect=OSError(errno.ENOTSUP, "ACL")):
+            _validate_saved_replay(root)
+        assert path.read_text() == MANIFEST_ROW + "\n"
+        return
+    inherit, access = kind == "default", "system.posix_acl_access"
+    key = f"system.posix_acl_{kind}"
+    entries = [(1, 6, -1), (2, 4, 42), (4, 0, -1), (16, 4, -1), (32, 0, -1)]
+    acl = pack("<I", 2) + b"".join(pack("<HHi", *e) for e in entries)
+    try:
+        if inherit and access in os.listxattr(path):
+            os.removexattr(path, access)
+        os.setxattr(path.parent if inherit else path, key, acl)
+    except OSError as exc:
+        if exc.errno != errno.ENOTSUP:
+            raise
+        pytest.skip("Filesystem does not support POSIX ACLs")
+    operation = "os.removexattr" if inherit else "os.setxattr"
+    fault = patch(operation, side_effect=OSError(errno.EIO, "ACL", 7))
+    with fault, pytest.raises(OSError) as caught:
+        _validate_saved_replay(root)
+    assert Path(caught.value.filename).match(".replay_sources.jsonl.*.tmp")
+    _validate_saved_replay(root)
+    saved = os.getxattr(path, access) if access in os.listxattr(path) else None
+    assert saved == (None if inherit else acl)
+
+
+def test_manifest_rejects_linked_parent(tmp_path: Path) -> None:
+    path = tmp_path / "linked/replay_sources.jsonl"
+    path.parent.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match=re.escape(str(path.parent)) + "$"):
+        _replay_manifest(path, 0, [])
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("state", ["complete", "empty", "no_newline", "short"])
+@pytest.mark.parametrize("mode", [0o400, 0o600, 0o660])
+def test_resume_manifest(tmp_path: Path, state: str, mode: int) -> None:
+    count = 2 if state == "short" else 1
+    root = _saved_root(tmp_path, count)
+    manifest = root / "meta/replay_sources.jsonl"
+    row = "" if state == "empty" else MANIFEST_ROW
+    manifest.write_text(row + "\n" if state in {"complete", "short"} else row)
+    if groups := set(os.getgroups()) - {manifest.stat().st_gid}:
+        os.chown(manifest, -1, min(groups))
+    manifest.chmod(mode)
+    before = manifest.stat()
+    _validate_saved_replay(root, count)
+    deny = Mock(side_effect=PermissionError)
+    with patch("os.open", deny), patch.object(Path, "open", deny):
+        assert _replay_manifest(manifest, count, []) == 0
+    after = manifest.stat()
+    assert state != "complete" or os.path.samestat(before, after)
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+    assert after.st_mode == before.st_mode
+    assert manifest.read_bytes().endswith(b"\n")
+    rows = [json.loads(line) for line in manifest.read_text().splitlines()]
+    assert [r["episode_index"] for r in rows] == list(range(count))
+    assert [r["source_episode_id"] for r in rows] == list(range(count))
+    assert [r["source_episode_name"] for r in rows] == DEMOS[:count]
+
+
+def test_invalid_manifest_trim(root: Path) -> None:
+    source, actions = Mock(), torch.tensor([[10.0], [20.0], [30.0]])
+    source.load_episode.return_value.data = {"actions": actions.expand(3, 14)}
+    with pytest.raises(ValueError, match=r"episode 0.*demo_1.*trim"):
+        validate_replay_prefix(root, source, DEMOS, [1], 1, 0, 2, max_steps=1)
+    assert not (root / "meta/replay_sources.jsonl").exists()
+
+
+def test_short_manifest_write(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path, 2)
+    path, write = root / "meta/replay_sources.jsonl", os.write
+    path.write_bytes(LINE_1)
+
+    def partial(fd: int, data: bytes) -> int:
+        return write(fd, data[:8])
+
+    with patch("os.write", partial), pytest.raises(OSError) as err:
+        _replay_manifest(path, 1, [1])
+    assert Path(err.value.filename) == path
+    assert path.read_bytes() == LINE_1
+    _validate_saved_replay(root, 2)
+    expected = dict(SECOND_ROW, recovered_after_save=True)
+    assert json.loads(path.read_text().splitlines()[1]) == expected
+
+
+@pytest.mark.parametrize("step", [
+    "create", "resume", "append", "file", "dir", "close_file", "close_dir",
+])
+def test_manifest_sync_failure(root: Path, step: str) -> None:
+    path = root / "meta/replay_sources.jsonl"
+    initial = int(step not in {"create", "close_file"})
+    complete = step in {"file", "dir", "close_dir"}
+    if initial:
+        path.write_text(MANIFEST_ROW + "\n")
+        path.chmod(0o400 if complete else 0o600)
+    target = path.parent if step.endswith("dir") else path
+    count = 2 if step == "append" else 1
+    save, sync = Mock(), os.fsync
+    close = step.startswith("close")
+
+    def fail(fd: int) -> None:
+        hit = (_descriptor_matches(fd, target)
+               and len(path.read_bytes().splitlines()) == count)
+        if hit and not close:
+            raise OSError(errno.EIO, "sync")
+        sync(fd)
+        if hit:
+            os.close(fd)
+
+    with patch("os.fsync", fail), pytest.raises(OSError) as err:
+        if complete:
+            _validate_saved_replay(root)
+        else:
+            ids = [1] if step == "close_file" else [1, 0]
+            _replay_manifest(path, initial, ids, save)
+    assert err.value.errno == (errno.EBADF if close else errno.EIO)
+    assert Path(err.value.filename) == target
+    assert save.call_count == count - initial
+    rows = map(json.loads, path.read_bytes().splitlines())
+    expected = [0, 1] if initial else [1]
+    assert [r["source_episode_id"] for r in rows] == expected[:count]
+
+
+def test_replay_writes_then_appends_manifest(tmp_path: Path) -> None:
+    manifest = tmp_path / "replay_sources.jsonl"
+    manifest.write_text("stale\n")
+    assert _replay_manifest(manifest, 0, [1, 0]) == 2
+    assert _replay_manifest(manifest, 2, [1]) == 1
+    assert list(map(json.loads, manifest.read_bytes().splitlines())) == [
+        dict(SECOND_ROW, episode_index=0, env_id=0),
+        dict(json.loads(MANIFEST_ROW), episode_index=1, env_id=1),
+        dict(SECOND_ROW, episode_index=2, env_id=0),
+    ]
