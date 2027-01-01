@@ -1,6 +1,7 @@
 """Replay recorded states and actions, export observations and resume saved episodes."""
 
 import errno
+import io
 import json
 import logging
 import os
@@ -11,6 +12,8 @@ from typing import Any
 from uuid import uuid4
 
 import torch
+
+_ACCESS_ACL = "system.posix_acl_access"
 
 
 def disable_replay_hdf5_recording(env):
@@ -290,27 +293,23 @@ def stack_replay_states(states: Sequence[dict], device: str) -> dict:
 
 def _access_acl(path: Path | int) -> bytes | None:
     try:
-        return os.getxattr(path, "system.posix_acl_access")
+        return os.getxattr(path, _ACCESS_ACL)
     except OSError as exc:
         if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
             raise
         return None
 
 
-def _require_private_manifest(path: Path) -> os.stat_result | None:
-    if path.parent.is_symlink() or path.is_symlink():
-        raise ValueError(f"Replay source manifest is linked: {path}")
+def _require_private_manifest(path: Path, saved: os.stat_result | None = None) -> os.stat_result | None:
+    if path.parent.is_symlink():
+        raise ValueError(f"Replay manifest directory is a symbolic link: {path.parent}")
     try:
-        saved = path.lstat()
+        saved = saved if saved is not None else path.lstat()
     except FileNotFoundError:
         return None
-    _check_manifest_file(path, saved)
-    return saved
-
-
-def _check_manifest_file(path: Path, saved: os.stat_result) -> None:
     if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
         raise ValueError(f"Replay source manifest must be a private regular file: {path}")
+    return saved
 
 
 def replay_state_batches(
@@ -352,6 +351,8 @@ def replay_state_batches(
     Returns:
         int: Number of saved episodes.
     """
+    from simscale.utils.recorders import _sync_directory
+
     recorder = env.lerobot_recorder
     _require_private_manifest(manifest_path)
     append = bool(recorder.episode_count)
@@ -359,14 +360,28 @@ def replay_state_batches(
         return 0
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     saved = 0
-    extra_flags = os.O_NOFOLLOW | os.O_NONBLOCK
     with torch.inference_mode(), open(
-        manifest_path, "a" if append else "w", encoding="utf-8",
-        opener=lambda name, flags: os.open(name, (flags & ~os.O_TRUNC) | extra_flags, 0o666),
+        manifest_path, "ab" if append else "wb", buffering=0,
+        opener=lambda name, flags: os.open(name, (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666),
     ) as manifest:
-        _check_manifest_file(manifest_path, os.fstat(manifest.fileno()))
-        if not append:
-            os.ftruncate(manifest.fileno(), 0)
+        _require_private_manifest(manifest_path, os.fstat(manifest.fileno()))
+        _sync_directory(manifest_path.parent)
+
+        def commit(row: str = "") -> None:
+            try:
+                if not append and not row:
+                    os.ftruncate(manifest.fileno(), 0)
+                start, data = manifest.tell(), row.encode("utf-8")
+                if data and os.write(manifest.fileno(), data) != len(data):
+                    manifest.truncate(start)
+                    os.fsync(manifest.fileno())
+                    raise OSError(errno.EIO, "Incomplete manifest write")
+                os.fsync(manifest.fileno())
+            except OSError as exc:
+                exc.filename = str(manifest_path)
+                raise
+
+        commit()
         for begin in range(0, len(episode_ids), env.num_envs):
             selected = list(episode_ids[begin:begin + env.num_envs])
             episodes = [dataset.load_episode(episode_names[index], "cpu") for index in selected]
@@ -412,12 +427,11 @@ def replay_state_batches(
             for slot, source_id in enumerate(selected):
                 output_id = recorder.episode_count
                 recorder.save_streamed_replay_episode(max_pending_video_encodes, env_id=slot)
-                manifest.write(json.dumps(dict(
+                commit(json.dumps(dict(
                     episode_index=output_id, source_episode_id=source_id,
                     source_episode_name=episode_names[source_id], env_id=slot,
                     rendered_frames=lengths[slot], retained_frames=lengths[slot] - discard,
                 )) + "\n")
-                manifest.flush()
                 saved += 1
     return saved
 
@@ -438,14 +452,35 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
     """
     import numpy as np
     import pyarrow.parquet as pq
+    from simscale.utils.recorders import _open_regular_file, _sync_directory, _sync_file
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"Invalid JSON number {value}")
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate JSON field")
+        return fields
 
     if count > len(ids):
         raise ValueError("Existing replay has more episodes than the requested source selection")
     manifest = root / "meta/replay_sources.jsonl"
     original = _require_private_manifest(manifest)
-    contents = manifest.read_bytes() if original is not None else b""
-    rows = [json.loads(line.decode("utf-8")) for line in contents.splitlines()]
-    needs_repair = len(rows) < count or not contents.endswith(b"\n")
+    contents = b""
+    if original is not None:
+        with _open_regular_file(manifest) as source:
+            contents = source.read()
+            if count == len(ids) and contents.endswith(b"\n"):
+                _sync_file(source.fileno(), manifest)
+                _sync_directory(manifest.parent)
+    rows = []
+    for number, line in enumerate(io.BytesIO(contents), 1):
+        try:
+            rows.append(json.loads(line.decode("utf-8"), parse_constant=reject_constant, object_pairs_hook=unique_fields))
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"{manifest}:{number}: invalid JSON record: {exc}") from exc
+    missing = len(rows) < count
     if len(rows) not in (count, max(0, count - 1)):
         raise ValueError("Replay source manifest does not match the committed episode prefix")
     info = json.loads((root / "meta/info.json").read_text())
@@ -453,6 +488,8 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
         episode = dataset.load_episode(names[source_id], "cpu")
         actions = episode.data["actions"].cpu().numpy()
         length = min(len(actions), max_steps) if max_steps is not None else len(actions)
+        if min(first, last) < 0 or length <= first + last:
+            raise ValueError(f"Cannot trim {first} leading and {last} trailing frames from {length} frames")
         expected = actions[first:length - last if last else length]
         path = root / info["data_path"].format(episode_index=output_id,
                                               episode_chunk=output_id // info["chunks_size"])
@@ -473,47 +510,49 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
                 raise ValueError(f"Existing replay episode {output_id} has different source proprioception")
         if output_id < len(rows):
             row = rows[output_id]
-            if (row["episode_index"], row["source_episode_id"], row["source_episode_name"],
-                    row["retained_frames"]) != (output_id, source_id, names[source_id], len(expected)):
-                raise ValueError(f"Replay source manifest mismatch at episode {output_id}")
+            fields = dict(episode_index=output_id, source_episode_id=source_id, source_episode_name=names[source_id],
+                          rendered_frames=length, retained_frames=len(expected))
+            for key, value in fields.items():
+                actual = row.get(key) if isinstance(row, dict) else None
+                if type(actual) is not type(value) or actual != value:
+                    raise ValueError(f"{manifest}:{output_id + 1}: expected {key}={value!r}, got {actual!r}")
+            if "env_id" in row and (type(row["env_id"]) is not int or row["env_id"] < 0):
+                raise ValueError(f"{manifest}:{output_id + 1}: invalid env_id={row['env_id']!r}")
+            if "recovered_after_save" in row and type(row["recovered_after_save"]) is not bool:
+                raise ValueError(f"{manifest}:{output_id + 1}: invalid recovered_after_save={row['recovered_after_save']!r}")
         else:
             rows.append(dict(episode_index=output_id, source_episode_id=source_id,
                              source_episode_name=names[source_id], rendered_frames=length,
                              retained_frames=len(expected), recovered_after_save=True))
-    if rows and needs_repair:
+    if rows and (missing or not contents.endswith(b"\n")):
         temporary = manifest.with_name(f".{manifest.name}.{uuid4().hex}.tmp")
         mode = 0o600 if original is not None else 0o666
-        stream = open(temporary, "x", encoding="utf-8",
-                      opener=lambda name, flags: os.open(name, flags, mode))
+        stream = open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, mode))
         target = temporary
         try:
             with stream:
-                stream.writelines(json.dumps(row) + "\n" for row in rows)
+                if contents:
+                    stream.write(contents if contents.endswith(b"\n") else contents + b"\n")
+                if missing:
+                    stream.write(json.dumps(rows[-1]).encode() + b"\n")
                 stream.flush()
                 fd = stream.fileno()
                 if original is not None:
                     os.fchown(fd, original.st_uid, original.st_gid)
-                    acl = "system.posix_acl_access"
                     access = _access_acl(manifest)
                     if access is not None:
-                        os.setxattr(fd, acl, access)
+                        os.setxattr(fd, _ACCESS_ACL, access)
                     elif _access_acl(fd) is not None:
-                        os.removexattr(fd, acl)
+                        os.removexattr(fd, _ACCESS_ACL)
                     os.fchmod(fd, stat.S_IMODE(original.st_mode))
                     if os.fstat(fd).st_mode != original.st_mode:
                         raise PermissionError(errno.EPERM, "Cannot preserve permissions", manifest)
                 os.fsync(fd)
             temporary.replace(manifest)
             target = manifest.parent
-            parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                os.fsync(parent)
-            finally:
-                os.close(parent)
+            _sync_directory(target)
         except OSError as exc:
-            if exc.errno is None:
-                exc.add_note(f"Cannot repair {manifest} at {target}")
-            elif exc.filename is None or isinstance(exc.filename, int):
+            if exc.filename is None or isinstance(exc.filename, int):
                 exc.filename = str(target)
             raise
         finally:
