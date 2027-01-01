@@ -22,6 +22,7 @@ import pytest
 import torch
 from av.error import PermissionError as AVPermissionError
 from PIL import Image
+from torch.utils.data import DataLoader
 
 from simscale.datasets.lerobot import LeRobotDataset
 from simscale.utils.recorders import LeRobotRecorderManager as Recorder
@@ -272,6 +273,22 @@ def test_lerobot_camera_playback(playback_root: Path) -> None:
             assert frame.mean().item() * 255 == pytest.approx(expected, abs=4)
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_lerobot_camera_fork_after_preview(playback_root: Path) -> None:
+    dataset = LeRobotDataset(
+        "local/recording", playback_root, local_files_only=True,
+    )
+    with av.open(str(playback_root / REAR_VIDEO)) as video:
+        preview = next(video.decode(video=0)).to_ndarray(format="rgb24")
+    loader = DataLoader[dict[str, Any]](
+        dataset, num_workers=1, multiprocessing_context="fork", timeout=10,
+        generator=torch.Generator().manual_seed(0),
+    )
+    frame = next(iter(loader))[REAR_KEY][0]
+    expected = torch.as_tensor(preview).permute(2, 0, 1).float() / 255
+    assert torch.equal(frame, expected)
+
+
 @pytest.mark.parametrize("index,offset_s", [(0, 0.00005), (1, -0.00005)])
 def test_lerobot_camera_nearest_frame(
     playback_root: Path, index: int, offset_s: float,
@@ -296,11 +313,11 @@ def test_lerobot_camera_tolerance_boundary(playback_root: Path) -> None:
 
 
 def test_lerobot_camera_timestamps(playback_root: Path) -> None:
-    offsets = [1 / 30, 0.0, -1 / 30]
+    offsets_s = [1 / 30, 0.0, -1 / 30]
     dataset = LeRobotDataset(
         "local/recording", playback_root, local_files_only=True,
         delta_timestamps={
-            REAR_KEY: offsets, "action": offsets, "timestamp": offsets,
+            REAR_KEY: offsets_s, "action": offsets_s, "timestamp": offsets_s,
             "observation.state": [0.0, 1 / 30],
         },
     )
@@ -328,10 +345,10 @@ def test_lerobot_camera_subset(tmp_path: Path) -> None:
         for _ in range(2):
             _record_frames(recorder)
             assert recorder.save_streamed_replay_episode()
-    offsets = [-1 / 30, 0.0]
+    offsets_s = [-1 / 30, 0.0]
     dataset = LeRobotDataset(
         "local/recording", root, local_files_only=True, episodes=[1],
-        delta_timestamps={REAR_KEY: offsets, "action": offsets},
+        delta_timestamps={REAR_KEY: offsets_s, "action": offsets_s},
         image_transforms=invert,
     )
     for index in (-1, 1):
@@ -420,16 +437,23 @@ def test_lerobot_camera_window_after_append(tmp_path: Path) -> None:
     assert dataset[3]["action"][:, 0].tolist() == [3, 4]
 
 
-def test_lerobot_camera_corruption(playback_root: Path) -> None:
+@pytest.mark.parametrize("has_stream,pts,message", [
+    (False, None, "No video stream"),
+    (True, None, "Missing frame timestamp"),
+    (True, 0, "Corrupt frame"),
+])
+def test_lerobot_camera_corruption(
+    playback_root: Path, has_stream: bool, pts: int | None, message: str,
+) -> None:
     dataset = LeRobotDataset(
         "local/recording", playback_root, local_files_only=True,
     )
     with patch("av.open") as opened:
         video = opened.return_value.__enter__.return_value
-        video.streams.video = [Mock(time_base=1 / 30)]
-        frame = Mock(pts=0, time=0, is_corrupt=True)
+        video.streams.video = [Mock(time_base=1 / 30)] if has_stream else []
+        frame = Mock(pts=pts, time=0, is_corrupt=pts is not None)
         video.decode.return_value = iter([frame])
-        with pytest.raises(ValueError, match="Corrupt"):
+        with pytest.raises(ValueError, match=message):
             dataset[0]
 
 

@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from av.error import EOFError as AVEOFError
 from av.error import InvalidDataError
+from av.video.reformatter import VideoReformatter
 
 _lerobot = import_module("lerobot.common.datasets.lerobot_dataset")
 
@@ -25,6 +26,7 @@ def _decode_video(
         stream = video.streams.video[0]
         video.seek(round(min(timestamps_s) / stream.time_base), stream=stream)
         decoded = video.decode(stream)
+        reformatter = VideoReformatter()
         before = after = None
         before_s = after_s = -float("inf")
         for target_s in sorted(set(timestamps_s)):
@@ -47,7 +49,9 @@ def _decode_video(
                 )
             if nearest.is_corrupt:
                 raise ValueError(f"Corrupt frame at {time_s} s in {path}")
-            rgb = nearest.to_ndarray(format="rgb24")
+            rgb = reformatter.reformat(
+                nearest, format="rgb24", threads=1
+            ).to_ndarray()
             frames[target_s] = torch.as_tensor(rgb).permute(2, 0, 1)
     batch = torch.stack([frames[t] for t in timestamps_s])
     return batch.squeeze(0).float().div_(255)
@@ -74,10 +78,10 @@ class LeRobotDataset(_lerobot.LeRobotDataset):
         if self.delta_timestamps is None:
             return data
         groups: dict[tuple[float, ...], list[str]] = {}
-        for key, offsets in self.delta_timestamps.items():
-            if not offsets:
+        for key, offsets_s in self.delta_timestamps.items():
+            if not offsets_s:
                 raise ValueError(f"Empty delta_timestamps for {key}")
-            groups.setdefault(tuple(offsets), []).append(key)
+            groups.setdefault(tuple(offsets_s), []).append(key)
         self._windows: list[tuple[list[str], Any]] = []
         for keys in groups.values():
             columns = dict.fromkeys(
@@ -100,7 +104,7 @@ class LeRobotDataset(_lerobot.LeRobotDataset):
         item: dict[str, Any] = self.hf_dataset[idx]
         episode = item["episode_index"].item()
         item["task"] = self.meta.tasks[item["task_index"].item()]
-        times = {
+        times_s = {
             key: [item["timestamp"].item()] for key in self.meta.video_keys
         }
         if self.delta_indices is not None:
@@ -115,12 +119,12 @@ class LeRobotDataset(_lerobot.LeRobotDataset):
             for keys, table in self._windows:
                 batch = table[indices[keys[0]]]
                 for key in keys:
-                    if key in times:
-                        times[key] = [float(t) for t in batch["timestamp"]]
+                    if key in times_s:
+                        times_s[key] = [float(t) for t in batch["timestamp"]]
                     else:
                         item[key] = torch.stack(batch[key])
 
-        for key, timestamps_s in times.items():
+        for key, timestamps_s in times_s.items():
             path = self.root / self.meta.get_video_file_path(episode, key)
             try:
                 item[key] = _decode_video(path, timestamps_s, self.tolerance_s)
