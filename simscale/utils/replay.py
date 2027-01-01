@@ -293,11 +293,28 @@ def stack_replay_states(states: Sequence[dict], device: str) -> dict:
 
 def _access_acl(path: Path | int) -> bytes | None:
     try:
+        if isinstance(path, Path):
+            return os.getxattr(path, _ACCESS_ACL, follow_symlinks=False)
         return os.getxattr(path, _ACCESS_ACL)
     except OSError as exc:
         if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
             raise
         return None
+
+
+def copy_permissions(path: Path, original: os.stat_result, fd: int) -> os.stat_result:
+    owner = original.st_uid, original.st_gid
+    os.fchown(fd, *owner)
+    expected = _access_acl(path)
+    if expected is not None:
+        os.setxattr(fd, _ACCESS_ACL, expected)
+    elif _access_acl(fd) is not None:
+        os.removexattr(fd, _ACCESS_ACL)
+    os.fchmod(fd, stat.S_IMODE(original.st_mode))
+    actual = os.fstat(fd)
+    if (actual.st_uid, actual.st_gid) != owner or actual.st_mode != original.st_mode or _access_acl(fd) != expected:
+        raise PermissionError(errno.EPERM, "Cannot preserve ownership or permissions", path)
+    return actual
 
 
 def _require_private_manifest(path: Path, saved: os.stat_result | None = None) -> os.stat_result | None:
@@ -543,15 +560,7 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
                     stream.flush()
                     fd = stream.fileno()
                     if original is not None:
-                        os.fchown(fd, original.st_uid, original.st_gid)
-                        access = _access_acl(manifest)
-                        if access is not None:
-                            os.setxattr(fd, _ACCESS_ACL, access)
-                        elif _access_acl(fd) is not None:
-                            os.removexattr(fd, _ACCESS_ACL)
-                        os.fchmod(fd, stat.S_IMODE(original.st_mode))
-                        if os.fstat(fd).st_mode != original.st_mode:
-                            raise PermissionError(errno.EPERM, "Cannot preserve permissions", manifest)
+                        copy_permissions(manifest, original, fd)
                     os.fsync(fd)
                 temporary.replace(manifest)
         except BaseException:
