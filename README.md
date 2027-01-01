@@ -537,6 +537,8 @@ Save LeRobot JSON metadata as UTF-8 without a byte order mark. Statistics must r
 
 Streamed replay verifies the current episode even after cleanup has removed its PNGs. Replay reads the table and videos to compute SHA-256 checksums. An immediate retry can skip decoding if the checksums match and no source frames remain. Before removing PNGs, replay checks the metadata and media paths for all published episodes. Saves can prepare frames during these checks, but they must wait to publish an episode. Each table must exist. Videos can await encoding. Each published table and existing video must be a regular file distinct from the others. A table at the next unpublished episode's path blocks cleanup. These checks can delay the next save as the recording grows.
 
+Replay reads all of `meta/episodes.jsonl` before cleanup. If the bytes it verified earlier still match, it parses only new records. If earlier bytes changed, it checks every record again.
+
 Consolidation checks the entire recording before removing any PNGs. Resume and consolidation decode every video again to catch damage after cleanup. This can take time on long recordings. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. Before deleting PNGs, it removes the pending flush marker and syncs its directory. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
 
 If a verified video exists, cleanup tolerates missing PNGs from an earlier cleanup. A directory, symbolic link or other nonregular entry at an expected frame path stops cleanup before it removes any images in that batch. Move the unexpected entry outside the recording and retry.
@@ -549,7 +551,7 @@ Before encoding, the recorder creates an empty `.publishing-<episode_index>` dir
 
 If the PNGs are incomplete or damaged, replace the disputed video from a matching backup. Verify the camera, episode, frame contents and timing before removing the empty `.publishing-<episode_index>` directory and resuming. If you cannot verify either source, keep the backup and the marker and start a new recording.
 
-If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. If a camera folder changed, verify that the folder and frames belong to the episode before restoring them.
+If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. For metadata errors, check `meta/info.json`, `meta/episodes.jsonl`, `meta/tasks.jsonl`, and `meta/stats.json` if present. If a camera folder changed, verify that the folder and frames belong to the episode before restoring them.
 
 If resume reports a timestamp mismatch between a video and its Parquet table, it leaves the video in place. Compare both files with a matching backup. Restore the damaged file before retrying.
 

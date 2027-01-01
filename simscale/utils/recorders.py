@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from functools import cached_property, partial
+from io import BytesIO
 from itertools import zip_longest
 from pathlib import Path
 from threading import Lock
@@ -1114,6 +1115,7 @@ class LeRobotRecorderManager:
         self._media_paths_lock = Lock()
         self._metadata_write_lock = Lock()
         self._last_replay_media: dict[Path, bytes] = {}
+        self._verified_episode_history: tuple[bytes, int] = (b"", 0)
         self._verified_videos: set[Path] = set()
         self._checked_video_links: dict[Path, tuple[int, ...]] = {}
         self._checked_image_tables: dict[Path, tuple[tuple[int, ...], bytes]] = {}
@@ -2440,7 +2442,9 @@ class LeRobotRecorderManager:
             raise ValueError(f"Missing task_index {sorted(declared - used)} in {path} declared by {task_source}")
         return path, state
 
-    def _check_saved_metadata(self, meta: "LeRobotDatasetMetadata", *, sync: bool = False) -> dict[Path, os.stat_result]:
+    def _check_saved_metadata(
+        self, meta: "LeRobotDatasetMetadata", *, sync: bool = False, replay: bool = False
+    ) -> dict[Path, os.stat_result]:
         from lerobot.common.datasets.utils import flatten_dict
 
         info, stats = self.root / "meta/info.json", self.root / "meta/stats.json"
@@ -2473,16 +2477,29 @@ class LeRobotRecorderManager:
                 for key in meta.camera_keys
             ):
                 raise ValueError(f"{info} does not match loaded metadata")
-            rows = [_metadata_record(episodes, data, i) for i, data in enumerate(files[episodes], 1)]
-            if len(rows) != meta.total_episodes:
-                raise ValueError(f"{episodes} has {len(rows)} entries, expected {meta.total_episodes} from {info}")
-            if json.dumps(rows, sort_keys=True) != json.dumps(meta.episodes, sort_keys=True):
+            records = files[episodes]
+            count = 0
+            if replay:
+                history = records.read()
+                prefix, count = self._verified_episode_history
+                if prefix and not prefix.endswith(b"\n") and history != prefix:
+                    prefix += b"\n"
+                if not history.startswith(prefix):
+                    prefix, count = b"", 0
+                records = BytesIO(history[len(prefix):])
+            rows = [_metadata_record(episodes, data, i) for i, data in enumerate(records, count + 1)]
+            total = count + len(rows)
+            if total != meta.total_episodes:
+                raise ValueError(f"{episodes} has {total} entries, expected {meta.total_episodes} from {info}")
+            if json.dumps(rows, sort_keys=True) != json.dumps(meta.episodes[count:], sort_keys=True):
                 raise ValueError(f"{episodes} does not match loaded episodes")
             if _read_task_map(tasks, files[tasks]) != meta.tasks:
                 raise ValueError(f"{tasks} does not match loaded tasks")
             if sync:
                 for path, source in files.items():
                     _sync_file(source.fileno(), path)
+        if replay:
+            self._verified_episode_history = history, total
         return states
 
     def _episode_sources(self, episodes: range) -> dict[Path, tuple[int, str, os.stat_result]]:
@@ -2532,7 +2549,7 @@ class LeRobotRecorderManager:
                 directories.add(parent)
                 parent = parent.parent
         with self._metadata_write_lock, flush.pop_all() as active_flush:
-            metadata = self._check_saved_metadata(meta, sync=True)
+            metadata = self._check_saved_metadata(meta, sync=True, replay=replay)
             for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
                 _sync_directory(directory)
             if replay:
