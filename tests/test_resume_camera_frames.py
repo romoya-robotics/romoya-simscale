@@ -37,11 +37,11 @@ from simscale.utils.replay import replay_state_batches, validate_replay_prefix
 from simscale.utils.video_tools import find_working_video_tools as find_tools
 from simscale.utils.video_tools import working_video_tools_on_path as on_path
 
-ACTION_STATS = json.dumps({
-    key: dict.fromkeys(("mean", "std", "min", "max"), [1.0] * size)
-    for key, size in (("action", 14), ("observation.state", 14),
-                      ("timestamp", 1))
-})
+BASE_STATS: dict[str, dict[str, list[float]]] = {
+    key: dict.fromkeys(("mean", "std", "min", "max"), [1.0] * n)
+    for key, n in [("action", 14), ("observation.state", 14), ("timestamp", 1)]
+}
+ACTION_STATS = json.dumps(BASE_STATS)
 NEXT_TABLE = "data/chunk-000/episode_000001.parquet"
 DEMOS = ["demo_0", "demo_1"]
 MANIFEST_ROW = json.dumps({
@@ -2907,6 +2907,7 @@ def test_queued_replay_keeps_first_error(rec: Recorder, stage: str) -> None:
     f"videos/chunk-000/{REAR_KEY}", "data", "data/chunk-000", ".", "..",
     FIRST_TABLE, "alter_stats", "alter_mp4",
     "interrupt", "cleanup", "final", "removed", "encode", "published",
+    "other_video",
 ])
 def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
     root = _saved_root(tmp_path, 2)
@@ -2916,6 +2917,9 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
         stats.write_text(ACTION_STATS)
     late = {"alter_stats": stats, "alter_mp4": root / FRONT_VIDEO}
     target = late.get(case, (root / case).resolve())
+    if case == "other_video":
+        target = (root / FRONT_VIDEO).with_name("episode_000001.mp4")
+        _write_media(target, 2)
     if case == "interrupt":
         target = root / FIRST_TABLE
     if case in ("cleanup", "final", "removed"):
@@ -2937,6 +2941,8 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
         if case == "removed":
             armed = not marker.exists()
         if armed and case not in late and _descriptor_matches(fd, target):
+            if case == "other_video":
+                assert not metadata_synced
             if case == "interrupt":
                 assert marker.is_file()
                 raise KeyboardInterrupt(str(target))
@@ -3593,11 +3599,10 @@ def test_cleanup_waits_for_next_save(tmp_path: Path, fail: bool) -> None:
         assert not (root / REAR_IMAGES).exists()
         pending = list(root.rglob("*.png"))
         assert len(pending) == 4
+        published = flushed.index(root / "meta/info.json")
         for path in pending:
             assert path in flushed
-            assert path.parent in flushed[
-                flushed.index(path) + 1:flushed.index(root / "meta/info.json")
-            ]
+            assert path.parent in flushed[flushed.index(path) + 1:published]
 
 
 @pytest.mark.parametrize("mode", ["inline", "consolidate", "replay"])
@@ -5591,28 +5596,6 @@ def test_pending_video_sources(tmp_path: Path, damage: str) -> None:
         assert _png_contents(root) == original
 
 
-@pytest.mark.parametrize("missing", ["mean", "std", "min", "max"])
-@pytest.mark.parametrize("replay", [True, False])
-def test_missing_stat(root: Path, missing: str, replay: bool) -> None:
-    original = _png_contents(root)
-    path = root / "meta/stats.json"
-    stats = json.loads(ACTION_STATS)
-    del stats["action"][missing]
-    path.write_text(json.dumps(stats))
-    with closing(_recorder(root, resume=True)) as rec:
-        reason = rf"stats\.json.*action.*{missing}"
-        with pytest.raises(ValueError, match=reason):
-            if replay:
-                rec.encode_replay_episode_and_cleanup(0)
-            else:
-                rec.consolidate()
-        assert _png_contents(root) == original
-        rec.consolidate(run_compute_stats=True)
-    assert not list(root.rglob("*.png"))
-    saved = json.loads(path.read_text())["action"]
-    assert {"mean", "std", "min", "max"} <= saved.keys()
-
-
 @pytest.mark.parametrize("target", [NEXT_TABLE, "data", "."])
 @pytest.mark.parametrize("close", [False, True])
 def test_failed_table_flush(root: Path, target: str, close: bool) -> None:
@@ -5642,7 +5625,7 @@ def test_failed_table_flush(root: Path, target: str, close: bool) -> None:
     assert len(_png_contents(root)) == 8
 
 
-@pytest.mark.parametrize("failure", ["changed", "flush", "mode", "close"])
+@pytest.mark.parametrize("failure", ["edit", "swap", "flush", "mode", "close"])
 def test_info_replacement_failure(root: Path, failure: str) -> None:
     info = root / "meta/info.json"
     info.chmod(0o2640)
@@ -5655,8 +5638,9 @@ def test_info_replacement_failure(root: Path, failure: str) -> None:
         sync(fd)
         path = Path(f"/proc/self/fd/{fd}").readlink()
         if path.name == "info.json" and path != info:
-            if failure == "changed":
-                info.write_text("{}")
+            if failure in ("edit", "swap"):
+                info.rename(root / "original.json")
+                info.write_bytes(b"{}" if failure == "edit" else before)
             else:
                 failed.append(str(path))
                 if failure == "flush":
@@ -5668,11 +5652,11 @@ def test_info_replacement_failure(root: Path, failure: str) -> None:
 
     fault = (patch("os.fchmod", drop_group_id) if failure == "mode"
              else patch("os.fsync", interrupt))
-    error = ValueError if failure == "changed" else OSError
+    error = ValueError if failure in ("edit", "swap") else OSError
     failure_check = pytest.raises(error, match=r"info\.json")
     with _preserve_pngs(root) as rec, fault, failure_check as caught:
         rec.consolidate()
-    assert info.read_bytes() == (b"{}" if failure == "changed" else before)
+    assert info.read_bytes() == (b"{}" if failure == "edit" else before)
     if failure == "mode":
         assert info.stat().st_mode & 0o7777 == 0o2640
     if failure in ("flush", "close"):
@@ -5688,8 +5672,7 @@ def test_info_replacement_failure(root: Path, failure: str) -> None:
 def test_info_mode(root: Path, mode: int, unsupported: bool) -> None:
     info = root / "meta/info.json"
     info.chmod(mode)
-    error = OSError(errno.ENOTSUP, "Operation not supported")
-    acl = patch("os.getxattr", side_effect=error)
+    acl = patch("os.getxattr", side_effect=OSError(errno.ENOTSUP, "ACL"))
     recorder = closing(_recorder(root, resume=True))
     with recorder as rec, acl if unsupported else nullcontext():
         rec.consolidate()
@@ -5697,27 +5680,38 @@ def test_info_mode(root: Path, mode: int, unsupported: bool) -> None:
     assert not list(root.rglob("*.png"))
 
 
-@pytest.mark.parametrize("feature,width", [
-    ("action", 0), ("action", 1), ("action", 13), (REAR_KEY, 1),
-    ("observation.state", None), ("all", None),
+@pytest.mark.parametrize("replay", [True, False])
+@pytest.mark.parametrize("key,stats", [
+    *[(f"action.*{missing}", BASE_STATS | {"action": {
+        k: v for k, v in BASE_STATS["action"].items() if k != missing
+    }}) for missing in BASE_STATS["action"]],
+    *[(k, BASE_STATS | {k: dict.fromkeys(BASE_STATS["action"], [0.0] * n)})
+      for k, n in [("action", 0), ("action", 1), ("action", 13),
+                   (REAR_KEY, 1)]],
+    ("observation.state", {k: BASE_STATS[k] for k in ("action", "timestamp")}),
+    ("action", {}),
+    ("x", BASE_STATS | {"x": {}}),
 ])
-def test_invalid_stats(root: Path, feature: str, width: int | None) -> None:
-    stats = json.loads(ACTION_STATS)
-    if width is not None:
-        stats[feature] = dict.fromkeys(stats["action"], [0.0] * width)
-    elif feature == "all":
-        stats.clear()
-    else:
-        del stats[feature]
-    (root / "meta/stats.json").write_text(json.dumps(stats))
-    key = "action" if feature == "all" else feature
-    reason = rf"stats\.json.*{key}"
-    with _preserve_pngs(root) as rec:
-        with pytest.raises(ValueError, match=reason):
-            rec.encode_replay_episode_and_cleanup(0)
-        with pytest.raises(ValueError, match=reason):
-            rec.consolidate()
+def test_invalid_stats(
+    root: Path, key: str, stats: dict[str, object], replay: bool,
+) -> None:
+    original = _png_contents(root)
+    path = root / "meta/stats.json"
+    path.write_text(json.dumps(stats))
+    before = (root / "meta/info.json").stat()
+    with closing(_recorder(root, resume=True)) as rec:
+        with pytest.raises(ValueError, match=rf"stats\.json.*{key}"):
+            if replay:
+                rec.encode_replay_episode_and_cleanup(0)
+            else:
+                rec.consolidate()
+        assert _png_contents(root) == original
+        assert os.path.samestat(before, (root / "meta/info.json").stat())
         assert not (root / "meta/metadata.json").exists()
+        rec.consolidate(run_compute_stats=True)
+    assert not list(root.rglob("*.png"))
+    saved = json.loads(path.read_text())["action"]
+    assert {"mean", "std", "min", "max"} <= saved.keys()
 
 
 @pytest.mark.parametrize("field", ["mean", "q01", "q99"])
@@ -5727,8 +5721,7 @@ def test_double_stats_width(tmp_path: Path, field: str) -> None:
     with closing(Recorder("local/test", str(root), features=schema)) as rec:
         _record_frames(rec)
         assert rec.save_episode()
-    stats = json.loads(ACTION_STATS)
-    del stats["observation.state"]
+    stats = {k: BASE_STATS[k].copy() for k in ("action", "timestamp")}
     stats["action"][field] = [0.0] * 13
     (root / "meta/stats.json").write_text(json.dumps(stats))
     rec = Recorder("local/test", str(root), features=schema, resume=True)

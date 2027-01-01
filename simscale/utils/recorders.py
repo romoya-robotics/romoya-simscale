@@ -719,11 +719,9 @@ def _check_stat_fields(path: Path, meta: "LeRobotDatasetMetadata") -> None:
         if "float" in spec["dtype"] and feature not in stats:
             raise ValueError(f"{path} is missing statistics for {feature!r}")
     for feature, values in stats.items():
-        missing = set(required).difference(values if isinstance(values, dict) else ())
-        if missing:
+        if missing := set(required).difference(values if isinstance(values, dict) else ()):
             raise ValueError(f"{path} feature {feature!r} is missing statistics {sorted(missing)}")
-        spec = meta.features.get(feature, {})
-        shape = (3, 1, 1) if feature in meta.camera_keys else tuple(spec.get("shape", ()))
+        shape = (3, 1, 1) if feature in meta.camera_keys else tuple(meta.features.get(feature, {}).get("shape", ()))
         for key, value in values.items():
             if not isinstance(value, torch.Tensor) or not value.numel() or not torch.isfinite(value).all():
                 raise ValueError(f"{path} feature {feature!r} requires nonempty finite {key}")
@@ -778,6 +776,18 @@ def _sync_directory(directory: Path) -> None:
     finally:
         with _report_io_path(directory):
             os.close(descriptor)
+
+
+def _sync_media(path: Path, root: Path, synced: set[Path]) -> None:
+    with _report_io_path(path), _open_regular_file(path) as source:
+        _sync_file(source.fileno(), path)
+    for directory in path.parents:
+        if directory in synced:
+            break
+        _sync_directory(directory)
+        synced.add(directory)
+        if directory == root.parent:
+            break
 
 
 def _same_info(saved: dict, current: dict) -> bool:
@@ -959,10 +969,7 @@ class RecordingDataset(LeRobotDataset):
         root = self.root.resolve()
         table = root / self.meta.get_data_file_path(episode_index)
         with self.flushing(PENDING_TABLE_FLUSH) as marker:
-            with _report_io_path(table), _open_regular_file(table) as source:
-                _sync_file(source.fileno(), table)
-            for directory in (table.parent, table.parent.parent, root, root.parent):
-                _sync_directory(directory)
+            _sync_media(table, root, set())
             marker.unlink()
 
     def check_times(
@@ -1146,6 +1153,7 @@ class LeRobotRecorderManager:
         self._last_replay_media: dict[Path, bytes] = {}
         self._verified_episode_history: tuple[bytes, int] = (b"", 0)
         self._verified_videos: set[Path] = set()
+        self._synced_videos: dict[Path, tuple[int, ...]] = {}
         self._checked_video_links: dict[Path, tuple[int, ...]] = {}
         self._checked_image_tables: dict[Path, tuple[tuple[int, ...], bytes]] = {}
         self._media_path_signature = None
@@ -2190,14 +2198,16 @@ class LeRobotRecorderManager:
             path = self.dataset._get_image_file_path(episode_index, key, frame_index)
             if path.is_symlink():
                 raise OSError(f"Unsafe camera image symlink: {path}")
-            with _report_io_path(path), ExitStack() as stack:
-                try:
-                    image = stack.enter_context(_open_regular_file(path))
-                except FileNotFoundError as exc:
-                    raise OSError(f"Missing {path}, PNGs {image_count}/{expected_frames}") from exc
-                data = image.read()
-                if sync:
-                    _sync_file(image.fileno(), path)
+            image = None
+            try:
+                with _report_io_path(path), _open_regular_file(path) as image:
+                    data = image.read()
+                    if sync:
+                        _sync_file(image.fileno(), path)
+            except FileNotFoundError as exc:
+                if image is not None:
+                    raise
+                raise OSError(f"Missing {path}, PNGs {image_count}/{expected_frames}") from exc
             self._check_camera_png(data, path, height, width)
         if image_count != expected_frames:
             raise OSError(f"{image_dir} has PNGs {image_count}/{expected_frames}")
@@ -2478,7 +2488,8 @@ class LeRobotRecorderManager:
         return path, state
 
     def _check_saved_metadata(
-        self, meta: "LeRobotDatasetMetadata", *, sync: bool = False, replay_media: dict[Path, os.stat_result] | None = None
+        self, meta: "LeRobotDatasetMetadata", *, sync: bool = False, check_stats: bool = False,
+        replay_media: dict[Path, os.stat_result] | None = None,
     ) -> dict[Path, os.stat_result]:
         from lerobot.common.datasets.utils import flatten_dict
 
@@ -2487,7 +2498,7 @@ class LeRobotRecorderManager:
         self._check_metadata_targets()
         with ExitStack() as stack:
             files = {path: stack.enter_context(_open_regular_file(path)) for path in (info, episodes, tasks)}
-            if sync and (meta.stats or stats.exists()):
+            if (check_stats or sync) and (meta.stats or stats.exists()):
                 files[stats] = stack.enter_context(_open_regular_file(stats))
             states = {path: os.fstat(source.fileno()) for path, source in files.items()}
             if stats in files:
@@ -2520,7 +2531,8 @@ class LeRobotRecorderManager:
                 raise ValueError(f"{info} does not match loaded metadata")
             records = files[episodes]
             count = 0
-            if replay_media is not None:
+            replay = replay_media is not None
+            if replay:
                 history = records.read()
                 prefix, count = self._verified_episode_history
                 if prefix and not prefix.endswith(b"\n") and history != prefix:
@@ -2541,7 +2553,7 @@ class LeRobotRecorderManager:
             if sync:
                 for path, source in files.items():
                     _sync_file(source.fileno(), path)
-        if replay_media is not None:
+        if replay:
             self._verified_episode_history = history, total
         return states
 
@@ -2620,6 +2632,7 @@ class LeRobotRecorderManager:
                     raise error from restore_error
                 raise
             active_flush.close()
+            self._synced_videos.update((p, _file_state(s)) for p, s in media.items() if p.suffix == ".mp4")
             self._remove_verified_images(image_dirs)
 
     def _remove_verified_images(self, image_dirs: Mapping[Path, tuple[int, str, os.stat_result]]) -> None:
@@ -2637,6 +2650,7 @@ class LeRobotRecorderManager:
         self._validate_media_paths(meta, meta.total_episodes)
         self._check_write_target(self.root / meta.get_data_file_path(meta.total_episodes))
         missing: list[tuple[int, str, Path]] = []
+        synced: set[Path] = set()
         identities: dict[tuple[int, int], Path] = {}
         parents: set[Path] = set()
         keys = (None, *meta.video_keys)
@@ -2659,6 +2673,9 @@ class LeRobotRecorderManager:
                     if not stat.S_ISREG(saved.st_mode):
                         raise ValueError(f"Dataset media is not a regular file: {path}")
                     _register_media(identities, path, saved)
+                    if key is not None and path not in current and self._synced_videos.get(path) != _file_state(saved):
+                        _sync_media(path, self.root.resolve(), synced)
+                        self._synced_videos[path] = _file_state(saved)
         for index, key, video in missing:
             try:
                 self._check_camera_sequence(index, key, meta.episodes[index]["length"], sync=True)
@@ -3022,9 +3039,7 @@ class LeRobotRecorderManager:
                     self.dataset.consolidate(run_compute_stats=run_compute_stats, keep_image_files=True)
                 finally:
                     meta.root, meta.info = previous_root, previous_info
-                stats = info.with_name("stats.json")
-                if meta.stats or stats.exists():
-                    _check_stat_fields(stats, meta)
+                replacement = None
                 if meta.video_keys:
                     with _report_io_path(staged), _open_regular_file(staged) as source:
                         if not _same_info(_metadata_record(staged, source.read()), updated):
@@ -3035,8 +3050,10 @@ class LeRobotRecorderManager:
                             _sync_file(source.fileno(), staged)
                             source.close()
                             marker.unlink()
-                    if _file_state(original) != _file_state(self._check_saved_metadata(meta)[info]):
-                        raise ValueError(f"Metadata changed during consolidation: {info}")
+                current = self._check_saved_metadata(meta, check_stats=True)
+                if _file_state(original) != _file_state(current[info]):
+                    raise ValueError(f"Metadata changed during consolidation: {info}")
+                if replacement is not None:
                     try:
                         staged.replace(info)
                         meta.info = updated
