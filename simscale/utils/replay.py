@@ -7,6 +7,7 @@ import logging
 import os
 import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -291,6 +292,16 @@ def stack_replay_states(states: Sequence[dict], device: str) -> dict:
     return combine(states, "state")
 
 
+@contextmanager
+def _report_io_path(path: Path) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno is not None and (exc.filename is None or isinstance(exc.filename, int)):
+            exc.filename = str(path)
+        raise
+
+
 def _access_acl(path: Path | int) -> bytes | None:
     try:
         return os.getxattr(path, _ACCESS_ACL)
@@ -364,11 +375,12 @@ def replay_state_batches(
         manifest_path, "ab" if append else "wb", buffering=0,
         opener=lambda name, flags: os.open(name, (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666),
     ) as manifest:
-        _require_private_manifest(manifest_path, os.fstat(manifest.fileno()))
+        with _report_io_path(manifest_path):
+            _require_private_manifest(manifest_path, os.fstat(manifest.fileno()))
         _sync_directory(manifest_path.parent)
 
         def commit(row: str = "") -> None:
-            try:
+            with _report_io_path(manifest_path):
                 if not append and not row:
                     os.ftruncate(manifest.fileno(), 0)
                 start, data = manifest.tell(), row.encode("utf-8")
@@ -377,9 +389,6 @@ def replay_state_batches(
                     os.fsync(manifest.fileno())
                     raise OSError(errno.EIO, "Incomplete manifest write")
                 os.fsync(manifest.fileno())
-            except OSError as exc:
-                exc.filename = str(manifest_path)
-                raise
 
         commit()
         for begin in range(0, len(episode_ids), env.num_envs):
@@ -471,7 +480,7 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
     original = _require_private_manifest(manifest)
     contents = b""
     if original is not None:
-        with _open_regular_file(manifest) as source:
+        with _report_io_path(manifest), _open_regular_file(manifest) as source:
             contents = source.read()
             if count == len(ids) and contents.endswith(b"\n"):
                 _sync_file(source.fileno(), manifest)
@@ -484,14 +493,16 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
             raise ValueError(f"{manifest}:{number}: invalid JSON record: {exc}") from exc
     missing = len(rows) < count
     if len(rows) not in (count, max(0, count - 1)):
-        raise ValueError("Replay source manifest does not match the committed episode prefix")
+        expected_rows = f"{count - 1} or {count}" if count else "0"
+        raise ValueError(f"{manifest}: prefix has {len(rows)} rows, expected {expected_rows}")
     info = json.loads((root / "meta/info.json").read_text())
     for output_id, source_id in enumerate(ids[:count]):
         episode = dataset.load_episode(names[source_id], "cpu")
         actions = episode.data["actions"].cpu().numpy()
         length = min(len(actions), max_steps) if max_steps is not None else len(actions)
         if min(first, last) < 0 or length <= first + last:
-            raise ValueError(f"Cannot trim {first} leading and {last} trailing frames from {length} frames")
+            raise ValueError(f"Replay episode {output_id} ({names[source_id]}): cannot trim {first} leading "
+                             f"and {last} trailing frames from {length} frames")
         expected = actions[first:length - last if last else length]
         path = root / info["data_path"].format(episode_index=output_id,
                                               episode_chunk=output_id // info["chunks_size"])
@@ -510,10 +521,10 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
             ], axis=1)[first:length - last if last else length]
             if not np.array_equal(saved_state, expected_state):
                 raise ValueError(f"Existing replay episode {output_id} has different source proprioception")
+        fields = dict(episode_index=output_id, source_episode_id=source_id, source_episode_name=names[source_id],
+                      rendered_frames=length, retained_frames=len(expected))
         if output_id < len(rows):
             row = rows[output_id]
-            fields = dict(episode_index=output_id, source_episode_id=source_id, source_episode_name=names[source_id],
-                          rendered_frames=length, retained_frames=len(expected))
             for key, value in fields.items():
                 actual = row.get(key) if isinstance(row, dict) else None
                 if type(actual) is not type(value) or actual != value:
@@ -523,40 +534,33 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
             if "recovered_after_save" in row and type(row["recovered_after_save"]) is not bool:
                 raise ValueError(f"{manifest}:{output_id + 1}: invalid recovered_after_save={row['recovered_after_save']!r}")
         else:
-            rows.append(dict(episode_index=output_id, source_episode_id=source_id,
-                             source_episode_name=names[source_id], rendered_frames=length,
-                             retained_frames=len(expected), recovered_after_save=True))
+            rows.append(dict(fields, recovered_after_save=True))
     if rows and (missing or not contents.endswith(b"\n")):
         temporary = manifest.with_name(f".{manifest.name}.{uuid4().hex}.tmp")
         mode = 0o600 if original is not None else 0o666
         stream = open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, mode))
-        target = temporary
         try:
-            with stream:
-                if contents:
-                    stream.write(contents if contents.endswith(b"\n") else contents + b"\n")
-                if missing:
-                    stream.write(json.dumps(rows[-1]).encode() + b"\n")
-                stream.flush()
-                fd = stream.fileno()
-                if original is not None:
-                    os.fchown(fd, original.st_uid, original.st_gid)
-                    access = _access_acl(manifest)
-                    if access is not None:
-                        os.setxattr(fd, _ACCESS_ACL, access)
-                    elif _access_acl(fd) is not None:
-                        os.removexattr(fd, _ACCESS_ACL)
-                    os.fchmod(fd, stat.S_IMODE(original.st_mode))
-                    if os.fstat(fd).st_mode != original.st_mode:
-                        raise PermissionError(errno.EPERM, "Cannot preserve permissions", manifest)
-                os.fsync(fd)
-            temporary.replace(manifest)
-            target = manifest.parent
-            _sync_directory(target)
-        except OSError as exc:
-            if exc.filename is None or isinstance(exc.filename, int):
-                exc.filename = str(target)
+            with _report_io_path(temporary):
+                with stream:
+                    if contents:
+                        stream.write(contents if contents.endswith(b"\n") else contents + b"\n")
+                    if missing:
+                        stream.write(json.dumps(rows[-1]).encode() + b"\n")
+                    stream.flush()
+                    fd = stream.fileno()
+                    if original is not None:
+                        os.fchown(fd, original.st_uid, original.st_gid)
+                        access = _access_acl(manifest)
+                        if access is not None:
+                            os.setxattr(fd, _ACCESS_ACL, access)
+                        elif _access_acl(fd) is not None:
+                            os.removexattr(fd, _ACCESS_ACL)
+                        os.fchmod(fd, stat.S_IMODE(original.st_mode))
+                        if os.fstat(fd).st_mode != original.st_mode:
+                            raise PermissionError(errno.EPERM, "Cannot preserve permissions", manifest)
+                    os.fsync(fd)
+                temporary.replace(manifest)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
             raise
-        finally:
-            if target == temporary:
-                temporary.unlink(missing_ok=True)
+        _sync_directory(manifest.parent)

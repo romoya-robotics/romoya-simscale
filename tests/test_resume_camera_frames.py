@@ -4869,7 +4869,8 @@ def test_manifest_linked_at_open(tmp_path: Path, count: int) -> None:
 
 
 @pytest.mark.parametrize("data,detail", [
-    (b"", "prefix"), (LINE_1 + LINE_2 + b"\n{}", "prefix"),
+    (b"", "prefix has 0 rows, expected 1 or 2"),
+    (LINE_1 + LINE_2 + b"\n{}", "prefix has 3 rows, expected 1 or 2"),
     *((LINE_1 + bad, "invalid JSON") for bad in [b"{", b"\xff", b"[" * 10000]),
     (LINE_1 + b"null", "episode_index"), (LINE_1 + b"{}", "episode_index"),
     (LINE_1 + b'{"source_episode_id":99,' + LINE_2[1:], "source_episode_id"),
@@ -4883,13 +4884,14 @@ def test_manifest_linked_at_open(tmp_path: Path, count: int) -> None:
 def test_invalid_manifest(tmp_path: Path, data: bytes, detail: str) -> None:
     path = _saved_root(tmp_path, 2) / "meta/replay_sources.jsonl"
     path.write_bytes(data)
-    location = "" if detail == "prefix" else rf"{re.escape(str(path))}:2.*"
-    with pytest.raises(ValueError, match=location + detail):
+    loc = ": " if detail.startswith("prefix") else ":2.*"
+    with pytest.raises(ValueError, match=re.escape(str(path)) + loc + detail):
         _validate_saved_replay(path.parents[1], 2)
 
 
 @pytest.mark.parametrize("failure", [
-    "getxattr", "fchown", "fchmod", "mode", "file", "replace", "dir", "clash",
+    "read", "fstat", "getxattr", "fchown", "fchmod", "mode",
+    "file", "replace", "dir", "clash",
 ])
 def test_retry_manifest_repair(root: Path, failure: str) -> None:
     manifest = root / "meta/replay_sources.jsonl"
@@ -4912,6 +4914,10 @@ def test_retry_manifest_repair(root: Path, failure: str) -> None:
     if failure == "clash":
         mock = patch("simscale.utils.replay.uuid4", return_value=Mock(hex="x"))
         error, message, code = FileExistsError, "replay_sources", errno.EEXIST
+    elif failure == "read":
+        source = Mock(read=Mock(side_effect=fault_error))
+        mock = patch("simscale.utils.recorders._open_regular_file",
+                     return_value=nullcontext(source))
     elif failure == "mode":
         def wrong_mode(fd: int, _: int) -> None:
             os.chmod(fd, 0o600)
@@ -4925,7 +4931,7 @@ def test_retry_manifest_repair(root: Path, failure: str) -> None:
         _validate_saved_replay(root)
     assert err.value.errno == code
     target = Path(err.value.filename)
-    if failure not in {"mode", "dir", "getxattr"}:
+    if failure not in {"mode", "dir", "getxattr", "read", "fstat"}:
         assert target.parent == manifest.parent
         assert target.match(".replay_sources.jsonl.*.tmp")
     else:
@@ -5008,8 +5014,8 @@ def test_resume_manifest(tmp_path: Path, state: str, mode: int) -> None:
 def test_invalid_manifest_trim(root: Path) -> None:
     source, actions = Mock(), torch.tensor([[10.0], [20.0], [30.0]])
     source.load_episode.return_value.data = {"actions": actions.expand(3, 14)}
-    with pytest.raises(ValueError, match="trim"):
-        validate_replay_prefix(root, source, DEMOS, [0], 1, 0, 2, max_steps=1)
+    with pytest.raises(ValueError, match=r"episode 0.*demo_1.*trim"):
+        validate_replay_prefix(root, source, DEMOS, [1], 1, 0, 2, max_steps=1)
     assert not (root / "meta/replay_sources.jsonl").exists()
 
 
