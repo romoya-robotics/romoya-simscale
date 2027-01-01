@@ -184,6 +184,21 @@ simscale-agentic/simscale-datasets/
 
 </div>
 
+**Play a local LeRobot v2.0 recording**
+
+Use SimScale's `LeRobotDataset` to read camera frames with PyAV. The pinned LeRobot reader calls `torchvision.io.VideoReader`, which the simulator's torchvision version lacks. Set `root` to the folder that contains `meta/info.json`.
+
+```python
+from simscale.datasets.lerobot import LeRobotDataset
+
+dataset = LeRobotDataset("local/recording", root="path/to/recording", local_files_only=True)
+sample = dataset[0]
+for camera in dataset.meta.video_keys:
+    print(camera, sample[camera].shape)
+```
+
+Each camera returns a float32 RGB tensor with shape `(3, height, width)` and values in `[0, 1]`.
+
 **Dataset coverage by task and source**
 
 <div align="center">
@@ -332,6 +347,18 @@ If the first joint readings differ from the reset pose, replay checks the later 
 
 If the log says `Replay timing is ambiguous`, compare the named episode's first moving frame with the source before using the export. The observed joints fit both layouts and the first state matches the initial scene. Replay assumes the recorder saved states before each action. If it saved them afterward and the first action changed nothing, motion can appear one frame early.
 
+Batched replay records each saved episode in `meta/replay_sources.jsonl` and syncs the row to disk before saving the next episode. Keep this manifest in a regular file without hard links or symbolic links. The `meta/` directory cannot be a symbolic link.
+
+To resume a stopped export, repeat the original command with `--resume`. This requires `--replay_mode state`, `--state_render_only`, and a batch size greater than one.
+
+If `meta/info.json` reports zero episodes, `meta/episodes.jsonl` must be empty or missing. Use the actual dataset directory because the recorder refuses to move a symbolic link. It moves the dataset to a backup beside the output folder, prints the backup path, and starts fresh without parsing the old manifest.
+
+If the dataset contains saved episodes, replay checks them against the source. It rejects invalid JSON, duplicate keys, mismatched source IDs or frame counts, extra rows, and gaps of more than one row. If all requested episodes are saved and the manifest is complete, replay can finish with a read-only manifest. Appending episodes requires write access to the manifest.
+
+Replay can restore a missing final row or newline. Repair needs write access to `meta/`. When replacing an existing manifest, replay preserves its owner, group, permission bits, and POSIX access control list. If repair stops midway, it can leave a `.replay_sources.jsonl.*.tmp` file. Resume ignores these files.
+
+If replay cannot restore those permissions or sync the temporary file to disk, the original manifest stays in place. If replay cannot sync the `meta/` directory after replacement, the repaired manifest is already in place. Fix the access or storage problem and retry with `--resume`.
+
 With `--state_render_only --camera_renderer isaac_rtx --device cuda:0`, replay uses Isaac Lab’s transform conversion to keep camera views aligned with recorded poses between physics steps. Physics stays on the GPU.
 
 To watch the replay on a machine with a display, omit `--headless`. Keep `--enable_cameras` to record the camera views.
@@ -418,21 +445,37 @@ If recovery stops midway, repeat the same `--resume` command. A forced stop can 
 
 LeRobot records H.264 video with YUV 4:2:0 chroma subsampling. The recorded width and height must be positive and even. Set `--image_downsample_factor` to a positive integer. The default camera features use the sensor dimensions divided by this factor, rounded down. At 320 × 240, a factor of 7 gives 45 × 34 and the recorder rejects it before opening the dataset. A factor of 8 gives 40 × 30.
 
-For custom video features, specify the final RGB shape as a list or tuple of Python integers in the order `(height, width, 3)`. The recorder downsamples the input image and checks it against that shape. For a 92 × 68 input and a factor of 2, declare `(34, 46, 3)`.
+For custom video features, specify the final RGB shape as a list or tuple of Python integers in the order `(height, width, 3)`. Use `["height", "width", "channels"]` for the video axis names. The recorder downsamples the input image and checks it against that shape. For a 92 × 68 input and a factor of 2, declare `(34, 46, 3)`.
 
-LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. Camera write tests also use the `lavfi` input and the `png` encoder. CI checks additional capabilities for camera recovery tests, including MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `jpeg2000` and `libx264rgb` encoders.
+For embedded RGB images, use positive dimensions in the same order. For channels first, declare `(3, height, width)` with axis names `["channels", "height", "width"]`. Both layouts accept `channel` as an alias for `channels`. If you omit axis names or leave them empty, the recorder uses height, width, channel order. New datasets store axis names as a list so LeRobot can load the camera layout. The input pixels still use height, width, channel order. Only video dimensions must be even. On resume, keep the same channel order even if both layouts have the same shape.
+
+The `processing` section of `meta/metadata.json` includes `rgb_encoding` only for datasets with video.
+
+LeRobot needs `ffmpeg` with `libx264` and MP4 output, plus `ffprobe`. Set `SIMSCALE_FFMPEG_DIR` to the directory containing both executables to select an installation. The CI probe also checks the `lavfi` input, MOV output, `-fps_mode passthrough`, `-enc_time_base` and the `aac`, `png`, `jpeg2000` and `libx264rgb` encoders.
 
 Overlapping encodes in one process share the same FFmpeg directory. Wait for active encodes to finish before selecting a different directory.
 
-Before publishing an episode, the recorder flushes the new Parquet table and its parent directories to disk. Episode saves reject occupied frame, table and video destinations. They also reject symlinks in those paths inside the dataset. Episode saves and consolidation reject hard links to metadata files.
+Before publishing an episode, the recorder flushes the Parquet table and its parent directories to disk. Episode saves reject occupied frame, table and video destinations and symlinks in those paths inside the dataset. Table and video folders inside the dataset must not end in `.mp4` or `.parquet` because LeRobot counts matching folders as files during consolidation. Episode saves and consolidation reject hard links to metadata files.
 
-Before calling `LeRobotDataset.add_frame`, the recorder checks frame destinations and camera folders. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. After fixing either problem, Python callers can retry the streamed replay flush or save on the same recorder.
+Before calling `LeRobotDataset.add_frame`, the recorder checks each available RGB array against the declared dimensions after downsampling. It checks every frame destination and tests camera folder access at the start of each generation save and each streamed flush. If a file occupies the destination, move it outside the dataset. If the folder check fails, restore write access. If either check fails, Python callers can fix the problem and retry the streamed replay flush or save on the same recorder. A write can still fail after these checks.
 
-If an action or state fails the finite-value check, retrying sends the same invalid frame. Correct the source data and replay into a new folder.
+When you resume a dataset with at least one saved episode, the open dataset determines which cameras and numeric columns to save. Listing only a subset in `features` does not remove the others. Supply the pixels for each stored camera using the original robot camera mapping.
 
-If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output, correct the cause, and replay the source into a new folder.
+If `meta/info.json` reports zero episodes, the recorder backs up the interrupted dataset and creates a new one. Use the original settings and supply the full custom schema. Passing `features={}` in this case creates a dataset without cameras or numeric observations.
 
-The replay CLI exits on these errors. After correcting the cause, rerun the command with a fresh `--output_root`.
+The recorder skips unused joint, gripper and camera tensors before converting observations to NumPy. A state-only dataset uses the action shape to count environments and ignores the action values. If the dataset includes both action and state, each retained frame must supply both, even if the resume request lists only one. The default bimanual schema stores two flat arrays of 14 values each. For each arm, provide six joint values and one separate gripper value. Alternatively, provide seven values per arm with the gripper last and omit both separate gripper observations. The recorder checks the layout of retained rows before saving them.
+
+Consolidation uses the full dataset schema for modality mappings. Both `meta/modality.json` and `meta/metadata.json` list every video camera by its saved name. For example, `observation.images.front` appears as `front`.
+
+A finite value can overflow the storage type. Integer columns reject fractional values. Boolean columns accept only zero and one. For integer state columns, the recorder preserves exact joint and gripper values even when the input types differ. It converts each valid row to the column type before combining frames. A numeric conversion error identifies the element, source value and storage type. Retrying a streamed replay sends the same invalid frame. A numeric conversion error during generation blocks further saves on that recorder.
+
+For custom numeric columns, check how LeRobot reads the saved values. Parquet preserves `uint64` values of `2**63` or larger, but the pinned LeRobot reader converts integers to signed 64-bit tensors and consolidation can fail. With PyTorch’s default settings, the reader converts `double` values to 32-bit floats. For example, `1e40` is finite in Parquet and becomes infinity in the tensor.
+
+If `add_frame` raises, it may already have buffered values or written some camera images. Do not retry on that recorder. The same applies if an accepted frame’s PNG is missing or damaged. Preserve the failed output and correct the cause.
+
+For generation, follow the `--resume` checks above to keep paired episodes when the settings are unchanged. Use a separate folder if the fix changes the settings or dataset schema, or if you cannot verify the pairing.
+
+The replay CLI exits on these errors. After correcting the cause, follow the [recovery instructions](#recovering-an-interrupted-recording) below.
 
 Generation and streamed replay decode each camera image before publishing episode metadata. Each source must be a regular **8-bit RGB PNG** with the camera height and width in `meta/info.json`. Grayscale, indexed-color, RGBA and 16-bit files fail this check. Retained action and state values must be finite before and after conversion to the dataset’s storage type. LeRobot stores `float` as 32-bit and `double` as 64-bit.
 
@@ -442,51 +485,95 @@ Choose a recording folder whose full path contains none of `::`, `$`, `*`, `?` o
 
 Use the actual folder name, including any `%` characters. The recorder escapes them for FFmpeg when it builds the input pattern. Do not double them yourself.
 
-LeRobot reads episode data from `data/<folder>/<file>.parquet`. Every table must appear exactly once in the Hugging Face Datasets `train` split. A name such as `train-training-000000.parquet` can match twice. Use ordinary names such as `data/custom/row_000000.parquet`. Avoid hidden paths, folders starting with `__`, and split names such as `test` or `validation` in folders and filenames. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record. After writing a custom table, the recorder checks the training split again before publishing the episode. If that fails, stop the recorder. Back up the unpublished table and PNGs. Check that the template matches the saved tables and move the unpublished files outside the dataset before restarting with a corrected template. Consolidation checks the order of saved tables only. Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
+LeRobot reads episode data from `data/<folder>/<file>.parquet`. Every table must appear exactly once in the Hugging Face Datasets `train` split. A name such as `train-training-000000.parquet` can match twice. Use ordinary names such as `data/custom/row_000000.parquet`. Avoid hidden paths, folders starting with `__`, and split names such as `test` or `validation` in folders and filenames. Table paths must sort in episode order, including the next episode when you resume. Use enough leading zeros in custom templates for the largest index you plan to record.
 
-Declare image and video shapes as `(height, width, 3)` with positive integer dimensions. Video height and width must be even.
+For custom paths, the recorder checks that each new table belongs at the end of the training split before publishing the episode. It reuses the previous table’s split check when only the values of ASCII digits change, as in `row_000009.parquet` to `row_000010.parquet`. It also reuses the check for a hexadecimal suffix such as `row_000009.parquet` to `row_00000a.parquet` in the same folder. The suffix must start the filename or follow a dash, period, underscore or space. This shortcut excludes `data/data/`, where Datasets recognizes sharded filenames. Other changes trigger a fresh scan.
 
-Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single names. LeRobot counts folders ending in `.mp4` or `.parquet` as media, so avoid those suffixes in folder names and camera keys. Camera keys also cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. Even an empty file blocks a new PNG, table or video write. Metadata write targets cannot be symlinks or hard links.
+Consolidation checks the order of saved tables only. Resume also checks the next path. Before checking the training split, resume moves any unpublished table at that path to quarantine. It restores the table if the split check fails.
+
+If an append fails the split check or the next path sorts before a saved table, repair the paths before appending again.
+
+1. Stop the recorder and back up the entire dataset, including the PNGs. Work on a copy. Changing `data_path` alone leaves existing tables under their old names.
+2. Use the original `data_path` in `meta/info.json` and the episode indices in `meta/episodes.jsonl` to identify the saved tables. Move any unpublished table outside the dataset. It does not count as a saved episode. If you cannot verify which tables belong to saved episodes, stop and restore a known good backup.
+3. Choose a template that keeps every table in the training split and sorts in episode order. For example, use `data/repaired/row_{episode_index:06d}.parquet` in a new folder for indices below one million.
+4. Move each saved table to its new path using its original episode index. Never overwrite an existing file. Set `data_path` in `meta/info.json` to the new template.
+5. Resume with the original recording settings. Verify the saved episode count before appending.
+
+Video paths must end in lowercase `.mp4` and stay outside `data/`, `images/`, `.resume_quarantine/`, and `meta/`.
+
+Use a distinct path inside the dataset for each camera and episode. Camera feature keys must be single filenames without null bytes. LeRobot counts folders ending in `.mp4` or `.parquet` as media, so avoid those suffixes in folder names and camera keys. Camera keys also cannot end in the reserved cleanup suffixes `.pending-cleanup`, `.mp_` or `.parque_`. Media paths cannot contain `..` or pass through symlinks. If a file blocks a parent directory, move that file outside the recording before resuming. Even an empty file blocks a new PNG, table or video write. Metadata write targets cannot be symlinks or hard links.
 
 Resume rejects conflicting paths in `meta/info.json` before loading the dataset. Resume and cleanup both reject camera videos that share a file through hard links. A hard link to a backup outside the dataset is fine.
 
+Streamed replay checks for worker errors before flushing images and again before saving episode metadata. It can flush images while the previous video encodes. When the queue is full, the next streamed save waits for space before it commits the episode. Switching to `save_episode()` waits for outstanding replay encodes. Switching back to streamed replay waits for pending saves before flushing frames.
+
+If the encoder fails, later queued episodes keep their PNGs. The recorder saves each episode before submitting it for encoding. If submission stops before the recorder registers the job, the PNGs stay in place. After registration, the worker can finish and remove the PNGs after verifying the videos, even if you interrupt the save.
+
+If you interrupt a streamed save while waiting for image writes or queue space, retry it before recording more frames. Once any frames have been flushed, you cannot discard that episode, restart recording or switch to `save_episode()` until you finish the streamed save. You can also close the recorder and reopen the dataset to replay the missing episode.
+
+For single-environment replay, an image queue can fill partway through a flush. If slot zero still has frames to write, finish its save before recording in another environment. If all retained frames have already been flushed, you can retry slot zero even when another environment has buffered frames. Those frames remain available for a separate save.
+
+A failed streamed save blocks further saves on that recorder once LeRobot starts consuming the episode buffer. This includes failures before it writes the episode table and interruptions while printing the final status after a successful save. The recorder waits for pending encodes to finish or fail before reporting the save error. If encoding also fails, the traceback shows both errors. Flushing frames, saving, waiting for encoding, consolidating and closing report the failure again.
+
+An earlier encoder error can stop the current save before it commits, even if you see PNGs. Close the recorder and fix the cause. Follow the [recovery steps](#recovering-an-interrupted-recording) if metadata verification failed. In Python, reopen with `resume=True` and check `episode_count` against the expected number of saved episodes. Replay only missing episodes. Call `consolidate()` to rebuild missing videos for saved episodes.
+
+Before encoding, streamed replay checks the video paths for the current episode. Consolidation checks the paths for all saved episodes. These checks create missing output directories, which can remain empty if a later check fails. If a file blocks a camera directory, move it outside the dataset. If the recorder cannot create a video, check write and search (execute) permissions on its parent directory. Keep the source PNGs in place while you fix the problem and retry.
+
 #### Checks before removing source images
+
+Run consolidation as the owner of `meta/info.json` with access to its group. When you call `LeRobotRecorderManager.consolidate()`, the recorder writes updated video information to a temporary file under `meta/.video-info-*/`. It checks and flushes the file before replacing `meta/info.json`. If the write fails or the recorder cannot preserve the owner, group, mode or POSIX access control list, the previous file and source images stay in place. Asynchronous saves submitted during consolidation wait until it finishes before writing frames or publishing metadata. Other metadata writes can still stop partway through. Keep a backup outside the recording.
 
 Consolidation and streamed replay recheck the PNG sequence before encoding a missing video. For cameras stored as images, every Parquet row must contain a decodable 8-bit RGB PNG with the declared dimensions. The Hugging Face image feature must enable decoding and leave the mode unset or use `RGB`. The decoded dimensions must still match after applying EXIF orientation. Resume checks each embedded image before LeRobot loads the table, even if its source file is gone. It compares the bytes with each remaining PNG.
 
-Before deleting source PNGs, the recorder checks that episode and frame numbers match the Parquet rows and that timestamps start at zero and agree with the decoded videos. Consolidation verifies every episode, including those whose PNGs replay already removed. Cleanup leaves unrelated files in place. Every numbered PNG path that still exists must be a regular file, even when the video already exists. When you resume streamed replay, the recorder verifies all saved episodes before removing their remaining PNGs in one batch. Allow space for any missing videos alongside those PNGs. Newly recorded episodes still undergo cleanup individually.
+Resume and consolidation check every Parquet table, even after PNG cleanup. They verify episode numbers, frame numbers and global row indices. They reject nulls and nonfinite values. Each episode must list exactly the tasks its rows use, once each. Each task must appear in `meta/tasks.jsonl`.
 
-If a check fails, pause writes and back up the recording, including the remaining PNGs. Use the path in the error to identify what needs repair.
+In Parquet validation errors, `row` counts from zero within the episode. The `index` column counts from zero across the dataset. On resume, LeRobot can reject a damaged table before the recorder reports a row.
 
-- For a damaged table, restore the matching Parquet file from the same run.
-- If resume rejects a video during decoding or format checks, it checks the source PNGs before moving that video to `.resume_quarantine/`. Run `consolidate()` to rebuild it. If a decodable video disagrees with the table timestamps, resume stops before quarantine. Verify the table first. If the table is correct and you have every original PNG, move the mismatched video outside the recording, reopen with `resume=True` and run `consolidate()`. If the PNGs are incomplete, restore the video from a matching backup or start a new recording.
-- If only `meta/stats.json` is damaged, stop the recorder and move that file outside the dataset. Reopen the recorder and run `consolidate(run_compute_stats=True)` to regenerate it. If you reuse existing statistics, each saved feature needs nonempty, finite `mean`, `std`, `min` and `max` values. For floating-point features, the shapes must match `meta/info.json`.
-- For damaged `meta/info.json`, `meta/episodes.jsonl` or `meta/tasks.jsonl`, restore the affected files from a backup that matches the saved tables and videos. Reopen the recorder after restoring metadata. If you cannot verify a match, preserve the original and start a new run in a different folder.
-- For a disk flush error, follow the storage recovery steps below before you reopen the recording.
+Before saving and on readback, the recorder checks each timestamp against `frame_index / fps` seconds. Each timestamp and each gap between consecutive frames must be within 0.1 ms of the expected value. The recorder also checks gaps using LeRobot's arithmetic. LeRobot rounds floating-point timestamps to 32 bits before subtracting them. Integer timestamps must fit both the saved column and LeRobot's signed 64-bit integers. LeRobot subtracts them before rounding the gap.
 
-Before deletion, the recorder checks global row indices, task indices, nulls and nonfinite values. It flushes the tables, videos, LeRobot metadata and their directories to disk. It then rechecks their state and the camera folders. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave only some images removed. Keep other writers out of the recording until cleanup finishes.
+Video lookup requires a floating-point timestamp column. Each video timestamp must differ from its table timestamp by **less than 0.1 ms**. The difference must also stay below the limit when LeRobot rounds both timestamps and the limit to 32-bit floats in seconds. Resume checks both conditions before rebuilding missing videos.
 
-Each episode must list exactly the tasks used in its table, with no duplicates or unused entries. All tasks must be in `meta/tasks.jsonl`. Each video timestamp must differ from the corresponding table timestamp by less than 0.1 ms. The recorder compares their exact stored values.
+The recorder encodes each missing video in a temporary directory beside its destination. It decodes the result before publishing it without overwriting an existing file. Before deleting source PNGs, replay and consolidation decode the published video again to catch damage after publication. Use storage that supports hard links or the Linux `renameat2` operation with `RENAME_NOREPLACE`. If encoding fails, keep the PNGs and any previously verified videos. An abrupt stop can leave a `.encoding-*/video.MP4` file beside the destination. Once the recorder has stopped, move leftover staging directories outside the recording before copying or uploading it. Never use a staged file as a finished video.
 
-If encoding or the first video and table checks fail, the recorder moves new videos from that episode’s attempt to `.resume_quarantine/`. Existing videos stay in place. If quarantine fails, move the named file outside the dataset. For an encoding failure during consolidation, fix the cause and retry `consolidate()` on the same recorder if the metadata is intact. Consolidation writes updated video information to a temporary file before replacing `meta/info.json`. If that write fails, the previous file stays in place. Correct the write error and retry consolidation. For a disk flush error, follow the steps below. After a background replay failure, stop and follow the replay recovery instructions below.
+Save LeRobot JSON metadata as UTF-8 without a byte order mark. Each entry in `meta/stats.json` must include nonempty `mean`, `std`, `min` and `max` values. Statistics must remain finite when PyTorch loads them. The recorder computes statistics for every feature whose dtype contains `float`. If the file exists, it must cover those features. The four values and any `q01` and `q99` quantiles must match the declared numeric feature shape, including for `double`. Optional RGB camera statistics must have shape `(3, 1, 1)`.
 
-Consolidate as the owner of `meta/info.json` with permission to use its group. If the recorder cannot preserve the owner, group, mode or POSIX access control list, it leaves the live file and the source images in place.
+With `--resume`, batched replay verifies all saved episodes before it removes any remaining source PNGs in one batch. Leave space for the rebuilt videos alongside those PNGs. Replay cleans up new episodes individually.
 
-A forced stop can leave a `meta/.video-info-*/` directory. The recorder reads the live `meta/info.json` and ignores the staged copy. After stopping the writer and verifying the live file, you can remove the leftover staging directory.
+On Linux, replay can reuse path checks for consecutive episodes with complete videos. It watches media directories and video files on the same local ext2, ext3, ext4, XFS, or tmpfs device. Replay checks all paths again if a watched path changes, the mount table changes, or watches are unavailable. Keep other writers out of the recording for the whole session. Inotify can miss memory-mapped writes. Consolidation always checks all paths.
 
-After a disk flush error, stop the recorder. A second flush can succeed even if the first write lost data. The recorder tries to save the failed path in `meta/.cleanup-sync-failed`. This file blocks resume and cleanup. If the marker is missing or incomplete, use the path in the original error. A path under `meta/.video-info-*/` identifies the temporary file. A failed flush there leaves the live `meta/info.json` intact. Repair the storage before removing the marker and reopening the dataset. Restore or rewrite any affected live files first. For a directory error, verify the directory and its contents against a backup.
+Streamed replay verifies the current episode even after cleanup has removed its PNGs. Replay reads the table and videos to compute SHA-256 checksums. An immediate retry can skip decoding if the checksums match and no source frames remain. Before removing PNGs, replay checks the metadata and media paths for all published episodes. Saves can prepare frames during these checks, but they must wait to publish an episode. Each table must exist. Before flushing shared metadata, replay checks and flushes the source PNGs and directories for every missing video. It also flushes other episodes’ existing videos and their parent directories unless it has already flushed those files in this session and their file state still matches. A long queue increases this work. Keep the default of one pending encode to limit repeated reads. Each published table and existing video must be a regular file distinct from the others. A table at the next unpublished episode's path blocks cleanup. These checks can delay the next save as the recording grows.
 
-Save JSON metadata as UTF-8 without a byte order mark. Replay checks saved statistics for nonfinite values after loading them. Repeating cleanup rechecks the episode even if all its PNGs are gone. An immediate retry can reuse the last verification if the table and videos are unchanged. Final consolidation always decodes the videos again.
+Replay reads all of `meta/episodes.jsonl` before cleanup. If the bytes it verified earlier still match, it parses only new records. If earlier bytes changed, it checks every record again.
 
-Before removing any PNGs, replay waits for an active save and checks the metadata and media paths for all published episodes. Each table must exist. Each existing video must be a separate regular file. If a video is missing, replay requires the complete set of valid source PNGs for that camera and episode. Replay also rejects a table at the next unpublished episode’s path.
+Consolidation checks the entire recording before removing any PNGs. Resume and consolidation decode every video again to catch damage after cleanup. This can take time on long recordings. The recorder flushes the batch's tables and videos, the shared LeRobot metadata, and their directories to disk. It then rechecks their state and the camera folders. Before deleting PNGs, it removes the pending flush marker and syncs its directory. A failed check or flush preserves the source images for that batch. A failure during deletion itself can leave some images removed. Cleanup leaves unrelated files in place. Keep other writers out of the recording until cleanup finishes.
 
-Replay compares the saved episode history with the bytes it already verified. It parses new records after an append and rechecks the history if earlier bytes change. Final consolidation checks the full history again. Reading this file takes longer as the dataset grows and can delay the next save.
-
-On Linux, replay can watch media directories and reuse path checks for earlier episodes with complete videos. This requires inotify and a local ext2, ext3, ext4, XFS or tmpfs device that matches the mount table. Other filesystems, including Btrfs, use full scans. It still checks every episode from the first missing video onward. If replay detects a deletion, a move, an attribute change or a mount change, it scans all published paths again. It also scans all paths when notifications are unavailable. This can slow replay on large recordings. Final consolidation checks every path regardless of notification support.
+If a verified video exists, cleanup tolerates missing PNGs from an earlier cleanup. A directory, symbolic link or other nonregular entry at an expected frame path stops cleanup before it removes any images in that batch. Move the unexpected entry outside the recording and retry.
 
 Move extra `.mp4` and `.parquet` files or directories out of `images/` and `.resume_quarantine/` before consolidation. LeRobot counts those names across the dataset.
 
 #### Recovering an interrupted recording
+
+Before encoding, the recorder creates an empty `.publishing-<episode_index>` directory in the camera folder under `images/`. It removes the directory after publishing the video. If the marker remains, stop the recorder and back up the recording. Move any unexpected contents of the marker directory outside the dataset. If the video also exists, resume stops. Verify the complete PNG sequence before moving the disputed video outside the dataset. Leave the empty marker in place, then resume and consolidate to rebuild the video.
+
+If the PNGs are incomplete or damaged, replace the disputed video from a matching backup. Verify the camera, episode, frame contents and timing before removing the empty `.publishing-<episode_index>` directory and resuming. If you cannot verify either source, keep the backup and the marker and start a new recording.
+
+If a check fails, stop the recorder and back up the recording, including all remaining PNGs. Restore damaged tables and metadata from a matching backup before reopening the recording. For metadata errors, check `meta/info.json`, `meta/episodes.jsonl`, `meta/tasks.jsonl`, and `meta/stats.json` if present. If a camera folder changed, verify that the folder and frames belong to the episode before restoring them.
+
+A forced stop can leave a `meta/.video-info-*/` directory. After you stop the writer and verify the live `meta/info.json`, remove the leftover directory. If only `meta/stats.json` is damaged, move it outside the recording. Reopen the recorder and call `consolidate(run_compute_stats=True)` to regenerate the statistics.
+
+If resume reports a timestamp mismatch between a video and its Parquet table, it leaves the video in place. Compare both files with a matching backup. Restore the damaged file before retrying.
+
+If a video is missing or resume moved it to `.resume_quarantine/`, check the PNGs for that camera and episode. With a complete set of valid PNGs, run consolidation after resuming to rebuild the video. If any frames are missing or damaged, restore the video or its source frames from a matching backup before resuming.
+
+If a table occupies the next unpublished episode's path, back it up before resuming. Replay checks this path even when all source PNGs are gone.
+
+If `meta/.pending-flush` or `meta/.pending-table-flush` exists, resume stops. Generation with `--resume --save_lerobot` checks both markers before changing the paired HDF5 file or clearing the completion flag.
+
+A save creates `meta/.pending-table-flush` before flushing the new table. It removes the marker after the table and directory flushes succeed. The recorder creates `meta/.pending-flush` before it syncs the publication marker, flushes staged video information or flushes the recording for PNG cleanup. After a power loss, the marker can reappear even if the earlier flush succeeded. A failed flush blocks further saves and cleanup in that session. If storage prevents the recorder from restoring the marker, a new session cannot detect the failure.
+
+If either marker remains or a flush fails, stop the writer and back up the recording. Repair any storage faults and verify affected files against a matching backup. A second flush can succeed even after data loss. If the failed path is unknown, check the entire recording. Restore damaged files. For a suspect video, you can instead verify every source PNG and move the video outside the dataset. Remove any remaining flush markers only after verification and repairs. Reopen the recording and run `consolidate()` to rebuild missing videos.
+
+For saved episodes, `meta/tasks.jsonl` must contain at least one task. Each task name and each index must appear exactly once. Indices must be consecutive integers starting at zero. The task count must match `total_tasks` in `meta/info.json`. Resume checks these requirements before moving files.
 
 For datasets with saved episodes, `total_videos` in `meta/info.json` must equal the episode count times the number of video cameras. This counts videos that still need encoding. If the count is wrong, restore the matching metadata from a backup.
 
@@ -494,22 +581,28 @@ Before moving any files in a dataset with saved episodes, resume compares each P
 
 When you resume a dataset with saved episodes or consolidate a recording, the recorder stops if it finds names ending in `.pending-cleanup`, `.mp_` or `.parque_` under `images/` or `.resume_quarantine/`. Streamed replay checks all camera folders for the current episode before deleting any of them. These names can come from an interrupted cleanup by a recorder that stages extra media. Stop the writer and back up the files. For confirmed staged files, remove the `.pending-cleanup` suffix or change `.mp_` to `.mp4` and `.parque_` to `.parquet`. Keep recovered extras outside the dataset so LeRobot does not count them as episodes. Never overwrite an existing file.
 
-Resume can move unpublished files to `.resume_quarantine/` before it detects a problem with another file. It checks the next episode’s configured table and video paths, including custom paths. The recorder adds `.interrupted` and a number if needed to avoid overwriting earlier copies. It shortens long names from the left to fit the filesystem limit. If a parent folder has a cleanup suffix, the recorder puts the backup directly in `.resume_quarantine/`. Keep the quarantined files until you verify recovery. Resume decodes every frame of each saved video and compares its timestamps with the episode table, even after PNG cleanup. For episodes with a decodable video, it also checks row and task indices, declared tasks, nulls and nonfinite values before moving rejected videos.
+Resume can move unpublished files to `.resume_quarantine/` before it detects a problem with another file. It checks the next episode’s configured table and video paths, including custom paths. The recorder adds `.interrupted` and a number if needed to avoid overwriting earlier copies. It shortens long names from the left to fit the filesystem limit. If a parent folder has a cleanup suffix, the recorder puts the backup directly in `.resume_quarantine/`. Keep the quarantined files until you verify recovery. Resume decodes every frame of each saved video and compares its timestamps with the episode table, even after PNG cleanup.
 
-Fix any file access, disk space or decoder problems before retrying. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. Use a new output folder for other replay modes.
+Fix any file access, disk space or decoder problems before retrying. For state replay with `--state_render_only` and `--batch_size` greater than one, retry the same command with `--resume`. Use a fresh `--output_root` for other replay modes or if you change the input or settings.
 
-For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. If `meta/info.json` reports zero episodes and `meta/episodes.jsonl` is missing or empty, resume moves the entire dataset to a backup next to the original folder. It prints the backup path and starts a fresh dataset.
+For generation, check whether LeRobot saved the episode in `meta/episodes.jsonl`. If `meta/info.json` reports zero episodes and `meta/episodes.jsonl` is missing or empty, resume moves the entire dataset to a backup next to the original folder. It prints the backup path and starts a fresh dataset. If the recording folder itself is a symbolic link, resume stops before moving it. Retry with the path to the actual folder.
 
 - **No episode entry.** If `meta/info.json` has the same episode count as `meta/episodes.jsonl`, fix the recording problem and restart with `--resume` to generate a replacement trial. PNGs alone cannot restore the trial. If the counts disagree, preserve the output and start a new run in another folder.
 - **Saved episode.** Retry with `--resume`. The recorder reuses valid videos. It checks every PNG needed to rebuild missing, damaged, or incompatible videos before moving any affected MP4 to `.resume_quarantine/`.
 
 If two expected videos share one file, verify that both original PNG sequences are complete, move the aliased MP4 paths outside the dataset, then retry `--resume` to rebuild them. Keep the moved videos until you verify playback.
 
-A replacement MP4 must have major brand `isom`, `mp41` or `mp42`, one H.264 video stream in `yuv420p` format and no audio. Every frame must decode. The resolution, frame rate, frame count and timestamps must match the recording.
+A replacement MP4 must have major brand `isom`, `mp41` or `mp42`, one H.264 video stream in `yuv420p` format and no audio. Every frame must decode. The resolution, frame rate, frame count and timestamps must match the recording. New video recordings use the same frame rate for the table and the video. If FFmpeg rounds a requested rate, the recorder prints the rate it uses. For example, `30.00001` becomes `30`, while `30000 / 1001` and `29.97` remain distinct rates.
+
+Use a finite, positive frame rate even for recordings without video. When resuming in Python, pass the original requested rate or the rate saved in `meta/info.json`. Resume keeps the saved rate. If a rebuilt video would drift out of sync, resume leaves the damaged video in place. Re-encoding at the same rate cannot correct the drift.
+
+LeRobot uses 32-bit timestamps by default. On resume, the recorder checks new timestamps in the saved column type before appending. Long episodes can exceed the timing limits. If rounding causes a failure, keep the original files and record shorter episodes in a new folder.
 
 When you restore a video, check that it belongs to the same camera, episode and run. The recorder cannot distinguish different footage with matching dimensions, format and timing. It may reuse a misplaced MP4 and delete the original PNGs. Keep a backup until you verify playback.
 
-If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. The recorder leaves the MP4 in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset. Retry generation with `--resume`. For replay, `--resume` works only with batched state-render-only replay. Keep the MP4 copy until you verify the rebuilt video.
+If the recorder reports `No decoder available` or `Cannot read camera video`, check file access and confirm that PyAV can decode the original codec. A damaged codec tag can cause the same error. If the path ends in `.encoding-*/video.MP4`, the recorder discards the temporary file and keeps the PNGs. Fix the decoder or file access problem before retrying.
+
+The recorder leaves published videos in place. If the error persists and you have all the original PNGs, move the affected MP4 outside the dataset. Keep that copy until you verify the rebuilt video. Retry generation with `--resume`. For replay, `--resume` works only with batched state-render-only replay.
 
 If a rebuild fails, inspect the camera's episode folder under `images/`. The numbered PNGs must start at zero and match the episode's `length` without gaps. A two-frame episode needs exactly `frame_000000.png` and `frame_000001.png`. Move extra frames outside the dataset. Restore missing or damaged originals from a backup and retry. If cleanup already removed the PNGs, restore the original compatible video or the complete PNG sequence. If neither is available, start a new run in a different output folder.
 
