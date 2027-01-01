@@ -44,15 +44,8 @@ MANIFEST_ROW = json.dumps({
 })
 SECOND_ROW = dict(json.loads(MANIFEST_ROW), episode_index=1,
                   source_episode_id=1, source_episode_name="demo_1")
-INVALID_SECOND_ROWS = [
-    b"{", b"\xff", b"null", b"{}", b"[" * 10000,
-    b'{"source_episode_id":99,' + json.dumps(SECOND_ROW).encode()[1:],
-    *(json.dumps({**SECOND_ROW, key: value}).encode() for key, value in [
-        ("episode_index", True), ("source_episode_id", 0), ("env_id", -1),
-        ("rendered_frames", 2), ("retained_frames", 1), ("env_id", np.nan),
-        ("recovered_after_save", "false"), ("source_episode_name", "demo_0"),
-    ]),
-]
+LINE_1 = MANIFEST_ROW.encode() + b"\n"
+LINE_2 = json.dumps(SECOND_ROW).encode()
 INVALID_PNG_FORMATS = ("gray", "rgba", "rgb48be", "pal8")
 BAD_IMAGES = ("payload", "crc", "size", *INVALID_PNG_FORMATS)
 DATASET_CLASS = "simscale.utils.recorders.RecordingDataset"
@@ -4875,18 +4868,24 @@ def test_manifest_linked_at_open(tmp_path: Path, count: int) -> None:
     assert backup.read_bytes() == manifest.read_bytes() == b"keep"
 
 
-@pytest.mark.parametrize("rows", [
-    [], [MANIFEST_ROW.encode(), json.dumps(SECOND_ROW).encode(), b"{}"],
-    *([MANIFEST_ROW.encode(), bad] for bad in INVALID_SECOND_ROWS),
+@pytest.mark.parametrize("data,detail", [
+    (b"", "prefix"), (LINE_1 + LINE_2 + b"\n{}", "prefix"),
+    *((LINE_1 + bad, "invalid JSON") for bad in [b"{", b"\xff", b"[" * 10000]),
+    (LINE_1 + b"null", "episode_index"), (LINE_1 + b"{}", "episode_index"),
+    (LINE_1 + b'{"source_episode_id":99,' + LINE_2[1:], "source_episode_id"),
+    *((LINE_1 + json.dumps({**SECOND_ROW, k: v}).encode(), k) for k, v in [
+        ("episode_index", True), ("source_episode_id", 0), ("env_id", -1),
+        ("rendered_frames", 2), ("retained_frames", 1),
+        ("recovered_after_save", "false"), ("source_episode_name", "demo_0"),
+    ]),
+    (LINE_1 + b'{"env_id":NaN,' + LINE_2[1:], "NaN"),
 ])
-def test_invalid_manifest_rows(tmp_path: Path, rows: list[bytes]) -> None:
+def test_invalid_manifest(tmp_path: Path, data: bytes, detail: str) -> None:
     path = _saved_root(tmp_path, 2) / "meta/replay_sources.jsonl"
-    path.write_bytes(b"\n".join(rows))
-    error = rf"{re.escape(str(path))}:2" if len(rows) == 2 else "prefix"
-    with pytest.raises(ValueError, match=error) as err:
+    path.write_bytes(data)
+    location = "" if detail == "prefix" else rf"{re.escape(str(path))}:2.*"
+    with pytest.raises(ValueError, match=location + detail):
         _validate_saved_replay(path.parents[1], 2)
-    if rows and b'"rendered_frames": 2' in rows[-1]:
-        assert "rendered_frames" in str(err.value)
 
 
 @pytest.mark.parametrize("failure", [
@@ -5016,9 +5015,8 @@ def test_invalid_manifest_trim(root: Path) -> None:
 
 def test_short_manifest_write(tmp_path: Path) -> None:
     root = _saved_root(tmp_path, 2)
-    path = root / "meta/replay_sources.jsonl"
-    prefix, write = MANIFEST_ROW.encode() + b"\n", os.write
-    path.write_bytes(prefix)
+    path, write = root / "meta/replay_sources.jsonl", os.write
+    path.write_bytes(LINE_1)
 
     def partial(fd: int, data: bytes) -> int:
         return write(fd, data[:8])
@@ -5026,7 +5024,7 @@ def test_short_manifest_write(tmp_path: Path) -> None:
     with patch("os.write", partial), pytest.raises(OSError) as err:
         _replay_manifest(path, 1, [1])
     assert Path(err.value.filename) == path
-    assert path.read_bytes() == prefix
+    assert path.read_bytes() == LINE_1
     _validate_saved_replay(root, 2)
     expected = dict(SECOND_ROW, recovered_after_save=True)
     assert json.loads(path.read_text().splitlines()[1]) == expected

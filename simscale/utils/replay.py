@@ -458,9 +458,11 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
         raise ValueError(f"Invalid JSON number {value}")
 
     def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("Duplicate JSON field")
+        fields: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f"Duplicate JSON field {key!r}")
+            fields[key] = value
         return fields
 
     if count > len(ids):
