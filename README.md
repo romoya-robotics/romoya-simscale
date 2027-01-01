@@ -184,6 +184,21 @@ simscale-agentic/simscale-datasets/
 
 </div>
 
+**Play a local LeRobot v2.0 recording**
+
+Use SimScale's `LeRobotDataset` to read camera frames with PyAV. The pinned LeRobot reader calls `torchvision.io.VideoReader`, which the simulator's torchvision version lacks. Set `root` to the folder that contains `meta/info.json`.
+
+```python
+from simscale.datasets.lerobot import LeRobotDataset
+
+dataset = LeRobotDataset("local/recording", root="path/to/recording", local_files_only=True)
+sample = dataset[0]
+for camera in dataset.meta.video_keys:
+    print(camera, sample[camera].shape)
+```
+
+Each camera returns a float32 RGB tensor with shape `(3, height, width)` and values in `[0, 1]`.
+
 **Dataset coverage by task and source**
 
 <div align="center">
