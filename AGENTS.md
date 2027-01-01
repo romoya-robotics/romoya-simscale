@@ -1,5 +1,14 @@
 # Rules for Codex, Claude Code, and their subagents
 
+## Deslop is required
+
+- Load Deslop before each task and whenever the task changes. Use `$deslop` in Codex and `/deslop` in Claude Code.
+- If an isolated agent cannot load skills, include the full Deslop instructions in its assignment.
+- If you cannot read the Deslop instructions, stop and report why.
+- Apply Deslop to every operation and action, including read-only and delegated work, regardless of mode.
+- Keep read-only tasks read-only. Limit edits to the task's authorized scope.
+- Before committing and before reporting completion, apply Deslop to the task's changes since the merge base with `origin/main`.
+
 ## Required standard for every change
 
 **Every change to code, documentation, or design must meet all four standards in full. Never overcomplicate a change.**
