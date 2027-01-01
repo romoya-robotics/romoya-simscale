@@ -5491,6 +5491,16 @@ def test_replay_rejects_changed_episode_history(
     assert not list(root.rglob("*.png"))
 
 
+def test_replay_accepts_reformatted_episode_history(tmp_path: Path) -> None:
+    root = _saved_root(tmp_path, 2)
+    path = root / "meta/episodes.jsonl"
+    with closing(_recorder(root, resume=True)) as rec:
+        rec.encode_replay_episode_and_cleanup(0)
+        path.write_bytes(b" " + path.read_bytes())
+        rec.encode_replay_episode_and_cleanup(1)
+    assert not list(root.rglob("*.png"))
+
+
 def test_replay_appends_to_history_without_final_newline(
     tmp_path: Path,
 ) -> None:
@@ -5502,6 +5512,14 @@ def test_replay_appends_to_history_without_final_newline(
         _record_frames(rec, 3)
         assert rec.save_episode()
         rec.wait_for_pending_saves()
+        history = path.read_bytes()
+        original = _png_contents(root)
+        for separator in (b"", b"X", b"\n\n"):
+            path.write_bytes(history.replace(b"\n", separator, 1))
+            with pytest.raises(ValueError, match=r"episodes\.jsonl"):
+                rec.encode_replay_episode_and_cleanup(1)
+            assert _png_contents(root) == original
+        path.write_bytes(history)
         rec.encode_replay_episode_and_cleanup(1)
         rec.consolidate()
     assert not list(root.rglob("*.png"))
