@@ -7,7 +7,7 @@
 - If you cannot read the Deslop instructions, stop and report why.
 - Apply Deslop to every operation and action, including read-only and delegated work, regardless of mode.
 - Keep read-only tasks read-only. Limit edits to the task's authorized scope.
-- Before committing and before reporting completion, apply Deslop to the task's changes against `main`.
+- Before committing and before reporting completion, apply Deslop to the task's changes since the merge base with `origin/main`.
 
 ## Required standard for every change
 
