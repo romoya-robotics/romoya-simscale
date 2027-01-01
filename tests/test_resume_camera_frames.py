@@ -4811,13 +4811,18 @@ def _replay_manifest(
     env, source = Mock(num_envs=2, device="cpu"), Mock()
     env.observation_manager.compute.return_value = {"policy": {}}
     recorder = env.lerobot_recorder
-    recorder._discard_first_n_frames = recorder._discard_last_n_frames = 0
+    recorder._discard_first_n_frames, recorder._discard_last_n_frames = 1, 0
     episode = source.load_episode.return_value
-    episode.data = {"actions": torch.zeros(1, 14)}
+    episode.data = {"actions": torch.zeros(3, 14)}
     episode.get_action.return_value = episode.data["actions"][0]
     episode.get_initial_state.return_value = {}
+    episode.get_state.return_value = {}
     recorder.episode_count = count
-    recorder.save_streamed_replay_episode = save or Mock()
+
+    def advance(_limit: int, **_options: int) -> None:
+        recorder.episode_count += 1
+
+    recorder.save_streamed_replay_episode = save or advance
     return replay_state_batches(env, Mock(), source, DEMOS, ids, [], Mock(),
                                 manifest_path=path)
 
@@ -5077,9 +5082,10 @@ def test_manifest_sync_failure(root: Path, step: str) -> None:
 def test_replay_writes_then_appends_manifest(tmp_path: Path) -> None:
     manifest = tmp_path / "replay_sources.jsonl"
     manifest.write_text("stale\n")
-    assert _replay_manifest(manifest, 0, [1]) == 1
-    assert _replay_manifest(manifest, 1, [0]) == 1
-    rows = [json.loads(line) for line in manifest.read_text().splitlines()]
-    assert [row["episode_index"] for row in rows] == [0, 1]
-    assert [row["source_episode_id"] for row in rows] == [1, 0]
-    assert [row["source_episode_name"] for row in rows] == ["demo_1", "demo_0"]
+    assert _replay_manifest(manifest, 0, [1, 0]) == 2
+    assert _replay_manifest(manifest, 2, [1]) == 1
+    assert list(map(json.loads, manifest.read_bytes().splitlines())) == [
+        dict(SECOND_ROW, episode_index=0, env_id=0),
+        dict(json.loads(MANIFEST_ROW), episode_index=1, env_id=1),
+        dict(SECOND_ROW, episode_index=2, env_id=0),
+    ]
