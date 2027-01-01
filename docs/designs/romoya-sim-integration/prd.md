@@ -19,7 +19,7 @@ R1 through R23 cover integrated sessions. R24 through R26 preserve standalone wo
 | ID | Acceptance criterion |
 | --- | --- |
 | R1 | The caller runs documented commands from the pinned checkout's root in its locked environment. Exchange files by absolute path without importing or patching SimScale. Command failures exit nonzero with the cause and log path. |
-| R2 | The offline [capability file](../capability-file/prd.md) lists compatible tasks, robots, controllers, compute modes, randomization, state fields, condition operators, types, and units. The caller reports all incompatible inputs and GPU layouts together and rejects them before launch. |
+| R2 | The offline [capability file](../capability-file/prd.md) lists compatible tasks, robots, controllers, compute modes, randomization, state fields, condition operators, types, and units. For the pinned revision, include supported GPU layouts across hosts (R28) and verified generator counts per GPU model for sharing (R18). The caller reports all incompatible inputs and GPU layouts together and rejects them before launch. |
 | R3 | Task YAML specifies a name, exported USD scene, objects, start ranges, instruction, success condition, and ordered subtasks per arm. Load the scene with only task-defined start poses changed. Apply R15 only during generation. |
 | R4 | Evaluate active conditions once per step per environment. `held(condition, n)` requires n consecutive true steps for positive integer n. Each `sequence(...)` stage starts fresh on its predecessor's success step. Completion persists until reset. Reset clears only that environment's progress. |
 
