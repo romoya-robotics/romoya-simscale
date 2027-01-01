@@ -13,6 +13,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from fractions import Fraction
+from functools import partial
 from importlib import import_module
 from multiprocessing import get_context
 from pathlib import Path
@@ -2937,7 +2938,9 @@ def test_flush_failure(tmp_path: Path, replay: bool, case: str) -> None:
         nonlocal stats_done, metadata_synced
         armed = case not in ("final", "published") or metadata_synced
         if case == "cleanup":
-            armed = last_video.is_file()
+            armed = last_video.is_file() and (
+                replay or (root / "meta/metadata.json").is_file()
+            )
         if case == "removed":
             armed = not marker.exists()
         if armed and case not in late and _descriptor_matches(fd, target):
@@ -3529,6 +3532,11 @@ def test_replay_file(tmp_path: Path, file: str, data: bytes, msg: str) -> None:
         camera = info["features"][REAR_KEY]
         camera["names"] = dict.fromkeys(camera["names"])
         path.write_text(json.dumps(info))
+        fault = patch("json.dump", partial(json.dump, sort_keys=True))
+        error = pytest.raises(ValueError, match=msg)
+        with _preserve_pngs(root, 2) as rec, fault, error:
+            rec.consolidate()
+        assert path.read_text() == json.dumps(info)
         data = json.dumps(info, sort_keys=True).encode()
     with closing(_recorder(root, resume=True)) as rec:
         if data.startswith(b"utf-"):
@@ -5584,12 +5592,10 @@ def test_pending_video_sources(tmp_path: Path, damage: str) -> None:
         if damage == "cleaned":
             rec.encode_replay_episode_and_cleanup(0)
             (root / FRONT_VIDEO).unlink()
+        elif damage == "partial":
+            (root / REAR_FRAME).unlink()
         else:
-            frame = root / REAR_FRAME
-            if damage == "partial":
-                frame.unlink()
-            else:
-                frame.write_bytes(b"invalid")
+            (root / REAR_FRAME).write_bytes(b"invalid")
         original = _png_contents(root)
         with pytest.raises(ValueError, match="episode_000000"):
             rec.encode_replay_episode_and_cleanup(1)
@@ -5623,6 +5629,28 @@ def test_failed_table_flush(root: Path, target: str, close: bool) -> None:
     with pytest.raises(ValueError, match="interrupted flush"):
         _recorder(root, resume=True).close()
     assert len(_png_contents(root)) == 8
+
+
+def test_replay_flushes_each_video_once(root: Path) -> None:
+    sync = os.fsync
+    videos: list[Path] = []
+
+    def track(fd: int) -> None:
+        sync(fd)
+        path = Path(f"/proc/self/fd/{fd}").readlink()
+        if path.suffix == ".mp4":
+            videos.append(path)
+
+    link = root.parent / "link"
+    link.symlink_to(root / "meta", target_is_directory=True)
+    with closing(_recorder(link / "..", resume=True)) as rec:
+        with patch("os.fsync", track):
+            rec.encode_replay_episode_and_cleanup(0)
+        expected = [root / FRONT_VIDEO, root / REAR_VIDEO]
+        assert sorted(videos) == sorted(expected)
+        assert not list(root.rglob(".encoding-*"))
+        rec.consolidate()
+    assert not list(root.rglob(".video-info-*"))
 
 
 @pytest.mark.parametrize("failure", ["edit", "swap", "flush", "mode", "close"])
@@ -5669,12 +5697,24 @@ def test_info_replacement_failure(root: Path, failure: str) -> None:
 
 @pytest.mark.parametrize("unsupported", [False, True])
 @pytest.mark.parametrize("mode", [0o600, 0o640, 0o2640])
-def test_info_mode(root: Path, mode: int, unsupported: bool) -> None:
+def test_retry_info_mode(root: Path, mode: int, unsupported: bool) -> None:
     info = root / "meta/info.json"
     info.chmod(mode)
+    replace = os.replace
+    original = _png_contents(root)
+
+    def interrupt(source: Path, target: Path) -> None:
+        replace(source, target)
+        if target == info:
+            raise KeyboardInterrupt
+
     acl = patch("os.getxattr", side_effect=OSError(errno.ENOTSUP, "ACL"))
     recorder = closing(_recorder(root, resume=True))
     with recorder as rec, acl if unsupported else nullcontext():
+        with patch("os.replace", interrupt), pytest.raises(KeyboardInterrupt):
+            rec.consolidate()
+        assert _png_contents(root) == original
+        assert info.stat().st_mode & 0o7777 == mode
         rec.consolidate()
     assert info.stat().st_mode & 0o7777 == mode
     assert not list(root.rglob("*.png"))
@@ -5754,24 +5794,6 @@ def test_info_acl(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with closing(_recorder(root, resume=True)) as rec:
         rec.consolidate()
     assert os.getxattr(info, name) == acl
-    assert not list(root.rglob("*.png"))
-
-
-def test_consolidation_interrupted_after_replace(root: Path) -> None:
-    info = root / "meta/info.json"
-    replace = os.replace
-    original = _png_contents(root)
-
-    def interrupt(source: Path, target: Path) -> None:
-        replace(source, target)
-        if target == info:
-            raise KeyboardInterrupt
-
-    with closing(_recorder(root, resume=True)) as rec:
-        with patch("os.replace", interrupt), pytest.raises(KeyboardInterrupt):
-            rec.consolidate()
-        assert _png_contents(root) == original
-        rec.consolidate()
     assert not list(root.rglob("*.png"))
 
 

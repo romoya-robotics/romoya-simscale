@@ -790,9 +790,12 @@ def _sync_media(path: Path, root: Path, synced: set[Path]) -> None:
             break
 
 
-def _same_info(saved: dict, current: dict) -> bool:
+def _same_info(saved: dict, current: dict, camera_keys: Sequence[str]) -> bool:
     normalized = json.loads(json.dumps(current))
-    return json.dumps(saved, sort_keys=True) == json.dumps(normalized, sort_keys=True)
+    return json.dumps(saved, sort_keys=True) == json.dumps(normalized, sort_keys=True) and all(
+        tuple(saved["features"][key].get("names") or ()) == tuple(current["features"][key].get("names") or ())
+        for key in camera_keys
+    )
 
 
 _FRAME_NAME = re.compile(r"frame_([0-9]{6}|[1-9][0-9]{6,})\.png")
@@ -1023,7 +1026,9 @@ class RecordingDataset(LeRobotDataset):
             folder = self._get_image_file_path(episode_index, key, 0).parent
             escaped = Path(str(folder).replace("%", "%%"))
             video.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=f".encoding-episode-{episode_index}-", dir=video.parent) as staging:
+            with tempfile.TemporaryDirectory(
+                prefix=f".encoding-episode-{episode_index}-", dir=video.parent.resolve(strict=True)
+            ) as staging:
                 marker = self.publication_marker(episode_index, key)
                 marker.mkdir(exist_ok=True)
                 if marker.is_symlink() or any(marker.iterdir()):
@@ -1203,7 +1208,7 @@ class LeRobotRecorderManager:
                         raise ValueError(f"{episodes_path} is not empty, expected zero episodes")
                     if self.root.is_symlink():
                         raise ValueError(f"Cannot back up a symlink. Resume from the dataset directory instead: {self.root}")
-                    backup = Path(tempfile.mkdtemp(prefix=".interrupted-", dir=self.root.parent))
+                    backup = Path(tempfile.mkdtemp(prefix=".interrupted-", dir=self.root.parent.resolve(strict=True)))
                     self.root.rename(backup / "dataset")
                     print(f"[LeRobotRecorder] Preserved interrupted dataset {self.root} at {backup / 'dataset'}")
 
@@ -1850,7 +1855,7 @@ class LeRobotRecorderManager:
             raise RuntimeError("Configure disk buffering before starting recording")
         if self._frame_spool is None:
             self._frame_spool = tempfile.TemporaryDirectory(
-                prefix="lerobot_frames_", dir=self.root.parent
+                prefix="lerobot_frames_", dir=self.root.parent.resolve(strict=True)
             )
         print(f"[LeRobotRecorder] Disk frame buffering: {self._frame_spool.name}")
 
@@ -2524,10 +2529,7 @@ class LeRobotRecorderManager:
                     if not torch.equal(actual, value):
                         raise ValueError(f"Statistic {key} in {stats} does not match loaded statistics")
             saved_info = _metadata_record(info, files[info].read())
-            if not _same_info(saved_info, meta.info) or any(
-                tuple(saved_info["features"][key].get("names") or ()) != tuple(meta.features[key].get("names") or ())
-                for key in meta.camera_keys
-            ):
+            if not _same_info(saved_info, meta.info, meta.camera_keys):
                 raise ValueError(f"{info} does not match loaded metadata")
             records = files[episodes]
             count = 0
@@ -2604,7 +2606,10 @@ class LeRobotRecorderManager:
                 directories.add(parent)
                 parent = parent.parent
         with self._metadata_write_lock, flush.pop_all() as active_flush:
-            metadata = self._check_saved_metadata(meta, sync=True, replay_media=media if replay else None)
+            resolved = media if root == self.root else {
+                root / path.relative_to(self.root): state for path, state in media.items()
+            }
+            metadata = self._check_saved_metadata(meta, sync=True, replay_media=resolved if replay else None)
             for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
                 _sync_directory(directory)
             if not replay:
@@ -2632,7 +2637,7 @@ class LeRobotRecorderManager:
                     raise error from restore_error
                 raise
             active_flush.close()
-            self._synced_videos.update((p, _file_state(s)) for p, s in media.items() if p.suffix == ".mp4")
+            self._synced_videos.update((p, _file_state(s)) for p, s in resolved.items() if p.suffix == ".mp4")
             self._remove_verified_images(image_dirs)
 
     def _remove_verified_images(self, image_dirs: Mapping[Path, tuple[int, str, os.stat_result]]) -> None:
@@ -2872,7 +2877,7 @@ class LeRobotRecorderManager:
             self._check_write_target(path)
             if first_in_flush or buffer["size"] == 0:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                tempfile.NamedTemporaryFile(dir=path.parent).close()
+                tempfile.NamedTemporaryFile(dir=path.parent.resolve(strict=True)).close()
         self.dataset.add_frame(frame)
 
     def _check_camera_images(self) -> None:
@@ -3030,7 +3035,7 @@ class LeRobotRecorderManager:
                 if isinstance(feature.get("video_info"), dict):
                     feature["video_info"]["video.fps"] = feature["info"]["video.fps"]
             self._check_metadata_targets()
-            with tempfile.TemporaryDirectory(dir=info.parent, prefix=".video-info-") as directory:
+            with tempfile.TemporaryDirectory(dir=info.parent.resolve(strict=True), prefix=".video-info-") as directory:
                 staged = Path(directory) / "meta/info.json"
                 staged.parent.mkdir()
                 previous_root, previous_info = meta.root, meta.info
@@ -3042,7 +3047,7 @@ class LeRobotRecorderManager:
                 replacement = None
                 if meta.video_keys:
                     with _report_io_path(staged), _open_regular_file(staged) as source:
-                        if not _same_info(_metadata_record(staged, source.read()), updated):
+                        if not _same_info(_metadata_record(staged, source.read()), updated, meta.camera_keys):
                             raise ValueError(f"{staged} does not match updated metadata")
                         with _report_io_path(info):
                             replacement = copy_permissions(info, original, source.fileno())
