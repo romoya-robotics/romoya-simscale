@@ -7,7 +7,6 @@ import logging
 import os
 import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -292,16 +291,6 @@ def stack_replay_states(states: Sequence[dict], device: str) -> dict:
     return combine(states, "state")
 
 
-@contextmanager
-def _report_io_path(path: Path) -> Iterator[None]:
-    try:
-        yield
-    except OSError as exc:
-        if exc.errno is not None and (exc.filename is None or isinstance(exc.filename, int)):
-            exc.filename = str(path)
-        raise
-
-
 def _access_acl(path: Path | int) -> bytes | None:
     try:
         return os.getxattr(path, _ACCESS_ACL)
@@ -323,6 +312,7 @@ def _require_private_manifest(path: Path, saved: os.stat_result | None = None) -
     return saved
 
 
+@torch.inference_mode()
 def replay_state_batches(
     env: Any,
     simulation_app: Any,
@@ -362,7 +352,7 @@ def replay_state_batches(
     Returns:
         int: Number of saved episodes.
     """
-    from simscale.utils.recorders import _sync_directory
+    from simscale.utils.recorders import _report_io_path, _sync_directory
 
     recorder = env.lerobot_recorder
     _require_private_manifest(manifest_path)
@@ -371,10 +361,11 @@ def replay_state_batches(
         return 0
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     saved = 0
-    with torch.inference_mode(), open(
+    manifest = open(
         manifest_path, "ab" if append else "wb", buffering=0,
         opener=lambda name, flags: os.open(name, (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666),
-    ) as manifest:
+    )
+    try:
         with _report_io_path(manifest_path):
             _require_private_manifest(manifest_path, os.fstat(manifest.fileno()))
         _sync_directory(manifest_path.parent)
@@ -442,6 +433,9 @@ def replay_state_batches(
                     rendered_frames=lengths[slot], retained_frames=lengths[slot] - discard,
                 )) + "\n")
                 saved += 1
+    finally:
+        with _report_io_path(manifest_path):
+            manifest.close()
     return saved
 
 
@@ -461,7 +455,7 @@ def validate_replay_prefix(root: Path, dataset: Any, names: list[str], ids: list
     """
     import numpy as np
     import pyarrow.parquet as pq
-    from simscale.utils.recorders import _open_regular_file, _sync_directory, _sync_file
+    from simscale.utils.recorders import _open_regular_file, _report_io_path, _sync_directory, _sync_file
 
     def reject_constant(value: str) -> None:
         raise ValueError(f"Invalid JSON number {value}")

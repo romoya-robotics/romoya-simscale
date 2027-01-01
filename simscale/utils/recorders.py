@@ -732,6 +732,16 @@ def _read_task_map(path: Path, source: BinaryIO) -> dict[int, str]:
     return tasks
 
 
+@contextmanager
+def _report_io_path(path: Path) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno is not None and (exc.filename is None or isinstance(exc.filename, int)):
+            exc.filename = str(path)
+        raise
+
+
 def _sync_file(descriptor: int, path: Path) -> None:
     try:
         os.fsync(descriptor)
@@ -744,7 +754,8 @@ def _sync_directory(directory: Path) -> None:
     try:
         _sync_file(descriptor, directory)
     finally:
-        os.close(descriptor)
+        with _report_io_path(directory):
+            os.close(descriptor)
 
 
 def _same_info(saved: dict, current: dict) -> bool:

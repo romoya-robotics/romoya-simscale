@@ -5036,28 +5036,37 @@ def test_short_manifest_write(tmp_path: Path) -> None:
     assert json.loads(path.read_text().splitlines()[1]) == expected
 
 
-@pytest.mark.parametrize("step", ["create", "resume", "append", "file", "dir"])
+@pytest.mark.parametrize("step", [
+    "create", "resume", "append", "file", "dir", "close_file", "close_dir",
+])
 def test_manifest_sync_failure(root: Path, step: str) -> None:
     path = root / "meta/replay_sources.jsonl"
-    initial, complete = int(step != "create"), step in {"file", "dir"}
+    initial = int(step not in {"create", "close_file"})
+    complete = step in {"file", "dir", "close_dir"}
     if initial:
         path.write_text(MANIFEST_ROW + "\n")
         path.chmod(0o400 if complete else 0o600)
-    target = path.parent if step == "dir" else path
+    target = path.parent if step.endswith("dir") else path
     count = 2 if step == "append" else 1
     save, sync = Mock(), os.fsync
+    close = step.startswith("close")
 
     def fail(fd: int) -> None:
-        if (_descriptor_matches(fd, target)
-                and len(path.read_bytes().splitlines()) == count):
+        hit = (_descriptor_matches(fd, target)
+               and len(path.read_bytes().splitlines()) == count)
+        if hit and not close:
             raise OSError(errno.EIO, "sync")
         sync(fd)
+        if hit:
+            os.close(fd)
 
     with patch("os.fsync", fail), pytest.raises(OSError) as err:
         if complete:
             _validate_saved_replay(root)
         else:
-            _replay_manifest(path, initial, [1, 0], save)
+            ids = [1] if step == "close_file" else [1, 0]
+            _replay_manifest(path, initial, ids, save)
+    assert err.value.errno == (errno.EBADF if close else errno.EIO)
     assert Path(err.value.filename) == target
     assert save.call_count == count - initial
     rows = map(json.loads, path.read_bytes().splitlines())
