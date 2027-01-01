@@ -1,14 +1,14 @@
-# SimScale integration with romoya-sim
+# SimScale pipeline integration
 
 ## Goal
 
 A success count alone cannot tell operators which trajectories are valid and unique.
 Let operators turn one [Quest 3](../quest-teleoperation/prd.md) demonstration into N distinct, valid [OpenArm](../openarm/prd.md) trajectories.
-Give `romoya-sim` enough evidence to count each accepted multi-GPU production episode once toward 5,000 hours.
+Give the caller enough evidence to count each accepted multi-GPU production episode once toward 5,000 hours.
 
 ## Scope
 
-`romoya-sim` prepares scenes and tasks, checks inputs and hosts, obtains approval, verifies results, and converts datasets.
+The caller prepares scenes and tasks, checks inputs and hosts, obtains approval, verifies results, and converts datasets.
 SimScale controls the robot in Isaac Sim, records episodes, and manages generation and recovery.
 R1 through R23 cover integrated sessions. R24 through R26 preserve standalone workflows. R27 requires full reference coverage. R28 governs rollout.
 
@@ -64,5 +64,5 @@ R1 through R23 cover integrated sessions. R24 through R26 preserve standalone wo
 | R24 | Preserve standalone controls and both compute modes for supported combinations. Keep the [standalone workflows](../../../README.md), including JoyLo and YAM leader control through Portal, calibration, action and state replay, manual and automatic annotation, Mimic generation, and scripted and learned policy evaluation. Count evaluation failures and timeouts. Preserve task IDs, asset and camera names, action order, units, and HDF5 and LeRobot formats. |
 | R25 | Record successful OpenArm pot demonstrations separately with the scripted policy and synthetic Quest input. Controller replay of the Quest recording must match every action bit for bit on the same computer and software. The generated pot's collision surfaces must follow the visible handle bridges within 1 mm. |
 | R26 | The standalone pot filter keeps only successful, correctly placed HDF5 episodes that pass every supplied check. Preserve source IDs. Reject incomplete reports and reports older than their recordings. Document placement, wrist clearance, and grip thresholds. Operators set maximum slip and penetration in millimeters and maximum contact force in newtons. |
-| R27 | Implement all functionality of the private `Romoya/simscale` port here. Obtain revision `7d7fcfa1e99a63b4d0c7ec4c9164b736c981cf8f` from the maintainer. Privately map every tracked module, script, configuration, asset, and test to a local counterpart and passing regression evidence. Reuse verified equivalents. Users must be able to run every workflow without the reference checkout or private dependencies. Follow OpenArm R12 and R13 for distribution. |
+| R27 | Implement all functionality of the SimScale reference revision pinned by the maintainer. Keep the commit ID and coverage records private. Map every tracked module, script, configuration, asset, and test to a local counterpart and passing regression evidence. Reuse verified equivalents. Every workflow must run without the reference checkout or private dependencies. Follow OpenArm R12 and R13 for distribution. |
 | R28 | Implement and verify generation in three stages. First use one GPU, then multiple GPUs on one host, then multiple hosts with multiple GPUs per host. Keep the same commands, job and report formats across stages. Before starting the next stage or releasing, pass every applicable requirement in R1 through R27 on the new and each earlier layout, including recovery and R22. Require R23's environment gain in stage one and host gain in stage three. Stage two has no speed threshold. Complete R27 before release. |
