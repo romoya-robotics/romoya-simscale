@@ -10,6 +10,17 @@ from pathlib import Path
 
 import h5py
 
+PENDING_FLUSH = "meta/.pending-flush"
+PENDING_TABLE_FLUSH = "meta/.pending-table-flush"
+
+
+def check_lerobot_flush(root: Path, *, failed: bool | None = None, check_disk: bool = True) -> None:
+    marker = root / PENDING_FLUSH
+    table = root / PENDING_TABLE_FLUSH
+    markers = (marker, table) if failed is None else (marker,)
+    if failed or (check_disk and any(path.exists(follow_symlinks=False) for path in markers)):
+        raise ValueError(f"Verify against a backup after an interrupted flush. Check for {marker} and {table}.")
+
 
 def is_finalized_success(episode: h5py.Group) -> bool:
     """A streamed chunk can already carry a success flag before the final write."""

@@ -43,6 +43,7 @@ import h5py
 from simscale.configs.profile import load_task_profile
 from simscale.configs.schema import add_recording_args, validate_observation_modalities
 from simscale.datasets.metadata import (
+    check_lerobot_flush,
     copy_source_metadata,
     is_finalized_success,
     quarantine_state_suffix,
@@ -543,6 +544,8 @@ def main():
             raise RuntimeError(
                 f"Another process is already resuming {args.output_root}"
             ) from exc
+        if args.save_lerobot:
+            check_lerobot_flush(Path(lerobot_output_dir))
 
     profile_path = Path(args.output_root) / "resolved_task_profile.json"
     saved_profile = load_task_profile(profile_path) if args.resume and profile_path.exists() else None
