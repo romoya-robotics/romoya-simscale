@@ -337,24 +337,29 @@ subtasks:
   - {arm: right, object_name: box}
 ```
 
-Export a Z-up scene in meters. Each object must be a direct, transformable child of the default prim.
+Export a Z-up `.usd` scene in meters. Each object must be a direct, transformable child of the default prim.
 Use unique names with letters, digits, and underscores. Start each name with a letter or underscore.
 List each starting object once. The seed selects a position in the scene frame and a yaw offset about Z.
 Yaw applies to the exported orientation or an optional unit `orientation_wxyz` in the range.
+Keep start objects outside point instancer prototypes. Moving a prototype or any of its parts changes every instance.
+The loader rejects descendants with `!resetXformStack!` because they ignore the start object's pose.
+For a mirrored object, omit `orientation_wxyz` to preserve the reflection.
 Use `start_poses: []` to keep every pose. The loader leaves the USD file unchanged.
 
 Give both `left` and `right` at least one subtask. List each arm's subtasks in order. Only the last subtask on each arm can omit `end_signal`.
 Use the same condition format for `success` and each `end_signal`.
-Signals are independent. Annotation uses their order to track the current subtask on each arm.
+The checker evaluates each signal independently.
+In the [exported capability records](simscale/configs/capabilities.py), `tasks: pipeline` covers all YAML pipeline tasks.
+`objects: declared` refers to the names in `objects`.
 
 - `gt` and `lt` compare an object's `x_m`, `y_m`, or `z_m` to a number of meters.
-- `all` requires every child condition on the same step.
+- `all` takes one or more conditions. All must be true on the same step.
 - `held` requires a condition for a positive integer number of consecutive steps.
-- `sequence` starts each stage on the step the previous stage succeeds. A new hold counts that step. Completion lasts until that environment resets.
+- `sequence` takes one or more stages. Each stage starts on the step the previous stage succeeds. A new hold counts that step. Completion lasts until that environment resets.
 
-To check the initial poses and print success and signals in YAML order, add `recording.task` to each [preview case](#check-the-evaluation-preview).
+To check start positions and unchanged poses, add `recording.task` to each [preview case](#check-the-evaluation-preview).
 Run `uv run --locked scripts/check_pipeline.py task /absolute/path/to/cases.json` on an NVIDIA GPU.
-This check starts Isaac Sim headlessly in hybrid mode. It does not step physics.
+The check starts Isaac Sim headlessly in hybrid mode. It prints initial success and signals in YAML order without stepping physics.
 
 ### 4.1 Teleoperation in Simulation
 

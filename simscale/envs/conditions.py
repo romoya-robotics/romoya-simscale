@@ -18,8 +18,7 @@ class TaskProgress:
 
     def step(self, env_id: int, step_id: int,
              state: Mapping[str, float]) -> Result:
-        previous = self.history.get(env_id)
-        if previous:
+        if previous := self.history.get(env_id):
             last, result, counts = previous
             if last == step_id:
                 return result
@@ -32,12 +31,10 @@ class TaskProgress:
         def evaluate(node: spec.Condition, path: tuple[int, ...]) -> bool:
             if isinstance(node, spec.Compare):
                 field, bound = node.operands
-                value = state[field]
-                if not isfinite(value):
-                    raise ValueError(f"nonfinite {field}: {value}")
-                if node.operator == spec.Op.GT:
-                    return value > bound
-                return value < bound
+                x = float(state[field])
+                if not isfinite(x):
+                    raise ValueError(f"nonfinite {field}: {x}")
+                return x > bound if node.operator == spec.Op.GT else x < bound
             index = counts.get(path, 0)
             if isinstance(node, spec.Held):
                 child, steps = node.operands

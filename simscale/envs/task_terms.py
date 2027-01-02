@@ -24,12 +24,11 @@ def evaluate_task(
     positions_m: Mapping[str, Sequence[float]],
 ) -> Result:
     """Evaluate success and signals from environment-frame positions."""
-    state = {
+    return progress.step(env_id, step_id, {
         f"{name}.{axis}_m": value
         for name in progress.task.objects
         for axis, value in zip("xyz", positions_m[name], strict=True)
-    }
-    return progress.step(env_id, step_id, state)
+    })
 
 
 def object_pose_reset(task: str, name: str) -> EventTermCfg:

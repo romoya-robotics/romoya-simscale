@@ -59,12 +59,12 @@ def parse_case(entry: object, suite: str) -> Case:
     task = None
     if suite == "task":
         match entry:
-            case {"recording": {"task": str() as path}} if (
-                Path(path).is_absolute()
-            ):
+            case {"recording": {"task": str() as path}}:
+                if not Path(path).is_absolute():
+                    raise ValueError(f"need absolute recording.task: {path!r}")
                 task = load_task(Path(path))
             case _:
-                raise ValueError("need an absolute recording.task")
+                raise ValueError(f"need string recording.task in {entry!r}")
     match entry:
         case {
             "name": str() as name,
@@ -151,37 +151,46 @@ def check_preview(case: Case, device: str) -> None:
 
 
 def check_tasks(cases: list[Case]) -> None:
-    launcher = import_module("simscale.envs.launcher")
+    launch = import_module("simscale.envs.launcher")
     parser = argparse.ArgumentParser()
-    launcher.add_simulation_args(parser)
-    args = parser.parse_args(["--headless", "--device", "cpu"])
-    app = launcher.launch_app(args)
+    launch.add_simulation_args(parser)
+    app = launch.launch_app(parser.parse_args(["--headless", "--device=cpu"]))
     label = "task setup"
     try:
         scene = import_module("simscale.envs.tasks.pipeline_scene")
-        terms = import_module("simscale.envs.task_terms")
-        geom = import_module("pxr.UsdGeom")
+        evaluate = import_module("simscale.envs.task_terms").evaluate_task
+        gf, usd, geo = map(import_module, ("pxr.Gf", "pxr.Usd", "pxr.UsdGeom"))
         for case in cases:
             label = case.name
             task = case.task
             assert task is not None
+            source = usd.Stage.Open(str(task.scene_path))
             stage = scene.load_scene(task, case.seed)
             root = stage.GetDefaultPrim()
-            start = stage.GetStartTimeCode()
-            positions = {
-                name: tuple(geom.Xformable(root.GetChild(name))
-                            .ComputeLocalToWorldTransform(start)
-                            .ExtractTranslation())
-                for name in task.objects
-            }
+            baseline = source.GetDefaultPrim()
+            cache = geo.XformCache(stage.GetStartTimeCode())
             edits = stage.GetSessionLayer().GetPrimAtPath(root.GetPath())
             changed = set(edits.nameChildren.keys()) if edits else set[str]()
-            if stage.GetRootLayer().dirty or changed != {
-                p.object_name for p in task.start_poses
-            }:
+            expected = {p.object_name for p in task.start_poses}
+            if source.GetRootLayer().dirty or changed != expected:
                 raise ValueError(f"unexpected scene edits: {changed}")
-            result = terms.evaluate_task(TaskProgress(task), 0, 0, positions)
-            sys.stdout.write(f"{case.name}: success, signals {result}\n")
+            positions: dict[str, tuple[float, ...]] = {}
+            for name in task.objects:
+                pose = cache.GetLocalToWorldTransform(root.GetChild(name))
+                if name not in expected:
+                    child = baseline.GetChild(name)
+                    before = cache.GetLocalToWorldTransform(child)
+                    if not gf.IsClose(pose, before, 1e-9):
+                        raise ValueError(f"unexpected pose change: {name}")
+                positions[name] = tuple(pose.ExtractTranslation())
+            for p in task.start_poses:
+                xyz = positions[p.object_name]
+                bounds = zip(xyz, p.min_position_m, p.max_position_m,
+                             strict=True)
+                if any(not a - 1e-9 <= v <= b + 1e-9 for v, a, b in bounds):
+                    raise ValueError(f"out of range: {p.object_name} {xyz}")
+            success, signals = evaluate(TaskProgress(task), 0, 0, positions)
+            sys.stdout.write(f"{case.name}: {success=} {signals=}\n")
         sys.stdout.flush()
     except BaseException:
         sys.stderr.write(f"{label} failed\n")

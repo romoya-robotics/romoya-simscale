@@ -73,9 +73,9 @@ def test_version_one_export() -> None:
         {"name": name, "operands": operands, "result": "boolean"}
         for name, operands in (
             ("gt", ["field_m", "number_m"]), ("lt", ["field_m", "number_m"]),
-            ("all", ["condition", "condition..."]),
+            ("all", ["one_or_more_conditions"]),
             ("held", ["condition", "positive_integer"]),
-            ("sequence", ["condition", "condition..."]),
+            ("sequence", ["one_or_more_conditions"]),
         )
     ]
     assert document == json.loads("""

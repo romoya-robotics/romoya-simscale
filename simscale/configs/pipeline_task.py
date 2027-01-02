@@ -1,7 +1,7 @@
 """Validate integrated task YAML before starting the simulator."""
 
 from enum import StrEnum
-from math import hypot, isclose
+from math import degrees, hypot, inf, isclose
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -22,10 +22,11 @@ type Position = tuple[StrictFloat, StrictFloat, StrictFloat]
 type Rotation = tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat]
 
 def xyzw(q: Rotation) -> Rotation:
-    if not isclose(hypot(*q), 1.0, abs_tol=1e-6):
+    norm = hypot(*q)
+    if not isclose(norm, 1.0, abs_tol=1e-6):
         raise ValueError(f"expected a unit quaternion: {q}")
     w, x, y, z = q
-    return x, y, z, w
+    return x / norm, y / norm, z / norm, w / norm
 
 @dataclass(frozen=True, config=CONFIG)
 class PoseRange:
@@ -34,15 +35,15 @@ class PoseRange:
     max_position_m: Position
     min_yaw_rad: StrictFloat
     max_yaw_rad: StrictFloat
-    orientation_xyzw: Annotated[
-        Rotation, pd.AfterValidator(xyzw)
-    ] | None = Field(default=None, alias="orientation_wxyz")
+    orientation_xyzw: Annotated[Rotation, pd.AfterValidator(xyzw)] | None = (
+        Field(default=None, alias="orientation_wxyz"))
 
     def __post_init__(self) -> None:
-        lower = (*self.min_position_m, self.min_yaw_rad)
-        upper = (*self.max_position_m, self.max_yaw_rad)
-        if any(a > b for a, b in zip(lower, upper, strict=True)):
-            raise ValueError(f"reversed pose range: {self}")
+        lo = (*self.min_position_m, degrees(self.min_yaw_rad))
+        hi = (*self.max_position_m, degrees(self.max_yaw_rad))
+        if self.min_yaw_rad > self.max_yaw_rad or not all(
+                0 <= b - a < inf for a, b in zip(lo, hi, strict=True)):
+            raise ValueError(f"invalid pose range: {self}")
 
 @dataclass(frozen=True, config=CONFIG)
 class Compare:
@@ -59,9 +60,8 @@ class Group:
     operator: Literal[Op.SEQUENCE, Op.ALL]
     operands: Annotated[tuple["Condition", ...], Field(min_length=1)]
 
-type Condition = Annotated[
-    Compare | Held | Group, Field(discriminator="operator")
-]
+type Condition = Annotated[Compare | Held | Group,
+                           Field(discriminator="operator")]
 
 @dataclass(frozen=True, config=CONFIG)
 class Subtask:
@@ -106,15 +106,26 @@ class TaskSpec:
                 pending.extend(node.operands)
 
 class TaskLoader(yaml.SafeLoader):
-    def flatten_mapping(self, node: yaml.MappingNode) -> None:
-        keys = [key.value for key, _ in node.value]
-        if len(keys) != len(set(keys)):
-            raise ValueError(f"duplicate key in mapping at {node.start_mark}")
-        super().flatten_mapping(node)
+    def compose_mapping_node(self, anchor: object) -> yaml.MappingNode:
+        node = super().compose_mapping_node(anchor)  # pyright: ignore
+        if node.tag != self.DEFAULT_MAPPING_TAG:
+            raise ValueError(f"unexpected {node.tag} at {node.start_mark}")
+        keys: set[str] = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode) or key.value in keys:
+                raise ValueError(f"invalid or duplicate key {key.value!r}")
+            keys.add(key.value)
+        return node
+
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> object:
+        try:
+            return super().construct_object(node, deep)  # pyright: ignore
+        except (LookupError, AttributeError, OverflowError, ValueError) as e:
+            raise ValueError(f"invalid {node.tag} at {node.start_mark}") from e
 
 def load_task(path: Path) -> TaskSpec:
     try:
         data = yaml.load(read_text(path), Loader=TaskLoader)
-    except yaml.YAMLError as error:
+        return pd.TypeAdapter(TaskSpec).validate_python(data)
+    except (yaml.YAMLError, ValueError, OverflowError) as error:
         raise ValueError(f"{path}: {error}") from error
-    return pd.TypeAdapter(TaskSpec).validate_python(data)

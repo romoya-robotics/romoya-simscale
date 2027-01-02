@@ -227,9 +227,9 @@ class Capabilities:
     operators: tuple[ConditionOperator, ...] = field(init=False, default=(
         ConditionOperator("gt", ("field_m", "number_m")),
         ConditionOperator("lt", ("field_m", "number_m")),
-        ConditionOperator("all", ("condition", "condition...")),
+        ConditionOperator("all", ("one_or_more_conditions",)),
         ConditionOperator("held", ("condition", "positive_integer")),
-        ConditionOperator("sequence", ("condition", "condition...")),
+        ConditionOperator("sequence", ("one_or_more_conditions",)),
     ))
 
 
