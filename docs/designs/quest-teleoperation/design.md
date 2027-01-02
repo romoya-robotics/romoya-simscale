@@ -8,45 +8,47 @@ Pair each applied action with its pre-action state. Render all three dataset cam
 
 ### Control
 
-`scripts/teleop_quest.py` starts CloudXR and calls `launch_app()` for one environment. Show status and recovery instructions locally or over WebRTC. Use [OpenArm](../openarm/prd.md#requirements) at 40 Hz with CPU physics and GPU rendering. Keep YAM at 30 Hz.
+`scripts/teleop_quest.py` starts CloudXR and one environment via `launch_app()`. Show status and recovery locally or over WebRTC. Use 30 Hz for YAM and 40 Hz with CPU physics and GPU rendering for [OpenArm](../openarm/prd.md#requirements).
 
-In `simscale/teleoperation/quest/`, process live or synthetic input before physics. Apply [R5](prd.md#control) to new presses only. Ignore simultaneous **B** and **X** until both release. Warn and continue recording.
+Process live or synthetic input in `simscale/teleoperation/quest/` before physics. Follow [R5](prd.md#control) on press edges. Simultaneous **B** and **X** warn the operator to release both. Ignore both until then and keep recording.
 
 - Fix the tracking frame at setup. Map the headset's horizontal heading, left and up to environment +X, +Y and +Z. Log grip poses in this frame.
-- Ignore grips held at start until release. Each fresh squeeze anchors that controller and its measured link. Apply displacement and relative rotation in the fixed frame at unit scale. Release holds the current pose.
-- Advance a joint reference from engagement using position-first damped least squares. Shorten increments to respect joint bounds and exclusion zones (rad), joint speed (rad/s) and link speeds (m/s and rad/s). Forward kinematics defines the reachable target. Correct measured pose error within the same limits.
-- Seed each trigger at start and recovery. Independently of grip, close on crossing above 0.6 and open on crossing below 0.4. Clamp further closing on grasp using the robot's closing direction.
-- Tracking loss holds that side's last applied targets, including the gripper. Pause or disconnect holds both sides. Ignore paused presses through release. Require active tracking, an active session and released grip to rearm. Render without stepping while idle, paused or disconnected.
+- Ignore grips held at start until released. Each fresh squeeze anchors that controller and measured link. Seed the joint reference from measured joints. Follow relative translation and rotation at unit scale. Release fixes the target at the measured pose.
+- Use position-first damped least squares. Add joint ranges and forbidden intervals (rad), joint speeds (rad/s) and link speeds (m/s and rad/s) to each robot YAML. Bound increments, including engagement and pose corrections, against the last command. Never cross forbidden intervals. Forward kinematics defines the reachable target. Continue correcting after release.
+- Tracking loss holds that arm and gripper's last commands without correction or reclamping. Pause or disconnect holds both sides. Rearm each affected side only with an active session, valid tracking and released grip. Ignore paused presses through release. Render without stepping while idle, paused or disconnected.
+- Sample each trigger at start and rearm. Hold the post-clamp gripper command without reclamping until the first crossing. Regardless of grip, close on crossing above 0.6 and open on crossing below 0.4. Clamp further closing on grasp in the robot's closing direction.
 
 ### Recording
 
-Right **A** starts from idle. Capture feedback, copy the final action at the action manager, then step physics. Cache the resulting state and task result. Success and timeouts never end recording. Terminal failure forces discard and reset. Show the reason.
+Right **A** starts from idle. Capture feedback, copy the final action at the action manager, then step physics. Cache the resulting state and task result. Success and timeouts never end recording.
 
-Right **B** selects the last completed step and its result. Reject empty attempts. Require success unless `--save-failures` is set.
-Stage a temporary HDF5 file in the session's new directory. Close, validate and sync it. Publish by atomic rename without replacement before displaying its ID.
-Left **X** discards. Reset after a completed save or discard. If a save fails or is rejected, show why in the viewport and keep recording. Each new **B** press sets a new cutoff.
+**Standalone.** On terminal failure, show why, discard and reset even with `--save-failures`. Right **B** selects the last completed step and its result. Reject empty attempts and, unless that flag is set, failures.
+Stage a temporary HDF5 file in the session directory. Close, validate and sync it. Commit by atomic rename without replacement. Confirm the ID in the viewport.
+Left **X** discards. Reset after save or discard. On rejection or write failure, explain in the viewport and keep recording. Each retry uses the new **B** cutoff and result.
 
-The [pipeline](../pipeline-integration/prd.md#episodes) validates rendered attempts before offering Redo and Cancel. Only valid attempts also allow Save and Scale.
+**[Pipeline W6](../pipeline-integration/design.md#work-items)** owns the handoff before publication or reset. It renders and validates attempts, including terminal failures, before offering Redo or Cancel. Valid attempts also allow Save or Scale. Scale returns only its save. Earlier saves survive.
 
 ### Replay and generation
 
-Extend `scripts/replay_data.py` to accept a session directory or file. Export all saved Quest IDs untrimmed by default or select `--episode_ids`. Never modify sources. Stop on restore failure with episode ID and step.
+Replay and annotation accept a Quest file or session directory. Use the numeric file ID throughout, including `--episode_ids` in `scripts/replay_data.py`. Export all saved IDs untrimmed by default. Preserve sources. Before each restore, validate required arms, objects and fields against the scene. Stop on error with episode ID and step.
 
 | Mode | Behavior |
 | --- | --- |
-| State | Restore settings, randomization and each pre-action state. Use `ReplayTimeline.before_action(i)` for legacy timing. Refresh transforms and cameras. Remeasure both links even for old recordings. Quest export uses `--state_render_only` without physics and preserves source joints, actions and labels. |
+| State | Restore settings, randomization and each pre-action state via `ReplayTimeline.before_action(i)`. Refresh transforms and cameras. Remeasure links and gaps. Quest export uses `--state_render_only` without physics and preserves source joints, actions and labels. |
 | Action | Restore once. Apply all actions without automatic resets. Latch terminal failure. Export live pre-action observations, applied targets and the replay outcome separately. |
 | Controller | Reject mismatched settings by name before step zero. Run the same deterministic controller and clamp on logged inputs and feedback without physics or headset. Report the first step whose action bytes differ. |
 
-For verified legacy resumes, backfill missing measurements in a staged LeRobot copy from source or paired HDF5 states at retained indices. Rebuild metadata, verify preserved values and videos, then atomically exchange directories. Append only missing episodes.
+`ReplayTimeline` resolves pre-action or post-action timing per episode from markers, state counts and joint observations. If ambiguous, accept the original recorder's timing by episode ID. If timing remains uncertain, stop with ID and step only where it affects a required restore. Action replay needs only the initial state.
 
-Annotate each [eligible](prd.md#scope) Quest success independently. Check ordered rising edges, required final signals and source windows per arm. Include pot retreat after both releases, both charger retreats and the mug's post-hang gates. Report every skipped ID and reason, including failures. Generate only from accepted annotations.
+For either robot, verify [resume settings and provenance](../openarm/prd.md#resume-settings-for-r15) before migrating pre-Quest LeRobot exports. In a staged copy, backfill poses and pad gaps for retained actions using `before_action(i)` at original indices in the replay source or paired generation HDF5. Rebuild metadata and verify preserved values and videos before atomic directory exchange. Missing evidence or states leave originals untouched. Append only missing episodes.
+
+Annotate each [eligible](prd.md#scope) success independently. Check ordered rising edges, final signals and source windows per arm. Include pot retreat after both releases, both charger retreats and the mug's post-hang gates. Store the file ID as `source_id` on each accepted annotation. Report every skipped ID and reason, including failures. Generate only from accepted annotations.
 
 ## Data types
 
 | Record | Fields |
 | --- | --- |
-| Quest `<id>.hdf5` | Number files per session. Store `success` on `data/demo_0`. Include initial scene and controller state, settings, seed and ordered ticks with both grip poses, squeezes, triggers, buttons and tracking events. Include pauses and disconnects between steps. |
+| Quest `<id>.hdf5` | Assign unique IDs per session. Store `success` on `data/demo_0`. Include initial scene and controller state, settings, seed and ordered ticks with both grip poses, squeezes, triggers, buttons and tracking events. Include pauses and disconnects between steps. |
 | Quest step `i` | Tick index, simulation time and interval (s), lossless feedback (joints, fingers, link poses, Jacobians, grasp flags and bounds), applied action and post-action `states[i]`. Mark timing explicitly. Use `initial_state` for frame zero and `states[i-1]` thereafter. |
 | Poses | Add `obs/eef_pose` before each action in teleoperation, scripted, annotated and generated HDF5 files and `observation.eef_pose` to every LeRobot export. Store 14 floats, left then right. Each configured link contributes environment-relative XYZ (m) and unit XYZW. Negate quaternions with negative dot product against the previous sample per arm and episode. Name components, units and links in metadata. |
 | LeRobot | Add `observation.pad_gap_m` measured from both pads per side. Timestamp measurements and `top_rgb`, `left_rgb`, `right_rgb` together. Preserve existing fields and policy layouts (YAM 14, OpenArm 16, radians and meters). Add source ID and success to `meta/episodes.jsonl`. |
@@ -60,14 +62,14 @@ Annotate each [eligible](prd.md#scope) Quest success independently. Check ordere
 
 ## Work items
 
-Build on OpenArm support. Include tests. Document setup, control settings, annotation checks, save timing and export commands in the README. Update [capabilities](../capability-file/prd.md) with each new combination.
+Build on OpenArm support. Include tests. Document setup, launch, control settings, deferred rendering, annotation checks, save timing, legacy timing inputs and export commands in the README. Update [capabilities](../capability-file/prd.md) with each new combination.
 
 | Item | Change | Requirements | Depends on |
 | --- | --- | --- | --- |
 | W1 | Share pre-step measurements across HDF5 recorders. | R11-R14 | None |
-| W2 | Extend LeRobot fields and metadata. | R10-R14 | W1 |
-| W3 | Align both simulator replay modes and legacy inputs. | R10-R15 | W2 |
-| W4 | Upgrade verified legacy exports on resume. | R14, R15 | W3 |
+| W2 | Align state and action replay with pre-action measurements. | R10-R15 | W1 |
+| W3 | Prepare and test migration of pre-Quest LeRobot exports. | R14, R15 | W2 |
+| W4 | Enable the new LeRobot fields and resume migration together. | R10-R15 | W3 |
 | W5 | Handle session events and independent grips. | R2-R7 | None |
 | W6 | Implement bounded inverse kinematics and the shared clamp. | R2-R4, R8 | W5 |
 | W7 | Capture feedback and replay inputs offline. | R11, R16 | W6 |
@@ -77,13 +79,17 @@ Build on OpenArm support. Include tests. Document setup, control settings, annot
 
 ## Verification
 
-All tests are planned. Set `UV_PROJECT_ENVIRONMENT` to an absolute path outside the checkout. Run `uv run --locked scripts/check_quest.py SUITE --seed 0 --device cpu` for each applicable pair. Repeat supported GPU cases with `--device cuda:0`.
+All tests are planned. Set `UV_PROJECT_ENVIRONMENT` to an absolute path outside the checkout. Run `uv run --locked scripts/check_quest.py SUITE --seed 0 --device cpu`. Each suite iterates over its supported pairs. Repeat supported GPU cases with `--device cuda:0`.
 
 | Requirement | Test command (`SUITE`) | Expected result |
 | --- | --- | --- |
-| R1-R4, R8 | `control` | Head turns preserve axes. Check both grips, trigger edges, holds and recovery. Overreach respects limits. One simulated second after the target stops, contact-free error is at most 10 mm and 5 degrees. |
-| R5-R7, R17 | `save` | Check conflicts, empty saves, retries, terminal failure and exits around rename. Only complete saves survive. Verify R10 and R16 for every confirmed ID. |
+| R1, R2 | `control` | Launch all six pairs without a leader via README commands. Head turns preserve axes. Verify known translations and rotations on both arms simultaneously. Check ignored initial grips, release under lag and jump-free re-engagement. |
+| R8 | `control` | For engagement, fast translations, rotations and overreach, check each applied step against joint ranges, joint speeds and link speeds in the robot YAML. No step crosses a forbidden interval. One simulated second after the target stops, contact-free error is at most 10 mm and 5 degrees. |
+| R3, R4 | `control` | Each interruption shows cause and recovery. Pause and disconnect freeze both commands, simulation time and step count. Start a grasp while one side loses tracking. Check that the other side responds. At the action manager, verify holds until rearm and gripper holds until the next crossing. Test clamping and both trigger edges with and without grip. |
+| R5-R7 | `save` | Ignore wrong-phase and paused presses through release. Conflicts warn and block both buttons until release. Continue past success and timeout. Reject empty attempts. Only `--save-failures` permits nonterminal failures. Terminal failure always discards. Check explanations, discard, resets and stationary idle. |
+| R6, R17 | `save` | After rejection or a failed write, retry with a changed outcome. Verify the new cutoff, label and displayed ID. Exit around rename. Recover exactly the confirmed IDs plus at most the complete interrupted save. Verify R10 and R16 for every recovered ID. |
 | R9 | `live` | Default OpenArm pot recording with Quest 3, AMD Ryzen 9 9900X3D and NVIDIA GeForce RTX 5090 completes at least 2,280 steps in 60 wall-clock seconds excluding pauses. |
-| R10-R13 | `frames` | Decode every view. Match steps, endpoints, timestamps, labels and independent action readings. Check unit norms and adjacent dots per arm and episode. Reject negative dots and shifted frames. Forward kinematics from recorded joints agrees within 1 mm and 0.5 degrees. |
-| R14, R15 | `compatibility` | Check every writer and legacy workflow. Resume populated replay and generation twice without changes to completed values or videos. Vary replay outcomes. Identify missing states by episode and step. Exclude failures and incomplete successes from generation. |
+| R10-R13 | `frames` | Compare default and selected IDs and labels with sources. Decode all views. Match every step, including endpoints, to independent timestamps and applied actions. Compare gaps against independent measurements of both pads under asymmetric motion. Check component names, units and links. Reject shifted frames, nonunit quaternions and negative adjacent dots per arm and episode. Forward kinematics from recorded joints agrees with measured poses within 1 mm and 0.5 degrees. |
+| R14 | `compatibility` | Check pre-action poses from every writer, including legacy replay. Vary replay outcomes. Only the separate action export uses live observations and replay labels. A missing state, missing object or failed restore stops export with ID and step. |
+| R15 | `compatibility` | Exercise legacy workflows. Test both timings with equal counts and without joint observations. With the same initial state but ambiguous later motion, action export succeeds. State export requires timing evidence. Resume populated replay and generation twice. Verify pre-action alignment after trimming, unchanged values and videos, and no changes on missing states. In mixed sessions, annotate exactly the eligible successes. Match skipped IDs and reasons. Generate from accepted IDs only. |
 | R16 | `controller` | Match every bit. Separately change one setting and one action. Identify the setting before replay and the first divergent step. |
