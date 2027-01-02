@@ -54,15 +54,14 @@ def capture(root: Path, mp: pytest.MonkeyPatch, fault: str = "") -> None:
         assert Path(opts["--assets_root_path"]) == root / "assets" / task
         assert opts["--dataset_file"] == f"{root}/fixtures/{task}/{mode}.hdf5"
         order.append((task, mode))
-        if fault == "assets":
+        if fault == "changed":
             (root / "assets/new.usd").touch()
-        control = dest.name == "6"
+            (dest.parents[2] / "setup.json").write_text("{}")
+        control, roles = dest.name == "6", tasks[task]
         assert (dest.parent / "tolerances.npy").exists() == control
-        roles = tasks[task]
         joints = {a: dict.fromkeys(keys, 0.) for a in arms}
         if "cabinet" in roles:
-            joints["cabinet"] = {"cabinet_to_lower_drawer": 0.,
-                                 "cabinet_to_upper_drawer": 0.}
+            joints["cabinet"] = dict.fromkeys(runner.DRAWERS, 0.)
         failed = control and fault == "drift"
         joints["left_arm"]["left_finger"] = 2e-6 if failed else 0.
         initial = {k: dict.fromkeys(fields, 0) for k in (*arms, *roles)}
@@ -74,7 +73,7 @@ def capture(root: Path, mp: pytest.MonkeyPatch, fault: str = "") -> None:
         (dest / "replay.log").write_text(end)
 
     def provenance() -> dict[str, object]:
-        if fault == "drift" and order:
+        if fault and order:
             raise ValueError("dirty checkout")
         return dict(runner.SETTINGS, revision="a" * 40, cpu="cpu", gpu="gpu",
                     gpu_uuid="uuid", driver="driver",
@@ -96,8 +95,8 @@ def test_bad_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     deny = patch.object(Path, "iterdir", side_effect=PermissionError("denied"))
     with deny, pytest.raises(SystemExit, match="denied"):
         capture(tmp_path / "unreadable", monkeypatch)
-    with pytest.raises(SystemExit, match=r"new\.usd"):
-        capture(tmp_path / "changed", monkeypatch, "assets")
+    with pytest.raises(SystemExit, match=r"(?s)new\.usd.*dirty.*setup\.json"):
+        capture(tmp_path / "changed", monkeypatch, "changed")
     with pytest.raises(SystemExit, match=r"step 0.*left finger"):
         capture(tmp_path, monkeypatch, "drift")
     [report] = (tmp_path / "output").glob("*/inconclusive.txt")
@@ -118,11 +117,14 @@ def test_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     for file, body, reason in [
         (trace, shift(b'right_arm": {"joint1": '), "right joint 1"),
-        (trace, shift(b'upper_drawer": '), "drawer 2"),
-        (trace, shift(b'lower_drawer": '), "drawer 1"),
+        (trace, shift(b'cabinet_to_upper_drawer": '), "drawer 2"),
+        (trace, trace.read_bytes().replace(b"0.0", b"9" * 310), "step 0:"),
+        (trace, shift(b'cabinet_to_lower_drawer": '), "drawer 1"),
         (trace, shift(b'cabinet": ['), "object 2"),
         (tmp_path / "assets/PutPotOnCooktop-v0/model.usd", b"x", "model.usd"),
         (trace, trace.read_bytes().splitlines()[0], "1 frames, got 0"),
+        (trace, trace.read_bytes() + b"\n{", "cpu/6: step 1: Expecting"),
+        (trace, trace.read_bytes() + b"\n{}", "cpu/6: step 1: 'frame'"),
         (trace, shift(b'root_pose": '), "initial left_arm"),
         (cpu / "5" / trace.name, shift(b'upper_drawer": '), "drawer 2"),
         (cpu / "5/replay.log", b"task success: [False]", "episode end"),
@@ -136,20 +138,19 @@ def test_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         file.write_bytes(body)
         audit(tmp_path, reason)
         file.write_bytes(original)
-    assert len(list((tmp_path / "output").iterdir())) == 16
+    assert len(list((tmp_path / "output").iterdir())) == 19
     path = tmp_path / "fixtures/PutChargerInDrawer-v0/cpu.hdf5"
     original = path.read_bytes()
-    for kind in ("cabinet", "success", "actions", "episode", "mode", "busy",
-                 "link", "vds", "raw"):
+    for kind in ("cabinet", "success", "actions", "episode", "device",
+                 "_in_progress", "link", "vds", "raw"):
         with h5.File(path, "r+") as f:
             data = f["data"]
             if kind == "cabinet":
                 data.attrs["ASSETS_INSTANCE_PATHS"] = '{"cabinet":"Cabinet/x"}'
             elif kind == "success":
                 data["demo_0"].attrs["success"] = 1.
-            elif kind in ("mode", "busy"):
-                key = "device" if kind == "mode" else "_in_progress"
-                data["demo_0"].attrs[key] = "cuda:0"
+            elif kind in ("device", "_in_progress"):
+                data["demo_0"].attrs[kind] = "cuda:0"
                 kind = "finished cpu"
             elif kind == "actions":
                 del data["demo_0/actions"]
@@ -166,4 +167,5 @@ def test_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         path.write_bytes(original)
     with h5.File(tmp_path / "fixtures/HangMugOnTree-v0/cpu.hdf5", "w") as f:
         f["data"] = 0
+    (tmp_path / "baseline/manifest.json").unlink()
     audit(tmp_path, "/data must be a group")

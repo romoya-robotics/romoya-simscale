@@ -28,11 +28,9 @@ SOURCES = ("simscale/configs/", "simscale/robot/", "scripts/replay_data.py",
            "uv.lock")
 CAPTURE_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError,
                   ImportError, subprocess.CalledProcessError)
-TASKS = {
-    "PutPotOnCooktop-v0": ("pot", "cooktop"),
-    "HangMugOnTree-v0": ("mug", "mug_tree"),
-    "PutChargerInDrawer-v0": ("charger", "cabinet"),
-}
+TASKS = {"PutPotOnCooktop-v0": ("pot", "cooktop"),
+         "HangMugOnTree-v0": ("mug", "mug_tree"),
+         "PutChargerInDrawer-v0": ("charger", "cabinet")}
 
 
 def hashes(root: Path, *folders: str) -> dict[str, str]:
@@ -57,16 +55,12 @@ def provenance() -> dict[str, object]:
     if subprocess.check_output(["git", "status", "--porcelain"]):
         raise ValueError("use a clean checkout to capture a baseline")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True)
-    return {
-        "revision": revision.strip(),
-        "cpu": cpu.partition("model name")[2].split("\n")[0].strip(": \t"),
-        **SETTINGS,
-        "gpu": gpu.name,
-        "gpu_uuid": str(gpu.uuid),
-        "driver": Path("/proc/driver/nvidia/version").read_text(),
-        "versions": {p: version(p) for p in PACKAGES},
-        "settings": hashes(Path(), *SOURCES),
-    }
+    return {"revision": revision.strip(),
+            "cpu": cpu.partition("model name")[2].split("\n")[0].strip(": \t"),
+            **SETTINGS, "gpu": gpu.name, "gpu_uuid": str(gpu.uuid),
+            "driver": Path("/proc/driver/nvidia/version").read_text(),
+            "versions": {p: version(p) for p in PACKAGES},
+            "settings": hashes(Path(), *SOURCES)}
 
 
 def replay(case: Path, task: str, device: str, demo: Path, dest: Path) -> None:
@@ -77,11 +71,9 @@ def replay(case: Path, task: str, device: str, demo: Path, dest: Path) -> None:
         "--assets_root_path", case / "assets" / task,
         "--episode_ids", str(SETTINGS["episode"]), "--replay_mode", "action",
         "--batch_size", str(SETTINGS["num_envs"]), "--device", device,
-        "--diagnostics_only", "--diagnostics_dir", str(dest),
-        "--headless", "--seed", str(SETTINGS["seed"]),
+        "--diagnostics_only", "--diagnostics_dir", str(dest), "--headless",
+        "--enable_gripper_clamp", "--seed", str(SETTINGS["seed"]),
     ]
-    if SETTINGS["gripper_clamp"]:
-        command.append("--enable_gripper_clamp")
     with (dest / "replay.log").open("x") as log:
         subprocess.run(command, cwd=dest, stdout=log, stderr=subprocess.STDOUT,
                        check=True)
@@ -93,7 +85,7 @@ def trace(folder: Path, task: str, steps: int) -> Trace:
     if "cabinet" in roles:
         layout["cabinet"] = DRAWERS
     rows: list[list[float]] = []
-    with (folder / "episode_000000.jsonl").open() as stream:
+    with (folder / "episode_000000.jsonl").open("rb") as stream:
         errors = json.loads(stream.readline())["initial_errors"]
         for name in (*ARMS, *roles):
             fields = ["root_pose", "root_velocity"]
@@ -102,22 +94,24 @@ def trace(folder: Path, task: str, steps: int) -> Trace:
             if any(errors[name][key] != 0 for key in fields):
                 raise ValueError(f"{folder}: initial {name}: {errors[name]}")
         for step, line in enumerate(stream):
-            row = json.loads(line)
-            if row["frame"] != step or not isinstance(row["success"], bool):
-                raise ValueError(f"{folder}: invalid frame {step} or success")
-            joints = row["joint_position"]
-            poses = row["root_pose"]
-            if any(set(joints[k]) != set(v) for k, v in layout.items()):
-                raise ValueError(f"{folder}: wrong joints at {step}: {joints}")
-            if any(len(poses[role]) != 7 for role in roles):
-                raise ValueError(f"{folder}: expected XYZ and XYZW at {step}")
-            values = [joints[arm][j] for arm in ARMS for j in JOINTS]
-            values.extend(v for role in roles for v in poses[role])
-            if "cabinet" in layout:
-                values.extend(joints["cabinet"][j] for j in DRAWERS)
-            if any(type(v) not in (float, int) for v in values):
-                raise ValueError(f"{folder}: invalid state at step {step}")
-            rows.append([*values, row["success"]])
+            try:
+                row = json.loads(line)
+                if row["frame"] != step or type(row["success"]) is not bool:
+                    raise ValueError("invalid frame or success")
+                joints, poses = row["joint_position"], row["root_pose"]
+                if any(set(joints[k]) != set(v) for k, v in layout.items()):
+                    raise ValueError(f"wrong joints: {joints}")
+                if any(len(poses[role]) != 7 for role in roles):
+                    raise ValueError("expected XYZ and XYZW")
+                values = [joints[arm][j] for arm in ARMS for j in JOINTS]
+                values.extend(v for role in roles for v in poses[role])
+                if "cabinet" in layout:
+                    values.extend(joints["cabinet"][j] for j in DRAWERS)
+                if any(type(v) not in (float, int) for v in values):
+                    raise ValueError("invalid state")
+                rows.append([*map(float, values), row["success"]])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{folder}: step {step}: {exc}") from exc
     if len(rows) != steps:
         raise ValueError(f"{folder}: expected {steps} frames, got {len(rows)}")
     return np.asarray(rows, dtype=np.float64)
@@ -153,7 +147,7 @@ def check(case: Path, output: Path, capture: bool) -> None:
     setup = baseline / "setup.json"
     if capture:
         setup.write_text(json.dumps(provenance(), indent=2))
-    saved = json.loads(setup.read_text())
+    saved = json.loads(raw := setup.read_bytes())
     if not _mapping(saved):
         raise ValueError(f"expected object in {setup}")
     versions, settings = saved.get("versions"), saved.get("settings")
@@ -200,9 +194,8 @@ def check(case: Path, output: Path, capture: bool) -> None:
                         raise ValueError(f"episode 0 must be demo_0: {first}")
                     episode = data[first]
                     attrs = episode.attrs
-                    mode = attrs.get("device")
-                    finished = "_in_progress" not in attrs
-                    if not finished or type(mode) is not str or mode != device:
+                    mode, busy = attrs.get("device"), "_in_progress" in attrs
+                    if busy or type(mode) is not str or mode != device:
                         raise ValueError(f"need finished {device}, got {mode}")
                     if attrs.get("success") is not np.True_:
                         raise ValueError(f"need successful episode 0: {demo}")
@@ -232,19 +225,24 @@ def check(case: Path, output: Path, capture: bool) -> None:
                 failures.append(f"{task} {device}: {error}")
     if capture:
         try:
-            current = hashes(case, "fixtures", "assets")
-            for old, new in ((inputs, current), (saved, provenance())):
-                if old != new:
-                    failures.append(f"changed: {difference(old, new)}")
+            if inputs != (now := hashes(case, "fixtures", "assets")):
+                failures.append(f"changed: {difference(inputs, now)}")
+            if saved != (live := provenance()):
+                failures.append(f"changed: {difference(saved, live)}")
         except CAPTURE_ERRORS as error:
             failures.append(f"after replay: {error}")
-    evidence = hashes(baseline, "setup.json", *TASKS)
     manifest = baseline / "manifest.json"
-    record = {"inputs": inputs, "results": evidence, "failures": failures}
-    if capture:
-        manifest.write_text(json.dumps(record, indent=2))
-    elif (stored := json.loads(manifest.read_bytes())) != record:
-        failures.append(f"{manifest}: {difference(stored, record)}")
+    try:
+        evidence = hashes(baseline, setup.name, *TASKS)
+        if evidence.get(setup.name) != hashlib.sha256(raw).hexdigest():
+            failures.append(f"changed: {setup}")
+        record = {"inputs": inputs, "results": evidence, "failures": failures}
+        if capture:
+            manifest.write_text(json.dumps(record, indent=2))
+        elif (stored := json.loads(manifest.read_bytes())) != record:
+            failures.append(f"{manifest}: {difference(stored, record)}")
+    except CAPTURE_ERRORS as error:
+        failures.append(f"{manifest}: {error}")
     if failures:
         raise ValueError("\n".join(failures))
 

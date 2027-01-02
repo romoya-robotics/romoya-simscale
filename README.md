@@ -397,7 +397,8 @@ It saves five traces, freezes [R14 tolerances](docs/designs/openarm/prd.md#actio
 Diagnostics include each articulation's joint positions and each object's XYZ and XYZW pose after every action.
 
 Keep every run under `$CASE/output/`. After a pass, copy the printed directory to a new `$CASE/baseline/`.
-Use the same hardware and software as capture. Run `uv run --locked scripts/check_openarm.py yam "$CASE"` to verify hashes and repeat the comparisons offline.
+Run `uv run --locked scripts/check_openarm.py yam "$CASE"` to verify hashes and repeat the comparisons offline without a GPU.
+Use the capture CPU and software for exact tolerance checks. Simulator comparisons across revisions also require the same GPU and assets.
 An inconclusive result exits nonzero and blocks release. This check covers baseline action replay only.
 
 ### 4.3 Annotate Demos for Data Generation
