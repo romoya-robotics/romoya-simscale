@@ -10,7 +10,8 @@ Load scene, control and kinematics after `launch_app()`.
 
 Add `scripts/record_scripted.py --task ID --robot openarm --device cpu --seed 0 --output FILE` with one `--asset ROLE=PATH` per role.
 In `simscale/configs` resolve `--robot` → recorded robot → YAM. Unnamed recordings imply YAM. Reject conflicts.
-Merge defaults → task → variant → task robot overrides → variant robot overrides → CLI, applying each layer's mode last within it.
+Merge defaults → task → variant → CLI. Each YAML layer applies base → mode → `robots.<name>` → its mode.
+Deep-merge resolved `robot` over calibration YAML.
 Validate in `schema.py`. Isolate YAM tuning and rest poses.
 
 Before launch, dispatch or writes, check every selection, script, file, device and known width against [R1–R4 and R11](prd.md#requirements).
@@ -136,7 +137,7 @@ For OpenArm motion compare step `i` with `max(first eligible step, i - 40)` unle
 
 - **Pot.** Left grasp → right moves 4 cm → both grasp → both lift pot bottom ≥ 5 cm above cooktop → pot center > 5 cm above cooktop center and < 10 cm away in XY → neither gripper grasps the pot → wait 1 s.
 - **Mug.** Left grasp → lift > 5 cm → right moves 4 cm → both grasp → right alone holds mug > 5 cm above initial height → same hold with left tool > 16 cm from mug origin → right moves 2 cm → left moves 2 cm → right moves ≥ 1 cm along environment +X with right `joint2` increasing over the same window → height and XY checks below with right released → wait 0.5 s. Also mark one step after the left move, right advance and wait.
-- **Charger.** Left grasp → held lift > 3 cm → right moves 4 cm → drawer opens > 5 cm → held charger inside open drawer XY bounds → placement meets height and stability checks below without left grasp → drawer travel decreases ≥ 1 cm → all closed with charger placed → right release. Mark the step after lift. Detect left tool motion ≥ 2 cm from drawer opening while grasping. Mark each release (left after drawer opening, right after closure) at the first step where that finger’s `command[i] - command[i - 1] ≥ 1 mm`. Mark another boundary 1 s after each release.
+- **Charger.** Left grasp → held lift > 3 cm → right moves 4 cm → drawer opens > 5 cm → held charger inside open drawer XY bounds → placement meets height and stability checks below without left grasp at `i` → drawer travel decreases ≥ 1 cm → all closed with charger placed → right release. Mark the step after lift. Detect left tool motion ≥ 2 cm from drawer opening while grasping. Mark each release (left after drawer opening, right after closure) at the first step where that finger’s `command[i] - command[i - 1] ≥ 1 mm`. Mark another boundary 1 s after each release.
 
 Generated episodes require simulator success, both grippers released and upward support force > 0 N before reset.
 
@@ -144,7 +145,7 @@ Generated episodes require simulator success, both grippers released and upward 
 | --- | --- |
 | Cooktop | Pot stacked height error < 2 cm, tilt < 0.2 rad, XY distance below the larger footprint half-diagonal. |
 | Tree | After handover, mug height > table + half mug height + 5 cm, XY distance < max(tree half-diagonal, 10 cm), height drift < 3 cm over 1 s. |
-| Drawer floor | Charger center inside drawer-local cavity, > 5 mm above initial height and below cabinet top. Height range ≤ 2 cm over 1 s. Every absolute drawer displacement < 3 cm. |
+| Drawer floor | Charger center inside drawer-local cavity, > 5 mm above initial height and below cabinet top. Height range ≤ 2 cm over frames `i-39` through `i`. Every absolute drawer displacement < 3 cm. |
 
 Uniquely mark frames in every test view. Encode independent pre-action images identically. Require a unique minimum mean absolute RGB error at the matching decoded frame. Reject a one-frame wrist shift even after recovery.
 
