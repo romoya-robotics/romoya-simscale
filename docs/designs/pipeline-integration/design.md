@@ -48,12 +48,12 @@ Spread attempts across GPUs, then generators, then environments. Start only assi
 Administrators authorize a fixed launcher using `systemd-run --pipe` locally or via SSH.
 This setup keeps descendants in the service's control group even when they start new sessions and leave the worker's process group.
 Run unprivileged system services per job for the coordinator and per physical GPU UUID for `pipeline/supervisor.py`.
-Require exclusive unit creation and empty control groups before reuse.
-Run the solver as a cancellable coordinator child so monitoring continues. Configure systemd to kill descendants on main process exit. Confirm prior services stopped before resume.
+Set the owning job ID in the unit metadata at creation. Require exclusive unit creation and empty control groups before reuse.
+Run the solver as a cancellable coordinator child so monitoring continues. Configure systemd to kill descendants on main process exit. Before resume, confirm that all prior services owned by this job have stopped. Other jobs block only reservations for GPUs they hold.
 
 Reserve all required GPUs before committing assignments and seed advances together. Then dispatch batches by pipe to `pipeline/worker.py`.
 Reuse assigned generators. Stop idle generators and release unused GPUs after cleanup.
-Workers record attempt starts durably. Only starts establish GPU activity.
+Workers durably record each preparation operation and generation attempt as it starts. Only starts establish GPU activity.
 
 Charge active wall time once, starting after the initial snapshot or after validation on later requests.
 Keep at most ten seconds prepaid on disk. Refund unused time on clean exit, including contention.
@@ -71,8 +71,11 @@ These report-only requests, including validation, keep the five-minute silence l
 Otherwise charge recovery time. Reconstruct the report, candidate metadata, and selection in memory.
 For generation, compute demand before reserving GPUs. Zero demand requires none. Write recovered files only after securing all required reservations.
 
-The caller counts accepted OpenArm production only for jobs with at least two distinct production GPU UUIDs across resumes.
-Across exports, count `duration_s` once per `action_sha256` using the lexicographically first eligible `episode_id`.
+For manual runs, start one job per GPU. Set `envs_per_generator` above one for parallel simulations.
+Across manual and automated jobs, use unique job IDs and separate job and output directories.
+To reduce duplicate attempts, prefer disjoint `[seed, seed_limit)` ranges sized for trials, production, and retries. Limits apply per job. Ranges may overlap across jobs.
+If the next assignment would exceed the range, fail the job. Resume requires unchanged settings, so a larger range requires a new job.
+For the 5,000-hour total, the caller applies [R19](prd.md#scheduling-and-recovery) across all production `accepted.json` files and exports.
 
 ## Data types
 
@@ -85,13 +88,13 @@ Store job records in `job_path` and phase directories under `output_path`. Publi
 | Task YAML | R3 fields. Convert WXYZ to XYZW at load. Track counters and completion per environment. Start successors fresh on their predecessor's success step. |
 | Recording JSON | `asset_root`, `task` path, `robot`, `controller`, `view`, `seed`, `output_path`. |
 | Job JSON | `job_id`, `job_path`, `output_path`, `asset_root`, `caller_commit`, `simscale_commit`, `settings` object. |
-| Settings | `task` path, `robot`, `demonstrations` list of objects with `hdf5` and optional `lerobot` paths, positive `target`, `compute_mode`, ordered `gpus` list of `[host, index]` pairs, required `generators_per_gpu` (caller supplies 1 by default), `envs_per_generator`, `seed`, numeric `time_limit_h`. Optional `randomization` maps R15 parameters to objects with either `min` and `max` or a `values` list in capability units. |
+| Settings | `task` path, `robot`, `demonstrations` list of objects with `hdf5` and optional `lerobot` paths, positive `target`, `compute_mode`, ordered `gpus` list of `[host, index]` pairs, required `generators_per_gpu` (caller supplies 1 by default), `envs_per_generator`, `seed`, numeric `time_limit_h`. Optional exclusive integer `seed_limit` defaults to `2**31`. Require `0 <= seed < seed_limit <= 2**31`. Optional `randomization` maps R15 parameters to objects with either `min` and `max` or a `values` list in capability units. |
 | Recording result | `output_path/result.json` contains `choice` and `saved_paths`. **Scale** lists only its save. |
 | Preparation | `prepare/reset.json` lists `seed`, `body_path`, `position_m`, and `quaternion_xyzw` per body and reset. Use the job's `asset_root` and verify resolved assets against the job snapshot. Store rendered LeRobot datasets in `prepare/lerobot/<index>/` by zero-based demonstration index. Require `prepare/annotated.hdf5` with only R13 successes before generation. Reuse renders and annotations only after verifying their journaled hashes. |
 | Episode | R7 frames and R10 reports. Measure pad gaps from both fingers in meters. Include the last interval in `duration_s`. Hash applied actions as little-endian float32 rows by step in robot action order. |
 | Job journal | Original job, SHA-256 hashes by path for inputs, completed renders, and annotations, numeric `remaining_s`, `next_seed`, `phase`, `operation` or `phase_target`, and `assignments` list. |
-| Assignment | Unique `assignment_id`, `host`, `gpu_index`, `generator_index`, `seed`, `share` (attempt count up to `envs_per_generator`). Advance `next_seed` by `envs_per_generator` per assignment across phases and resumes. Require `0 <= seed <= 2**31 - share`. |
-| Phase files | Per-attempt `start.json` stores assignment ID, slot, host, GPU index and UUID. `run.json` includes these starts, R19 metadata and R20 failures. Trials and production store selected IDs and hashes in `selection.json`. `accepted.json` contains that selection and full report. |
+| Assignment | Unique `assignment_id`, `host`, `gpu_index`, `generator_index`, `seed`, `share` (attempt count up to `envs_per_generator`). Initialize `next_seed` once per job from `settings.seed`. Reject `next_seed + share > seed_limit`. Assign `share` consecutive seeds from `next_seed`, then advance it by `share`. Persist advances across phases and resumes. |
+| Phase files | Each `start.json` records host, GPU index, and UUID. Include the operation for preparation or the assignment ID and slot for generation. `run.json` includes these starts, R19 metadata and R20 failures. `selection.json` lists each selected `episode_id`, `action_sha256`, and `duration_s` from R10. `accepted.json` includes `robot`, that selection, and the full report. |
 
 ## Risks
 
@@ -123,7 +126,7 @@ W1 privately lists numbered PRs for R27 gaps, dependencies, and evidence. Each l
 | W11 | Journal assignments. Schedule Mimic batches in `pipeline/worker.py` on one GPU. | R17, R19 | W10 |
 | W12 | Enforce time budgets and monitor heartbeats. | R18, R20 | W11 |
 | W13 | Publish paired outputs and recover stopped jobs. | R16, R21 | W12 |
-| W14 | Require accepted trials for N > 10. Test caller gates and hour counting. | R12, R14, R19 | W13 |
+| W14 | Require accepted trials for N > 10. Test caller gates and hour totals across jobs. | R12, R14, R19 | W13 |
 | W15 | Check controller replay and handle geometry in `scripts/check_pipeline.py`. | R25 | W6 |
 | W16 | Join fresh reports by source ID in `scripts/filter_pot.py`. Require placement. | R26 | W15 |
 | W17 | Verify one GPU and the environment gain. | R22, R23, R27, R28 | W14, W16 |
@@ -143,10 +146,12 @@ Check each ID's full [criteria](prd.md#requirements). Test pure logic offline wi
 | R3, R4 | `task` | Only start poses change. Holds require consecutive steps. Resets stay local. |
 | R5, R6 | `record` | OpenArm responds at 40 Hz in hybrid mode. Invalid attempts allow only Redo or Cancel. Earlier saves survive. |
 | R7-R10 | `episodes` | Interrupt `prepare annotate` during rendering. On resume, render only unfinished inputs. Reuse supplied frames. Untrimmed frames match actions and times. Reject shifted or corrupt data. Exclude quarantine. |
-| R11-R13 | `prepare` | Reject fixed enabled parameters for N > 1 before reset. Reject phase mismatches, unknown or negative separation, and missing transitions. Accept zero separation. |
+| R11-R13 | `prepare` | Reject fixed enabled parameters for N > 1 before reset. Reject phase mismatches, unknown or negative separation, and missing transitions. Accept zero separation. Interrupt and resume preparation. Check the active host and GPU index for reset and annotation before generation. |
 | R14-R16 | `generate` | Require ten verified trials and approval only for N > 10. Both formats contain N distinct successes with required variation. |
 | R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Simulate a busy GPU after 12 seconds of recovery. Charge only elapsed time. Preserve outputs, assignments, and seeds. Retry `start` after initial contention. The caller sends 1 generator per GPU by default. Sharing requires matching capability and host evidence. |
-| R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at attempt start. Stall publication with zero demand. Separately stall a remote supervisor with workers running. Each service and its descendants stop at prepaid expiry. Charge all active time and lose at most ten unused seconds per crash. With zero budget, repair accepted and failed reports without GPU work. Test the five-minute silence limit separately. |
+| R17-R21 | `isolation` | Script outcomes offline with 16 environments and `[0, 21)`. Ten trials succeed on seeds 0 through 9. After approval, assign 10 through 20 for N = 11. Fail one attempt and reject the retry at the limit. Resume jobs with disjoint ranges and verify their bounds. Also allow two jobs with the default limit. When one host has two GPUs, run one job per GPU concurrently. Interrupt and resume one without disrupting the other. Repair a stopped job's report while another job holds its former GPU. |
+| R19 | `hours` | Check R19 totals for two independent single-GPU jobs, separately and together. When supported, check an automated multi-GPU job alone and combined with both. Also test synthetic production `accepted.json` files offline. For one hash shared by eligible jobs A and B, count episode `a` (4 s) over `b` (5 s). A distinct eligible hash adds 6 s for a total of 10 s. Exclude trials, unaccepted episodes, and other robots. Reverse job order and repeat exports. Results stay identical. |
+| R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at operation or attempt start. Stall publication with zero demand. Separately stall a remote supervisor with workers running. Each service and its descendants stop at prepaid expiry. Charge all active time and lose at most ten unused seconds per crash. With zero budget, repair accepted and failed reports without GPU work. Test the five-minute silence limit separately. |
 | R22, R23 | `scale` | Resume both tasks with both inputs. In both repeats, 16 environments beat one in valid hours per hour and two identical busy hosts beat one in elapsed time. |
 | R24-R26 | `standalone` | Preserve supported workflows. Count failures and timeouts. Replay the pot task's Quest actions bit for bit. Handle error stays within 1 mm. Reject stale or incomplete reports. |
 | R27, R28 | `release` | Recheck applicable R1-R26 and reference workflows on each layout reached before advancing or releasing. Require environment gain in stage one and host gain in stage three. Release requires full coverage without private dependencies. |
