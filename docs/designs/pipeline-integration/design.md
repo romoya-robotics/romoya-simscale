@@ -16,7 +16,8 @@ Pass a request below and the absolute recording or job JSON path. Reject mismatc
 | `start trials 10` | Only for N > 10. Release GPUs and pause timing for caller verification, estimates, and explicit approval. |
 | `start production N` | The caller requests production after annotation and any required approval. Publish N selected episodes in both formats. |
 
-Under the job lock, persist the original job and a unique owner ID atomically on first reset. Reject changes to the job.
+For job requests, `scripts/pipeline.py` reads the journal owner ID before launching the coordinator. Only an initial reset may propose a fresh ID if the journal is absent.
+On first reset, the coordinator atomically saves the ID and job under the job lock. If a journal exists, reject any ID or job mismatch under that lock.
 Claim `output_path` by atomically renaming a fresh directory containing that ID into place without replacement. Reuse only a matching directory.
 Check ownership before accessing results. Never recreate a missing directory after the first debit. Keep standalone commands unchanged.
 For active requests, atomically journal the full command and first debit before hashing or reserving GPUs.
@@ -50,7 +51,7 @@ Spread attempts across GPUs, then generators, then environments. Start only assi
 Administrators authorize a fixed launcher using `systemd-run --pipe` locally or via SSH.
 This setup keeps descendants in the service's control group even when they start new sessions and leave the worker's process group.
 Run unprivileged system services per job for the coordinator and per physical GPU UUID for `pipeline/supervisor.py`.
-Use the journal owner ID for coordinator unit names and service ownership metadata. Require exclusive unit creation and empty control groups before reuse.
+Use the job owner ID for coordinator unit names and service ownership metadata. Require exclusive unit creation and empty control groups before reuse.
 Run the solver as a cancellable coordinator child so monitoring continues. Configure systemd to kill descendants on main process exit. Before resume, confirm that all prior services owned by this job have stopped. Other jobs block only reservations for GPUs they hold.
 
 After securing all required GPUs, atomically journal each scheduling decision and its seed advances. Dispatch batches by pipe to `pipeline/worker.py`.
@@ -64,16 +65,17 @@ From startup, each service has an independent systemd watchdog. Kill the service
 Set or extend the coordinator's monotonic deadline only after persisting the debit. Enforce it through publication, even without workers.
 Before creating a GPU service, the host launcher requests a grant over standard streams. The supervisor renews it before expiry.
 For each grant, set the host deadline to the local monotonic request time plus the returned prepaid balance. Reject stale or expired grants.
-Arm the independent watchdog before reserving the GPU. Without a valid grant, start no supervisor or worker.
+Arm the host watchdog before creating the GPU unit, which reserves the GPU. Without a valid grant, start no supervisor or worker.
 Stop all job processes on failure, unexpected disconnect, budget exhaustion, or five minutes of coordinator or worker silence.
 Each watchdog independently records the observed exit cause and log path in `job_path/exits/<service_invocation_id>.json` after shutdown. On recovery, report missing exit evidence with the affected service ID and log path.
 
-Workers write separate directories to avoid concurrent dataset writes. Persist selection before assembly.
+Workers write separate directories to avoid concurrent dataset writes. Persist selection before assembly. On resume, rebuild missing or invalid formats from that selection before acceptance.
 Verify selected trials or both published production formats before creating the phase's `accepted.json` atomically, once.
 Under the lock, classify `start` and `resume` as report-only if the requested phase has `accepted.json` or the budget is exhausted.
 For report-only requests, verify saved hashes without a debit. Restore `run.json` from acceptance and return success, or rebuild the failure report and exit nonzero.
 Report-only requests use no GPUs and count as zero active time. Enforce the five-minute silence limit even before the first start marker.
 Rebuild reports from the journal, starts, outcomes, and exit records. Never infer the cause from the remaining budget.
+On timeout during active work, the blocking command waits for service shutdown and runs a report-only coordinator to restore `run.json` before returning. If the command dies, recover on the next request.
 For generation, reserve GPUs only for positive demand. Write recovered results only after securing all required reservations.
 
 For manual runs, start one job per GPU. Set `envs_per_generator` above one for parallel simulations.
@@ -108,7 +110,7 @@ Store the journal in `job_path/journal.json`. Resolve the output filenames below
 | --- | --- | --- |
 | Missing systemd support | No reliable descendant cleanup | Check launcher permissions and control groups before integrated jobs. Reject unsupported hosts. |
 | Busy GPU | R18 contention | Fail immediately, name the GPU, and release acquired GPU reservations without changing results. |
-| Shared storage failure | R21 partial publication | Check cross-host locks and atomic publication before launch. Export only accepted production. |
+| Shared storage failure | R21 partial publication | Require cross-host locks, atomic directory claims without replacement, and atomic publication before launch. Export only accepted production. |
 | Missing rights | R27 blocks release | Keep the reference pin and map private. Enforce [OpenArm R12 and R13](../openarm/prd.md#requirements). |
 
 ## Work items
@@ -156,9 +158,9 @@ Check each ID's full [criteria](prd.md#requirements). Test pure logic offline wi
 | R14-R16 | `generate` | Require ten verified trials and approval only for N > 10. Both formats contain N distinct successes with required variation. |
 | R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Delay input hashing on active `start` and `resume`. Charge elapsed time without holding GPUs. Simulate a busy GPU after 12 seconds of recovery. Charge only elapsed time. Preserve outputs, assignments, and seeds. Retry `start` after initial contention. The caller sends 1 generator per GPU by default. For sharing, reject missing, mismatched, or failed evidence. Accept matching R2 and R18 results. |
 | R18 | `sharing` | Before enabling each sharing configuration on a host, maintainers run its generators concurrently on one GPU. Record peak memory in bytes. Require no crashes or stalls, valid R16 output, and positive throughput in valid hours per hour. |
-| R17-R21 | `isolation` | Race two jobs for one output directory. Exactly one succeeds. Reject the other before GPU use. Verify ownership again on resume. With separate paths but identical `job_id` values, verify distinct services and episode IDs. Script outcomes offline with 16 environments. Ten successful trials consume ten seeds. After approval, assign eleven more for N = 11. Resume after one failure. Retry with the next seed. Repeat from `2**31 - 21` and reject the retry at the bound. When one host has two GPUs, run one job per GPU concurrently. Interrupt and resume one without disrupting the other. Repair a stopped job's report while another job holds its former GPU. |
+| R17-R21 | `isolation` | Race first reset requests for one empty job directory. Only the journal owner ID may proceed. Race two jobs for one output directory. Exactly one succeeds. Reject the other before GPU use. Verify ownership again on resume. With separate paths but identical `job_id` values, verify distinct services and episode IDs. Script outcomes offline with 16 environments. Ten successful trials consume ten seeds. After approval, assign eleven more for N = 11. Resume after one failure. Retry with the next seed. Repeat from `2**31 - 21` and reject the retry at the bound. When one host has two GPUs, run one job per GPU concurrently. Interrupt and resume one without disrupting the other. Repair a stopped job's report while another job holds its former GPU. |
 | R19 | `hours` | Check R19 totals for two independent single-GPU jobs, separately and together. When supported, check an automated multi-GPU job alone and combined with both. Also test synthetic production `accepted.json` files offline. For one hash shared by three eligible jobs, count only `a` (4 s), skipping `b` (5 s) and `c` (3 s). A distinct eligible hash adds 6 s for a total of 10 s. Exclude trials, unaccepted episodes, and other robots. Reverse job order and repeat exports. Results stay identical. |
-| R15, R18-R21 | `recover` | Expire the budget before the first reservation and recover the failure with `start`. Kill a worker mid-attempt and recover its seed and applied values. In approved production, kill the coordinator between worker results and publication. Repeat after resume with unchanged N. On the next resume, verify the complete command history, GPU models, per-decision demand, active GPUs, counts, and rates. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at operation or attempt start. Stall publication with zero demand. Delay the initial grant past expiry. Expect no service or GPU reservation on that host. Separately stall a remote supervisor with workers running. Each service and its descendants stop at prepaid expiry. Charge all active time and lose at most ten unused seconds per crash. With zero budget, repair accepted and failed reports without GPU work. Distinguish a crash in the last prepaid interval from expiry and verify each log path and shortfall. Test the five-minute silence limit separately. |
+| R15, R18-R21 | `recover` | Expire the budget before the first reservation. Verify the R20 timeout in `run.json` on return, then delete the report and recover it with `start`. Kill a worker mid-attempt and recover its seed and applied values. In approved production, kill the coordinator between worker results and publication. Resume with unchanged N and kill the coordinator between formats. On the next resume, verify the complete command history, GPU models, per-decision demand, active GPUs, counts, and rates. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at operation or attempt start. Stall publication with zero demand. Delay the initial grant past expiry. Expect no service or GPU reservation on that host. Separately stall a remote supervisor with workers running. Each service and its descendants stop at prepaid expiry. Charge all active time and lose at most ten unused seconds per crash. With zero budget, repair accepted and failed reports without GPU work. Distinguish a crash in the last prepaid interval from expiry and verify each log path and shortfall. Test the five-minute silence limit separately. |
 | R22, R23 | `scale` | Resume both tasks with both inputs. In both repeats, 16 environments beat one in valid hours per hour and two identical busy hosts beat one in elapsed time. |
 | R24-R26 | `standalone` | Preserve supported workflows. Count failures and timeouts. Replay the pot task's Quest actions bit for bit. Handle error stays within 1 mm. Reject stale or incomplete reports. |
 | R27, R28 | `release` | Recheck applicable R1-R26 and reference workflows on each layout reached before advancing or releasing. Require environment gain in stage one and host gain in stage three. Release requires full coverage without private dependencies. |
