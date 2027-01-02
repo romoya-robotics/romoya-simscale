@@ -48,7 +48,7 @@ Spread attempts across GPUs, then generators, then environments. Start only assi
 Administrators authorize a fixed launcher using `systemd-run --pipe` locally or via SSH.
 This setup keeps descendants in the service's control group even when they start new sessions and leave the worker's process group.
 Run unprivileged system services per job for the coordinator and per physical GPU UUID for `pipeline/supervisor.py`.
-Require exclusive unit creation, delegated worker subgroups, and empty control groups before reuse.
+Require exclusive unit creation and empty control groups before reuse.
 Run the solver as a cancellable coordinator child so monitoring continues. Configure systemd to kill descendants on main process exit. Confirm prior services stopped before resume.
 
 Reserve all required GPUs before committing assignments and seed advances together. Then dispatch batches by pipe to `pipeline/worker.py`.
@@ -57,10 +57,10 @@ Workers record attempt starts durably. Only starts establish GPU activity.
 
 Charge active wall time once, starting after the initial snapshot or after validation on later requests.
 Keep at most ten seconds prepaid on disk. Refund unused time on clean exit, including contention.
-An independent systemd watchdog stops the coordinator at the prepaid deadline, even during selection or publication without GPU workers.
-Extend that monotonic deadline only after persisting the additional debit. Never exceed the remaining budget.
-Supervisors request renewals over standard streams before starting work and before expiry.
-Freeze only workers at local monotonic request time plus the returned prepaid balance. Unfreeze only on a current, unexpired renewal.
+From startup, each host runs an independent systemd watchdog per service. Kill its entire control group at prepaid expiry or after five minutes of silence, whichever comes first.
+Set or extend the coordinator's monotonic deadline only after persisting the debit. Enforce it through publication, even without workers.
+GPU supervisors request time over standard streams before launching workers and renew before expiry.
+Before worker launch and on renewal, set the local deadline to monotonic request time plus the returned prepaid balance. Reject stale or expired grants.
 Stop all job processes on failure, unexpected disconnect, budget exhaustion, or five minutes of coordinator or worker silence.
 
 Workers write separate directories to avoid concurrent dataset writes. Persist selection before assembly.
@@ -146,7 +146,7 @@ Check each ID's full [criteria](prd.md#requirements). Test pure logic offline wi
 | R11-R13 | `prepare` | Reject fixed enabled parameters for N > 1 before reset. Reject phase mismatches, unknown or negative separation, and missing transitions. Accept zero separation. |
 | R14-R16 | `generate` | Require ten verified trials and approval only for N > 10. Both formats contain N distinct successes with required variation. |
 | R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Simulate a busy GPU after 12 seconds of recovery. Charge only elapsed time. Preserve outputs, assignments, and seeds. Retry `start` after initial contention. The caller sends 1 generator per GPU by default. Sharing requires matching capability and host evidence. |
-| R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at attempt start. Stall publication with zero demand. Stop at prepaid expiry. Charge all active time and lose at most ten unused seconds per crash. With zero budget, repair accepted and failed reports without GPU work. Test the five-minute silence limit separately. |
+| R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at attempt start. Stall publication with zero demand. Separately stall a remote supervisor with workers running. Each service and its descendants stop at prepaid expiry. Charge all active time and lose at most ten unused seconds per crash. With zero budget, repair accepted and failed reports without GPU work. Test the five-minute silence limit separately. |
 | R22, R23 | `scale` | Resume both tasks with both inputs. In both repeats, 16 environments beat one in valid hours per hour and two identical busy hosts beat one in elapsed time. |
 | R24-R26 | `standalone` | Preserve supported workflows. Count failures and timeouts. Replay the pot task's Quest actions bit for bit. Handle error stays within 1 mm. Reject stale or incomplete reports. |
 | R27, R28 | `release` | Recheck applicable R1-R26 and reference workflows on each layout reached before advancing or releasing. Require environment gain in stage one and host gain in stage three. Release requires full coverage without private dependencies. |
