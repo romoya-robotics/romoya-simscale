@@ -810,6 +810,41 @@ uv run scripts/eval/benchmark_eval_throughput.py --task PutPotOnCooktop-v0 \
 
 Before the OVRTX 0.7 upgrade, the `quality` profile reached **1,679 environment steps/s** on one RTX 5090 with 256 environments and three 320 × 240 RGB cameras each. The benchmark times physics, rendering, observation assembly, and GPU synchronization in `env.step()`. Appearance randomization and recording were off.
 
+### Check capability evidence
+
+Fetch `origin/main`. At the proposed commit, run `uv run --locked scripts/check_capabilities.py cases.json`.
+The checker compares recorded results. It never executes commands from JSON.
+Include both input files, the printed versions and Git pins, and supporting logs in the PR. Remove private data first.
+
+1. Review the scenario list against the [evidence requirements](docs/designs/capability-file/prd.md#evidence-for-combinations). The checker cannot detect omissions from this list.
+2. In `scope.json`, map each scenario ID to its `kind`, `mode`, `format`, and `combination` as `[stage, task, robot, compute_mode]`. Append the controller for teleoperation.
+   Set `changed` to true for a changed entry and false otherwise. In `paths`, list exact repository-relative filenames, including shared code and settings.
+   The checker selects marked scenarios and those with changed files. An Isaac Sim or Isaac Lab version or source change selects all scenarios.
+3. In the adjacent `cases.json` array, copy each selected scenario without `changed`, `paths`, or `baselines`.
+   Add `id` with the suffix `@head`, the full commit SHA under test in `revision`, and a `result` object.
+   For each run, record `command`, `inputs`, `seed` (null if unavailable), and `exit` in `result`.
+   Include `client` and `client_command` for teleoperation. Use null for a running follower's exit.
+   For [permitted reuse](docs/designs/capability-file/prd.md#evidence-for-combinations), include the original SHA in `result.reused_from` and the comparison in `result.justification`.
+
+| Kind | Additional evidence |
+| --- | --- |
+| `support` | Record completed `episodes`, `output`, and `schema`. In the schema, list file paths in `layout`, map `fields` to `[type, shape, unit]`, and list `action_order`. Use an empty list if no actions apply. Teleoperation requires `hdf5`. |
+| `compatibility` | Include support evidence, lists of `names` and `options`, and a `defaults` map. Use a placeholder for the output path in `command` and record each actual path in `output`. |
+| `exclusion`, `restriction` | Give a `reason` and either a code `citation` or a failed run with `failure`. Repeat exclusions at `@base` unless a name is new (`new: true`). |
+| `condition` | Specify `condition` and `expected` metadata. Record actual `observations` in the result. |
+| `property` | Specify `property`, `setting` (`fixed`, `variable`, or `disabled`), Boolean `reset`, `timing`, and `range` or `choices`. Follow the [sampling schedule](docs/designs/capability-file/prd.md#evidence-for-properties). |
+
+Repeat compatibility runs at the merge base (`@base`) and [W1 baseline](https://github.com/romoya-robotics/romoya-simscale/pull/47) (`@first`). If only one applies, set `baselines` to `["base"]` or `["first"]`.
+For evaluation modes `dry-run` and `resume-complete`, replace episodes and schema with pair IDs in `pairs` and a `workers` count of zero.
+List the same saved pair IDs in `inputs.saved` for a completed resume.
+
+Key property observations by `target/event`.
+For example, pair `"scene/30": {"draws": 1, "updates": 1}` in `expected` with `"scene/30": {"draws": [380], "updates": [380], "value": 380}` in `result.observations`.
+Convert samples and readbacks to the same units and precision first. For gain scales, divide measured stiffness by nominal stiffness.
+For independent starts, include each command, seed, and outcome in the log. Use distinct events such as `scene/run1/50` and `scene/run2/50`.
+Record fixed updates even without a draw. Explain unused draws in `unused`.
+For no update, give zero updates and an empty update list. Set the expected `value` or use `same_as` to reference an event with a known value or update.
+
 ## 5. Tasks
 
 Each task measures success in stages. For example, the pot task checks whether the robot lifted the pot before it checks the placement on the cooktop. MimicGen uses signals such as grasp and release to mark subtask boundaries in a demonstration.
