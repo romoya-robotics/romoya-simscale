@@ -77,7 +77,7 @@ After validation, record each such attempt in `attempts/<id>/resume.json` with l
 ## Work items
 
 Submit [one PR per row](../../agents/workflow.md). Document each change in the README and [capabilities](../capability-file/prd.md).
-Test mapped cases on fixtures, then available tasks.
+Test mapped cases on fixtures, then available tasks. For every shared code change, run the affected R14 checks.
 
 | Item | Change | Requirements | Depends on |
 | --- | --- | --- | --- |
