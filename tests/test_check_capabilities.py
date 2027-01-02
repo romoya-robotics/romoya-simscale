@@ -180,10 +180,11 @@ def test_controller(kind: str, bad: cli.Record) -> None:
 
 @pytest.mark.parametrize("mode", ["dry-run", "resume-complete"])
 @pytest.mark.parametrize("change", [{}, {"episodes": 1}, {"workers": 1},
-                                    {"pairs": [None]}, {"inputs": {}}])
+    {"pairs": [None]}, {"inputs": {}}, {"seed": 2**32}])
 def test_preview(mode: str, change: cli.Record) -> None:
     s = dict(BASE, kind="compatibility", mode=mode)
-    data = {"workers": 0, "pairs": ["a", "b"], "inputs": {"saved": ["b", "a"]}}
+    data = {"seed": 2**32 - 1, "workers": 0, "pairs": ["a", "b"],
+            "inputs": {"saved": ["b", "a"]}}
     rows = [case(s, r, **(data | change)) for r in ("head", "base")]
     valid = not change or ("inputs" in change and mode == "dry-run")
     run(dict(s, baselines=["base"]), *rows, error=None if valid else ".")

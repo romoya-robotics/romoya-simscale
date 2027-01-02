@@ -823,6 +823,7 @@ Include both input files, the printed versions and Git pins, and supporting logs
 3. In the adjacent `cases.json` array, copy each selected scenario without `changed`, `paths`, or `baselines`. Use `[]` if none apply.
    Add `id` with the suffix `@head`, the full commit SHA under test in `revision`, and a `result` object.
    For each run, record `command`, `inputs`, `seed` (null if unavailable), and `exit` in `result`.
+   For successful runs, use integer seeds from 0 through 4294967295 for evaluation or 2147483647 for other stages.
    Include `client` and `client_command` for teleoperation. Use null for a running follower’s exit. For a focused test that exits, record its exit code.
    For [permitted reuse](docs/designs/capability-file/prd.md#evidence-for-combinations), fetch the original commit. Give its full SHA in `result.reused_from` and document the comparison in `result.justification`.
 

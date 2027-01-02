@@ -150,9 +150,9 @@ class RunOutcome:
         plan, result, kind = self.plan, self.result, self.kind
         mode, fmt = text(plan["mode"]), text(plan["format"])
         negative = kind in (Kind.exclusion, Kind.restriction)
+        evaluation = self.combination.stage == Stage.EVALUATION
         if mode in Preview:
-            require((negative or kind == Kind.compatibility) and
-                    self.combination.stage == Stage.EVALUATION,
+            require(evaluation and (negative or kind == Kind.compatibility),
                     f"Invalid preview: {kind} {self.combination.stage}")
         if kind == Kind.restriction:
             text(plan["affected"])
@@ -163,9 +163,9 @@ class RunOutcome:
                 return
         text(result["command"])
         inputs = result["inputs"] = record(result["inputs"])
-        seed = result["seed"]
+        seed, limit = result["seed"], 2**32 if evaluation else 2**31
         require(seed is None or (type(seed) is int and
-                (negative or 0 <= seed < 2**31)), f"Invalid seed: {seed}")
+                (negative or 0 <= seed < limit)), f"Invalid seed: {seed}")
         if client := self.combination.controller:
             text(result["client_command"])
             require(result["client"] == client, f"Client: {result['client']}")
@@ -254,8 +254,7 @@ def check(scope: Record, rows: list[object], revisions: dict[str, str],
             combo = Combination(Stage(stage), task, robot, ComputeMode(mode),
                                 client[0] if client else None)
             roles = ["head"]
-            kind = Kind(plan["kind"])
-            if kind == Kind.compatibility:
+            if (kind := Kind(plan["kind"])) == Kind.compatibility:
                 bases = array(plan.pop("baselines", ["base", "first"]), 1, 2)
                 roles.extend(map(Baseline, bases))
             if kind == Kind.exclusion and plan.get("new") is not True:
