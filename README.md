@@ -299,11 +299,17 @@ Set `simscale_commit` to the full output of `git rev-parse HEAD`.
 The task YAML must name the exported USD file in `scene_path`.
 Select one GPU, one generator, and `hybrid` or `gpu` mode.
 
-Keep job and output directories separate from each other and outside the input folders. Leave the output directory absent.
+Choose a new output directory for each recording or job. Keep the job directory, output directory and asset root separate.
+Keep job and output paths and the temporary log directory (`TMPDIR`) outside demonstration folders.
 The first reset saves `job_path/journal.json`, claims the output directory, and hashes the task, scene, demonstrations, and recorded asset folders.
-Retry with `start` and unchanged inputs. Only a request marked as started can use `resume`.
+For later checks, use `start` or `resume` followed by `prepare reset`, `prepare annotate`, `trials 10` (only for N > 10), or `production N`, then the absolute path to the job JSON file.
+N is `settings.target`. For example, when N is 20, check production with `uv run --locked scripts/pipeline.py start production 20 /absolute/path/to/job.json`.
+Retry with `start` and unchanged inputs. Use `resume` only after the journal marks that request as started.
 
-This command checks requests only. It exits nonzero with the cause and log path, including when validation passes and execution is unavailable.
+Each active `start` or `resume` check charges hashing time against `time_limit_h`. A crash can cost up to ten extra seconds.
+With no time left, the command only verifies saved hashes.
+
+The command exits nonzero with the cause and log path, including when validation passes and execution is unavailable.
 It does not reserve a GPU, start Isaac Sim, or mark a request as started.
 
 ### 4.1 Teleoperation in Simulation
