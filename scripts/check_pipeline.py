@@ -1,0 +1,132 @@
+"""Check standalone evaluation previews without starting Isaac Sim."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Never
+
+type Json = list[object] | dict[str, object] | str | int | float | None
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    seed: int
+    asset_root: str
+
+    def __post_init__(self) -> None:
+        if not self.name.strip() or not self.name.isprintable():
+            raise ValueError(f"need a nonblank printable name: {self.name!r}")
+        if isinstance(self.seed, bool) or not 0 <= self.seed < 2**31:
+            raise ValueError(f"need 0 <= recording.seed < 2**31: {self.seed}")
+        if not Path(self.asset_root).is_absolute() or "\0" in self.asset_root:
+            raise ValueError(
+                f"expected an absolute job.asset_root: {self.asset_root!r}"
+            )
+
+
+def reject_constant(value: str) -> Never:
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        fields[key] = value
+    return fields
+
+
+def parse_case(entry: object) -> Case:
+    match entry:
+        case {
+            "name": str() as name,
+            "recording": {"seed": int() as seed},
+            "job": {"asset_root": str() as root},
+        }:
+            return Case(name, seed, root)
+        case _:
+            raise ValueError(
+                "expected string name, integer recording.seed and string "
+                f"job.asset_root, got {entry!r}"
+            )
+
+
+def read_cases(path: Path) -> list[Case]:
+    if not path.is_absolute():
+        raise ValueError("expected an absolute case file path")
+    data: Json = json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_constant=reject_constant,
+        object_pairs_hook=unique_fields,
+    )
+    if not isinstance(data, list) or not data:
+        raise ValueError("expected a nonempty JSON array")
+    cases: dict[str, Case] = {}
+    for index, entry in enumerate(data, 1):
+        try:
+            case = parse_case(entry)
+        except ValueError as error:
+            raise ValueError(f"case {index}: {error}") from error
+        if case.name in cases:
+            raise ValueError(f"case {index}: duplicate name {case.name!r}")
+        cases[case.name] = case
+    return list(cases.values())
+
+
+def check_preview(case: Case, device: str) -> None:
+    with TemporaryDirectory() as output:
+        result = subprocess.run(
+            [
+                sys.executable, "scripts/eval/evaluate.py", "--dry-run",
+                "--task", "PutPotOnCooktop-v0",
+                "--assets-root", case.asset_root,
+                "--asset-category", "pot=Pot_eval",
+                "--asset-category", "cooktop=Cooktop_eval",
+                "--policy",
+                "simscale.evaluation.programs.scripted_policy:create_policy",
+                "--task-description", "put the pot on the cooktop",
+                "--output-root", output,
+                "--devices", device,
+                "--seed", str(case.seed),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    if result.returncode:
+        raise ValueError(f"evaluate.py exited with {result.returncode}")
+    observed = re.findall(r"^(\S+): device=(\S+) ", result.stdout, re.M)
+    expected = [(pair, device) for pair in ("000000", "000003", "000004")]
+    if observed != expected:
+        raise ValueError(f"expected assignments {expected}, got {observed}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=["standalone"])
+    parser.add_argument("case", type=Path, help="absolute JSON case file path")
+    args = parser.parse_args()
+    try:
+        cases = read_cases(args.case)
+    except (OSError, ValueError) as error:
+        parser.error(f"{args.case}: {error}")
+    for case in cases:
+        for device in ("cpu", "0"):
+            try:
+                check_preview(case, device)
+            except (OSError, ValueError) as error:
+                sys.exit(f"{args.case}: {case.name}, device={device}: {error}")
+            sys.stdout.write(
+                f"{case.name}: evaluation preview passed on device={device}\n"
+            )
+
+
+if __name__ == "__main__":
+    main()
