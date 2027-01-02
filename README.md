@@ -215,6 +215,30 @@ Each camera returns a float32 RGB tensor with shape `(3, height, width)` and val
 
 </div>
 
+### Check an OpenArm release
+
+OpenArm simulation and public files are pending. YAM needs no OpenArm files.
+
+1. Set `CASE` to a directory outside the checkout. Put the trusted manifest in `$CASE/fixtures/release.toml`.
+2. Put the complete staged release or clean installation in `$CASE/fixtures/openarm/`. Include files from the repo and downloads. Use regular files and preserve relative paths.
+3. Run `uv run --locked scripts/check_openarm.py release "$CASE"`. A nonzero exit blocks release. Check the printed output directory for the report.
+
+Use one TOML table per file, including models, meshes, calibration, code, and reference data.
+Add `approved_sha256` only after the named rights holder approves publication of those exact bytes at that path.
+The digest is the version. This example uses the three bytes `abc`.
+
+```toml
+["example.txt"]
+rights_holder = "Example"
+license = "MIT"
+source = "https://example.org/example.txt"
+approved_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+```
+
+Use a public HTTPS file URL with a DNS name. Omit credentials, port, query, and fragment.
+The offline check rejects invalid records, extra files, and missing or changed versions.
+Before publication, confirm the approvals and test each download without signing in.
+
 ## 3. Asset Organization
 
 Each object collection has an **assets root** with one folder per category and one subfolder per instance.

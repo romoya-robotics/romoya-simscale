@@ -1,4 +1,4 @@
-"""Capture or audit the YAM action replay baseline for OpenArm R14."""
+"""Verify an OpenArm release or the YAM action replay baseline."""
 
 import argparse
 import hashlib
@@ -249,10 +249,12 @@ def check(case: Path, output: Path, capture: bool) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=["yam"])
+    parser.add_argument("suite", choices=["yam", "release"])
     parser.add_argument("case", type=Path)
     parser.add_argument("--capture", action="store_true")
     args = parser.parse_args()
+    if args.suite == "release" and args.capture:
+        parser.error("--capture requires the yam suite")
     case = args.case.resolve()
     repo = Path(__file__).resolve().parents[1]
     if not case.is_dir() or case.is_relative_to(repo):
@@ -261,17 +263,27 @@ def main() -> None:
     try:
         if any((case / name).is_symlink() for name in ("output", "baseline")):
             raise ValueError(f"{case}: replace directory links with copies")
-        if not (case / "fixtures").is_dir():
+        fixtures = case / "fixtures"
+        if not fixtures.is_dir():
             raise ValueError(f"{case}: supply local fixtures and output paths")
         output.mkdir(parents=True)
         sys.stdout.write(f"{output}\n")
-        check(case, output, args.capture)
-        (output / "passed.txt").write_text("YAM action replay baseline\n")
+        if args.suite == "release":
+            release = import_module("simscale.robot.openarm_release")
+            release.check_release(
+                fixtures / "release.toml", fixtures / "openarm",
+            )
+            label = "OpenArm release"
+        else:
+            check(case, output, args.capture)
+            label = "YAM action replay baseline"
+        (output / "passed.txt").write_text(f"{label}\n")
     except CAPTURE_ERRORS as error:
+        status = "failed" if args.suite == "release" else "inconclusive"
         if output.is_dir():
-            (output / "inconclusive.txt").write_text(f"{error}\n")
-        sys.exit(f"inconclusive: {error}")
-    sys.stdout.write("YAM action replay baseline passed\n")
+            (output / f"{status}.txt").write_text(f"{error}\n")
+        sys.exit(f"{status}: {error}")
+    sys.stdout.write(f"{label} passed\n")
 
 
 if __name__ == "__main__":
