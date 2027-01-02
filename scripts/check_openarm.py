@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -255,33 +256,49 @@ def main() -> None:
     args = parser.parse_args()
     if args.suite == "release" and args.capture:
         parser.error("--capture requires the yam suite")
-    case = args.case.resolve()
     repo = Path(__file__).resolve().parents[1]
-    if not case.is_dir() or case.is_relative_to(repo):
+    try:
+        case = args.case.resolve()
+        external = case.is_dir() and not case.is_relative_to(repo)
+    except (OSError, RuntimeError) as error:
+        parser.error(f"{error}: supply an accessible external case directory")
+    if not external:
         parser.error(f"{case}: supply an external case directory")
+    status = "failed" if args.suite == "release" else "inconclusive"
     output = case / "output" / uuid4().hex
     try:
-        if any((case / name).is_symlink() for name in ("output", "baseline")):
-            raise ValueError(f"{case}: replace directory links with copies")
+        paths = ("output", "baseline") if args.suite == "yam" else ("output",)
+        for name in paths:
+            if (case / name).is_symlink():
+                raise ValueError(f"{case / name}: replace symlink with a copy")
         fixtures = case / "fixtures"
         if not fixtures.is_dir():
-            raise ValueError(f"{case}: supply local fixtures and output paths")
+            raise ValueError(f"{fixtures}: supply a local fixtures directory")
         output.mkdir(parents=True)
-        sys.stdout.write(f"{output}\n")
+    except ValueError as error:
+        sys.exit(f"{status}: {error}")
+    except OSError as error:
+        sys.exit(f"{status}: {error}. Check fixtures and writable output")
+    try:
+        sys.stdout.buffer.write(os.fsencode(output) + b"\n")
+        sys.stdout.flush()
         if args.suite == "release":
-            release = import_module("simscale.robot.openarm_release")
-            release.check_release(
-                fixtures / "release.toml", fixtures / "openarm",
-            )
+            api = import_module("simscale.robot.openarm_release")
+            api.check_release(fixtures / "release.toml", fixtures / "openarm")
             label = "OpenArm release"
         else:
             check(case, output, args.capture)
             label = "YAM action replay baseline"
-        (output / "passed.txt").write_text(f"{label}\n")
+        report = output / "passed.tmp"
+        report.write_text(f"{label}\n")
+        report.rename(output / "passed.txt")
     except CAPTURE_ERRORS as error:
-        status = "failed" if args.suite == "release" else "inconclusive"
-        if output.is_dir():
-            (output / f"{status}.txt").write_text(f"{error}\n")
+        try:
+            (output / f"{status}.txt").write_text(
+                f"{error}\n", encoding="utf-8", errors="backslashreplace",
+            )
+        except OSError as report_error:
+            sys.exit(f"{status}: {error}\nCannot save report: {report_error}")
         sys.exit(f"{status}: {error}")
     sys.stdout.write(f"{label} passed\n")
 
