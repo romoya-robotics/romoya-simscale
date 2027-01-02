@@ -3,9 +3,11 @@
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Never
@@ -99,7 +101,6 @@ def check_preview(case: Case, device: str) -> None:
                 "--seed", str(case.seed),
             ],
             stdout=subprocess.PIPE,
-            text=True,
             check=False,
         )
     if result.returncode:
@@ -107,19 +108,29 @@ def check_preview(case: Case, device: str) -> None:
     root = Path(case.asset_root).resolve()
     if (root / "objects").is_dir():
         root /= "objects"
-    expected: list[str] = []
+    preview = StringIO(result.stdout.decode(sys.stdout.encoding))
+    commands = shlex.shlex(preview, posix=True)
+    commands.whitespace = "\n"
+    commands.whitespace_split = True
+    commands.commenters = ""
     for pair in ("000000", "000003", "000004"):
         assets = {
             "pot": str(root / f"Pot_eval/cooking_pot_{pair}"),
             "cooktop": str(root / f"Cooktop_eval/induction_cooktop_{pair}"),
         }
-        expected.append(f"{pair}: device={device} assets={assets} output=")
-    observed = re.findall(r"^\S+: device=.*", result.stdout, re.M)
-    if len(observed) != len(expected) or any(
-        not line.startswith(prefix)
-        for line, prefix in zip(observed, expected, strict=True)
-    ):
-        raise ValueError(f"expected assignments {expected}, got {observed}")
+        expected = (
+            f"{pair}: device={device} assets={assets} "
+            f"output={output}/{pair}/eval_metadata.json\n"
+        )
+        observed = preview.read(len(expected))
+        if observed != expected:
+            raise ValueError(
+                f"expected {pair} assignment: {expected!r}, got {observed!r}"
+            )
+        if not commands.get_token():
+            raise ValueError(f"missing worker command for {pair}")
+    if extra := preview.read():
+        raise ValueError(f"unexpected preview output: {extra!r}")
 
 
 def main() -> None:

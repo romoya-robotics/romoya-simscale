@@ -619,9 +619,13 @@ It does not start Isaac Sim or run the policy.
 
 ```bash
 cases=$(mktemp)
-cat > "$cases" <<EOF
-[{"name":"pot","recording":{"seed":0},"job":{"asset_root":"$PWD/objects"}}]
-EOF
+uv run --locked python - > "$cases" <<'PY'
+import json
+from pathlib import Path
+
+job = {"asset_root": str(Path("objects").resolve())}
+print(json.dumps([{"name": "pot", "recording": {"seed": 0}, "job": job}]))
+PY
 uv run --locked scripts/check_pipeline.py standalone "$cases"
 ```
 

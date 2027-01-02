@@ -121,7 +121,7 @@ def make_instance(path: Path) -> None:
     (path / f"{path.name}.usd").touch()
 
 
-def test_failed_evaluator_and_incomplete_preview(tmp_path: Path) -> None:
+def test_missing_incomplete_and_extra_pairs(tmp_path: Path) -> None:
     path = tmp_path / "cases.json"
     path.write_text(json.dumps([case("partial", 42, str(tmp_path))]))
     missing = run_check(path)
@@ -134,6 +134,13 @@ def test_failed_evaluator_and_incomplete_preview(tmp_path: Path) -> None:
     assert partial.returncode == 1
     assert "partial" in partial.stderr
     assert "000003" in partial.stderr
+    for pair in ("000003", "000004", "000005"):
+        make_instance(tmp_path / f"Pot_eval/cooking_pot_{pair}")
+        make_instance(tmp_path / f"Cooktop_eval/induction_cooktop_{pair}")
+    extra = run_check(path)
+    assert extra.returncode == 1
+    assert "unexpected preview output" in extra.stderr
+    assert "000005: device=cpu" in extra.stderr
 
 
 def test_reject_swapped_assets_with_correct_pair_ids(tmp_path: Path) -> None:
@@ -144,4 +151,20 @@ def test_reject_swapped_assets_with_correct_pair_ids(tmp_path: Path) -> None:
         make_instance(tmp_path / f"Cooktop_eval/cooking_pot_{pair}")
     result = run_check(path)
     assert result.returncode == 1
-    assert "swapped, device=cpu: expected assignments" in result.stderr
+    assert "swapped, device=cpu: expected 000000 assignment" in result.stderr
+
+
+def test_preview_with_special_characters_in_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "out\rput"
+    output.mkdir()
+    monkeypatch.setenv("TMPDIR", str(output))
+    root = tmp_path / 'a"b\\test\n000099: device=demo'
+    for pair in ("000000", "000003", "000004"):
+        make_instance(root / f"Pot_eval/cooking_pot_{pair}")
+        make_instance(root / f"Cooktop_eval/induction_cooktop_{pair}")
+    path = tmp_path / "cases.json"
+    path.write_text(json.dumps([case("quoted", 42, str(root))]))
+    result = run_check(path)
+    assert result.returncode == 0, result.stderr
