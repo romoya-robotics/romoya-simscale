@@ -17,7 +17,7 @@ Pass a request below and the absolute recording or job JSON path. Reject mismatc
 | `start production N` | The caller requests production after annotation and any required approval. Publish N selected episodes in both formats. |
 
 For stopped jobs, replace only `start` with `resume`, as in `resume production 20`.
-After acquiring all initial reservations, persist the job and SHA-256 hashes by path for the task, scene, demonstrations, and resolved assets.
+On the first reset, validate inputs, reserve the first GPU, then persist the job and SHA-256 hashes by path for the task, scene, demonstrations, and resolved assets.
 On later requests, reject changes to the job or input contents before writing. Resume only the original phase and operation or target. Keep standalone commands unchanged.
 
 ### Selection
@@ -54,7 +54,8 @@ Reserve all required GPUs before committing assignments and seed advances togeth
 Reuse assigned generators. Stop idle generators and release unused GPUs after cleanup.
 Workers record attempt starts durably. Only starts establish GPU activity.
 
-The coordinator charges active wall time once across phases and resumes. Keep at most ten seconds prepaid on disk. Refund unused time on clean exit.
+Charge active wall time once, starting after the initial snapshot or after validation on later requests.
+Keep at most ten seconds prepaid on disk. Refund unused time on clean exit, including contention.
 An independent systemd watchdog stops the coordinator at the prepaid deadline, even during selection or publication without GPU workers.
 Extend that monotonic deadline only after persisting the additional debit. Never exceed the remaining budget.
 Supervisors request renewals over standard streams before starting work and before expiry.
@@ -63,7 +64,11 @@ Stop all job processes on failure, unexpected disconnect, budget exhaustion, or 
 
 Workers write separate directories to avoid concurrent dataset writes. Persist selection before assembly.
 Verify selected trials or both published production formats before creating the phase's `accepted.json` atomically, once.
-On resume, restore the requested phase's `run.json` from its `accepted.json` without generation even after timeout. Otherwise recover the report, candidates, and selection before dispatch.
+On resume, validate inputs under the job lock. If the requested phase has `accepted.json`, restore its `run.json` and return success.
+If time expired without acceptance, recover the failure report and exit nonzero.
+These report-only requests, including validation, keep the five-minute silence limit but require no budget or GPUs.
+Otherwise charge recovery time. Reconstruct the report, candidate metadata, and selection in memory.
+For generation, compute demand before reserving GPUs. Zero demand requires none. Write recovered files only after securing all required reservations.
 
 The caller counts accepted OpenArm production only for jobs with at least two distinct production GPU UUIDs across resumes.
 Across exports, count `duration_s` once per `action_sha256` using the lexicographically first eligible `episode_id`.
@@ -139,8 +144,8 @@ Check each ID's full [criteria](prd.md#requirements). Test pure logic offline wi
 | R7-R10 | `episodes` | Untrimmed frames match actions and times. Reject shifted or corrupt data. Exclude quarantine. |
 | R11-R13 | `prepare` | Reject fixed enabled parameters for N > 1 before reset. Reject phase mismatches, unknown or negative separation, and missing transitions. Accept zero separation. |
 | R14-R16 | `generate` | Require ten verified trials and approval only for N > 10. Both formats contain N distinct successes with required variation. |
-| R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Contention preserves the journal. The caller sends 1 generator per GPU by default. Sharing requires matching capability and host evidence. |
-| R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at attempt start. Stall publication with zero demand. Stop at prepaid expiry. On resume, verify all active time was charged and at most ten unused seconds were lost per crash. Test the five-minute silence limit separately. |
+| R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Simulate a busy GPU after 12 seconds of recovery. Charge only elapsed time. Preserve outputs, assignments, and seeds. The caller sends 1 generator per GPU by default. Sharing requires matching capability and host evidence. |
+| R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at attempt start. Stall publication with zero demand. Stop at prepaid expiry. Charge all active time and lose at most ten unused seconds per crash. With zero budget, repair accepted and failed reports without GPU work. Test the five-minute silence limit separately. |
 | R22, R23 | `scale` | Resume both tasks with both inputs. In both repeats, 16 environments beat one in valid hours per hour and two identical busy hosts beat one in elapsed time. |
 | R24-R26 | `standalone` | Preserve supported workflows. Count failures and timeouts. Quest replay matches bitwise. Handle error stays within 1 mm. Reject stale or incomplete reports. |
 | R27, R28 | `release` | Recheck applicable R1-R26 and reference workflows on each layout reached before advancing or releasing. Require environment gain in stage one and host gain in stage three. Release requires full coverage without private dependencies. |
