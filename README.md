@@ -379,6 +379,26 @@ uv run scripts/replay_data.py --task PutPotOnCooktop-v0 --dataset_file "$DEMO" \
     --diagnostics_only --diagnostics_dir "$OUT/diagnostics" --enable_gripper_clamp --headless
 ```
 
+#### Freeze a YAM action replay baseline
+
+Use a clean baseline checkout and a case directory outside it. For each [task ID](#task-asset-roles), put the instance folders under `$CASE/assets/<task-id>/<category>/`.
+Use the two-drawer cabinet `two_drawer_cabinet_000000` for charger.
+Put one successful recording per mode in `$CASE/fixtures/<task-id>/` as `cpu.hdf5` and `cuda:0.hdf5`.
+On each test copy, set the `/data/demo_0` attributes `device` and `success` from the recording log.
+Require the matching device and a true success flag. Keep the original unchanged.
+
+```bash
+uv run --locked scripts/check_openarm.py yam "$CASE" --capture
+```
+
+Capture runs pot, mug, then charger with CPU then GPU physics, one environment, seed 0, and grasp protection.
+It saves five traces, freezes [R14 tolerances](docs/designs/openarm/prd.md#action-replay), then checks a sixth replay.
+Diagnostics include each articulation's joint positions and each object's XYZ and XYZW pose after every action.
+
+Keep every run under `$CASE/output/`. After a pass, copy the printed directory to a new `$CASE/baseline/`.
+Run `uv run --locked scripts/check_openarm.py yam "$CASE"` to verify hashes and repeat the comparisons offline.
+An inconclusive result exits nonzero and blocks release. This check covers baseline action replay only.
+
 ### 4.3 Annotate Demos for Data Generation
 
 Annotation marks where each arm finishes a subtask, such as grasping or releasing the pot. Use `--auto` to replay the source demonstrations and save those labels in a new HDF5 file.
