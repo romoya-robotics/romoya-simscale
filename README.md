@@ -610,6 +610,29 @@ If a rebuild fails, inspect the camera's episode folder under `images/`. The num
 
 Give the evaluator a Python function that loads your policy. The evaluator supplies observations from parallel environments, receives actions, and records the results.
 
+#### Check the evaluation preview
+
+Run this from the repository root with `UV_PROJECT_ENVIRONMENT` set to an absolute path outside the checkout.
+The [pipeline runner](docs/designs/pipeline-integration/design.md#verification) currently supports only `standalone`.
+It checks each pot and cooktop path for the three bundled pairs on both `--devices cpu` and `--devices 0`.
+It does not start Isaac Sim or run the policy.
+
+```bash
+cases=$(mktemp)
+uv run --locked python - > "$cases" <<'PY'
+import json
+from pathlib import Path
+
+job = {"asset_root": str(Path("objects").resolve())}
+print(json.dumps([{"name": "pot", "recording": {"seed": 0}, "job": job}]))
+PY
+uv run --locked scripts/check_pipeline.py standalone "$cases"
+```
+
+Use absolute paths for the JSON file and asset root. Supply at least one case.
+Use unique, nonblank names with printable characters. Seeds must be integers from 0 through 2147483647.
+The runner exits with 2 for invalid input and 1 for a failed preview.
+
 #### Run the Three Included Pot Pairs
 
 The scripted pot policy runs on three included asset pairs: `000000`, `000003`, and `000004`. It requires RGB observations and the exact instruction `put the pot on the cooktop`. This command opens the simulator viewport and records 50 episodes per pair across 50 parallel environments.
