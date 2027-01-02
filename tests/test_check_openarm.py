@@ -2,99 +2,169 @@ import json
 import subprocess
 import sys
 from importlib import import_module
+from itertools import pairwise
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
+h5 = import_module("h5py")
 
-def audit(case: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+
+def audit(case: Path, error: str = "") -> None:
+    result = subprocess.run(
         [sys.executable, "scripts/check_openarm.py", "yam", case],
         text=True, capture_output=True, check=False,
     )
+    assert bool(result.returncode) == bool(error), result.stderr
+    assert error in result.stderr.replace(str(case), "$CASE")
+    assert "Traceback" not in result.stderr
 
 
-def test_requires_external_case(tmp_path: Path) -> None:
-    for path in (Path.cwd(), tmp_path):
-        result = audit(path)
-        assert result.returncode and str(path) in result.stderr
-    assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.parametrize("drift", [False, True])
-def test_capture_and_audit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: bool
-) -> None:
-    monkeypatch.setattr(sys, "path", ["scripts", *sys.path])
+def capture(root: Path, mp: pytest.MonkeyPatch, fault: str = "") -> None:
+    mp.setattr(sys, "path", ["scripts", *sys.path])
     runner = import_module("check_openarm")
     order: list[tuple[str, str]] = []
-    for task in runner.TASKS:
-        folder = tmp_path / "fixtures" / task
+    arms = ("left_arm", "right_arm")
+    tasks = {
+        "PutPotOnCooktop-v0": ("pot", "cooktop"),
+        "HangMugOnTree-v0": ("mug", "mug_tree"),
+        "PutChargerInDrawer-v0": ("charger", "cabinet"),
+    }
+    keys = [f"joint{i}" for i in range(1, 7)] + ["left_finger", "right_finger"]
+    fields = ("root_pose", "root_velocity", "joint_position", "joint_velocity")
+    cabinet = json.dumps({"cabinet": "Cabinet/two_drawer_cabinet_000000"})
+    for task in tasks:
+        folder = root / "fixtures" / task
         folder.mkdir(parents=True)
-        (tmp_path / "assets" / task).mkdir(parents=True)
+        (root / "assets" / task).mkdir(parents=True)
+        (root / "assets" / task / "model.usd").touch()
         for device in ("cpu", "cuda:0"):
-            path = folder / f"{device}.hdf5"
-            with import_module("h5py").File(path, "w") as demo:
+            with h5.File(folder / f"{device}.hdf5", "w") as demo:
                 demo["data/demo_0/actions"] = np.zeros((1, 14))
                 demo["data/demo_0"].attrs.update(device=device, success=True)
+                if "cabinet" in tasks[task]:
+                    demo["data"].attrs["ASSETS_INSTANCE_PATHS"] = cabinet
 
-    def simulate(
-        case: Path, task: str, device: str, demo: Path, dest: Path
-    ) -> None:
-        assert demo == case / "fixtures" / task / f"{device}.hdf5"
-        order.append((task, device))
+    def simulate(args: list[str | Path], **kwargs: object) -> None:
+        opts = dict(pairwise(map(str, args)))
+        task, mode = opts["--task"], opts["--device"]
+        dest = Path(opts["--diagnostics_dir"])
+        assert Path(args[1]).is_absolute() and kwargs["cwd"] == dest
+        assert kwargs["check"] is True and opts["--replay_mode"] == "action"
+        assert opts["--seed"] == opts["--episode_ids"] == "0"
+        assert opts["--batch_size"] == "1" and "--enable_gripper_clamp" in args
+        assert Path(opts["--assets_root_path"]) == root / "assets" / task
+        assert opts["--dataset_file"] == f"{root}/fixtures/{task}/{mode}.hdf5"
+        order.append((task, mode))
+        if fault == "assets":
+            (root / "assets/new.usd").touch()
         control = dest.name == "6"
         assert (dest.parent / "tolerances.npy").exists() == control
-        roles = runner.TASKS[task]
-        names = [f"joint{i}" for i in range(1, 7)]
-        names += ["left_finger", "right_finger"]
-        joints = {arm: dict.fromkeys(names, 0.) for arm in runner.ARMS}
+        roles = tasks[task]
+        joints = {a: dict.fromkeys(keys, 0.) for a in arms}
         if "cabinet" in roles:
-            joints["cabinet"] = dict.fromkeys(runner.DRAWERS, 0.)
-        if control and drift:
-            joints["left_arm"]["left_finger"] = 2e-6
-        initial = {
-            k: dict.fromkeys(["root_pose", "root_velocity"], 0)
-            for k in (*runner.ARMS, *roles)
-        }
-        for name in joints:
-            initial[name].update(joint_position=0, joint_velocity=0)
+            joints["cabinet"] = {"cabinet_to_lower_drawer": 0.,
+                                 "cabinet_to_upper_drawer": 0.}
+        failed = control and fault == "drift"
+        joints["left_arm"]["left_finger"] = 2e-6 if failed else 0.
+        initial = {k: dict.fromkeys(fields, 0) for k in (*arms, *roles)}
         row = {
             "frame": 0, "success": True, "joint_position": joints,
             "root_pose": dict.fromkeys(roles, [0] * 6 + [1]),
         }
-        dest.mkdir(parents=True)
-        (dest / "episode_000000.jsonl").write_text(
-            json.dumps({"initial_errors": initial}) + "\n" + json.dumps(row)
-        )
-        (dest / "replay.log").write_text(
-            "[INFO] Episode 0 final task success: [True]\n"
-        )
+        top = json.dumps({"initial_errors": initial})
+        (dest / "episode_000000.jsonl").write_text(f"{top}\n{json.dumps(row)}")
+        end = f"[INFO] Episode 0 final task success: [{not failed}]\n"
+        (dest / "replay.log").write_text(end)
 
-    monkeypatch.setattr(runner, "replay", simulate)
-    setup = dict.fromkeys(runner.PROVENANCE, "fixture") | runner.SETTINGS
-    setup["revision"] = "a" * 40
-    monkeypatch.setattr(runner, "provenance", lambda: setup)
-    args = ["check", "yam", str(tmp_path), "--capture"]
-    monkeypatch.setattr(sys, "argv", args)
-    if drift:
-        with pytest.raises(SystemExit, match=r"step 0.*left finger"):
-            runner.main()
-        assert list((tmp_path / "output").glob("*/inconclusive.txt"))
-        return
-    runner.main()
-    assert order == [
-        (t, d) for t in runner.TASKS
-        for d in ("cpu", "cuda:0") for _ in range(6)
-    ]
-    baseline = tmp_path / "baseline"
-    next((tmp_path / "output").iterdir()).rename(baseline)
-    result = audit(tmp_path)
-    assert result.returncode == 0, result.stderr
-    (tmp_path / "assets/extra.usd").write_bytes(b"changed")
-    assert "hashes differ" in audit(tmp_path).stderr
-    path = baseline / "HangMugOnTree-v0/cuda:0/6/episode_000000.jsonl"
-    path.write_text(path.read_text().splitlines()[0])
-    assert "expected 1 frames, got 0" in audit(tmp_path).stderr
-    assert len(list((tmp_path / "output").iterdir())) == 3
+    def provenance() -> dict[str, object]:
+        if fault == "drift" and order:
+            raise ValueError("dirty checkout")
+        return {
+            **runner.SETTINGS, "revision": "a" * 40, "cpu": "cpu",
+            "gpu": "gpu", "gpu_uuid": "uuid", "driver": "driver",
+            "versions": {"isaacsim": "6", "isaaclab": "3", "torch": "2"},
+            "settings": runner.hashes(Path(), *runner.SOURCES),
+        }
+
+    mp.setattr(runner, "provenance", provenance)
+    mp.setattr(sys, "argv", ["check", "yam", str(root), "--capture"])
+    with patch.object(subprocess, "run", simulate):
+        runner.main()
+    pairs = [(t, d) for t in tasks for d in ("cpu", "cuda:0")]
+    assert order == [pair for pair in pairs for _ in range(6)]
+
+
+def test_bad_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for path in (Path.cwd(), tmp_path):
+        audit(path, "$CASE")
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(SystemExit, match=r"new\.usd"):
+        capture(tmp_path / "changed", monkeypatch, "assets")
+    with pytest.raises(SystemExit, match=r"step 0.*left finger"):
+        capture(tmp_path, monkeypatch, "drift")
+    [report] = (tmp_path / "output").glob("*/inconclusive.txt")
+    assert "dirty checkout" in report.read_text()
+    assert "left finger" in report.with_name("manifest.json").read_text()
+
+
+def test_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    capture(tmp_path, monkeypatch)
+    next((tmp_path / "output").iterdir()).rename(tmp_path / "baseline")
+    audit(tmp_path)
+    control = tmp_path / "baseline/PutChargerInDrawer-v0/cpu/6"
+    trace = control / "episode_000000.jsonl"
+
+    def shift(key: bytes) -> bytes:
+        return trace.read_bytes().replace(key + b"0", key + b"1")
+
+    for file, body, reason in [
+        (trace, shift(b'right_arm": {"joint1": '), "right joint 1"),
+        (trace, shift(b'upper_drawer": '), "drawer 2"),
+        (trace, shift(b'lower_drawer": '), "drawer 1"),
+        (trace, shift(b'cabinet": ['), "object 2"),
+        (tmp_path / "assets/PutPotOnCooktop-v0/model.usd", b"x", "model.usd"),
+        (trace, trace.read_bytes().splitlines()[0], "1 frames, got 0"),
+        (trace, shift(b'root_pose": '), "initial left_arm"),
+        (control / "replay.log", b"task success: [False]", "episode end"),
+        (control.parent / "tolerances.npy", b"", "tolerances"),
+        (tmp_path / "baseline/setup.json", b"[]", "setup"),
+        (tmp_path / "baseline/setup.json", b"{}", "setup"),
+    ]:
+        original = file.read_bytes()
+        file.write_bytes(body)
+        audit(tmp_path, reason)
+        file.write_bytes(original)
+    assert len(list((tmp_path / "output").iterdir())) == 12
+    path = tmp_path / "fixtures/PutChargerInDrawer-v0/cpu.hdf5"
+    original = path.read_bytes()
+    for kind in ("cabinet", "success", "actions", "episode", "mode", "busy",
+                 "link", "vds", "raw"):
+        with h5.File(path, "r+") as f:
+            data = f["data"]
+            if kind == "cabinet":
+                data.attrs["ASSETS_INSTANCE_PATHS"] = '{"cabinet":"Cabinet/x"}'
+            elif kind == "success":
+                data["demo_0"].attrs["success"] = 1.
+            elif kind in ("mode", "busy"):
+                key = "device" if kind == "mode" else "_in_progress"
+                data["demo_0"].attrs[key] = "cuda:0"
+                kind = "finished cpu"
+            elif kind == "actions":
+                del data["demo_0/actions"]
+                data.create_group("demo_0/actions")
+            elif kind == "episode":
+                data.create_group("alternate")
+            elif kind == "link":
+                f["extra"] = h5.ExternalLink("outside.hdf5", "/actions")
+            elif kind == "vds":
+                f.create_virtual_dataset("extra", h5.VirtualLayout((1,), "f4"))
+            else:
+                f.create_dataset("extra", (1,), "f4", external=[("out", 0, 4)])
+        audit(tmp_path, "external" if kind in ("link", "vds", "raw") else kind)
+        path.write_bytes(original)
+    with h5.File(tmp_path / "fixtures/HangMugOnTree-v0/cpu.hdf5", "w") as f:
+        f["data"] = 0
+    audit(tmp_path, "/data must be a group")

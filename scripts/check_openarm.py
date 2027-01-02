@@ -8,17 +8,25 @@ import subprocess
 import sys
 from importlib import import_module
 from importlib.metadata import version
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import TypeGuard
 from uuid import uuid4
 
 import numpy as np
 from yam_controls import Trace, check_control, freeze
 
+h5 = import_module("h5py")
 ARMS = ("left_arm", "right_arm")
 JOINTS = (*(f"joint{i}" for i in range(1, 7)), "left_finger", "right_finger")
+CABINET = "two_drawer_cabinet_000000"
 DRAWERS = ("cabinet_to_lower_drawer", "cabinet_to_upper_drawer")
 SETTINGS = {"seed": 0, "episode": 0, "num_envs": 1, "gripper_clamp": True}
-PROVENANCE = ("cpu", "gpu", "gpu_uuid", "driver", "versions", "settings")
+PROVENANCE = ("cpu", "gpu", "gpu_uuid", "driver")
+PACKAGES = ("isaacsim", "isaaclab", "torch")
+SOURCES = ("simscale/configs/", "simscale/robot/", "scripts/replay_data.py",
+           "uv.lock")
+CAPTURE_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError,
+                  ImportError, subprocess.CalledProcessError)
 TASKS = {
     "PutPotOnCooktop-v0": ("pot", "cooktop"),
     "HangMugOnTree-v0": ("mug", "mug_tree"),
@@ -45,45 +53,38 @@ def provenance() -> dict[str, object]:
     cpu = Path("/proc/cpuinfo").read_text().split("\n\n")[0]
     if subprocess.check_output(["git", "status", "--porcelain"]):
         raise ValueError("use a clean checkout to capture a baseline")
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True)
     return {
-        "revision": subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True
-        ).strip(),
+        "revision": revision.strip(),
         "cpu": cpu.partition("model name")[2].split("\n")[0].strip(": \t"),
         **SETTINGS,
         "gpu": gpu.name,
         "gpu_uuid": str(gpu.uuid),
         "driver": Path("/proc/driver/nvidia/version").read_text(),
-        "versions": {p: version(p) for p in ("isaacsim", "isaaclab", "torch")},
-        "settings": hashes(Path(), "simscale/configs", "simscale/robot",
-                           "scripts/replay_data.py", "uv.lock"),
+        "versions": {p: version(p) for p in PACKAGES},
+        "settings": hashes(Path(), *SOURCES),
     }
 
 
-def replay(
-    case: Path, task: str, device: str, demo: Path, dest: Path
-) -> None:
+def replay(case: Path, task: str, device: str, demo: Path, dest: Path) -> None:
     dest.mkdir(parents=True)
+    script = Path(__file__).resolve().with_name("replay_data.py")
     command = [
-        sys.executable, "scripts/replay_data.py", "--task", task,
-        "--dataset_file", str(demo),
-        "--assets_root_path", str(case / "assets" / task),
-        "--episode_ids", "0", "--replay_mode", "action",
+        sys.executable, script, "--task", task, "--dataset_file", demo,
+        "--assets_root_path", case / "assets" / task,
+        "--episode_ids", str(SETTINGS["episode"]), "--replay_mode", "action",
+        "--batch_size", str(SETTINGS["num_envs"]), "--device", device,
         "--diagnostics_only", "--diagnostics_dir", str(dest),
-        "--enable_gripper_clamp", "--headless", "--seed", "0",
-        "--device", device,
+        "--headless", "--seed", str(SETTINGS["seed"]),
     ]
-    log = dest / "replay.log"
-    with log.open("x") as stream:
-        result = subprocess.run(
-            command, stdout=stream, stderr=subprocess.STDOUT, check=False
-        )
-    if result.returncode:
-        raise ValueError(f"replay exited {result.returncode}, see {log}")
+    if SETTINGS["gripper_clamp"]:
+        command.append("--enable_gripper_clamp")
+    with (dest / "replay.log").open("x") as log:
+        subprocess.run(command, cwd=dest, stdout=log, stderr=subprocess.STDOUT,
+                       check=True)
 
 
 def trace(folder: Path, task: str, steps: int) -> Trace:
-    log = (folder / "replay.log").read_text()
     roles = TASKS[task]
     layout: dict[str, tuple[str, ...]] = dict.fromkeys(ARMS, JOINTS)
     if "cabinet" in roles:
@@ -116,9 +117,31 @@ def trace(folder: Path, task: str, steps: int) -> Trace:
             rows.append([*values, row["success"]])
     if len(rows) != steps:
         raise ValueError(f"{folder}: expected {steps} frames, got {len(rows)}")
-    if "[INFO] Episode 0 final task success: [True]" not in log.splitlines():
-        rows[-1][-1] = 0
     return np.asarray(rows, dtype=np.float64)
+
+
+def check_end(folder: Path) -> None:
+    log = (folder / "replay.log").read_text()
+    if "[INFO] Episode 0 final task success: [True]" not in log.splitlines():
+        raise ValueError(f"{folder}: success unconfirmed at episode end")
+
+
+def _mapping(value: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(value, dict)
+
+
+def difference(a: object, b: object) -> str:
+    if _mapping(a) and _mapping(b):
+        for k in sorted(a.keys() | b.keys()):
+            if k not in a or k not in b or a[k] != b[k]:
+                return f"{k}: {difference(a.get(k), b.get(k))}"
+    return f"{a!r} != {b!r}"
+
+
+def _external(name: str, item: object) -> str | None:
+    if isinstance(item, h5.ExternalLink) or getattr(item, "is_virtual", False):
+        return name
+    return name if getattr(item, "external", None) else None
 
 
 def check(case: Path, output: Path, capture: bool) -> None:
@@ -128,12 +151,28 @@ def check(case: Path, output: Path, capture: bool) -> None:
     if capture:
         setup.write_text(json.dumps(provenance(), indent=2))
     saved = json.loads(setup.read_text())
-    if any(saved.get(k) != v for k, v in SETTINGS.items()):
-        raise ValueError(f"expected {SETTINGS} in {setup}")
-    if not all(saved.get(k) for k in PROVENANCE) or not re.fullmatch(
-        r"[0-9a-f]{40}", saved["revision"]
-    ):
-        raise ValueError(f"incomplete baseline setup: {setup}")
+    if not _mapping(saved):
+        raise ValueError(f"expected object in {setup}")
+    versions, settings = saved.get("versions"), saved.get("settings")
+    for k, expected in SETTINGS.items():
+        if type(saved.get(k)) is not type(expected) or saved[k] != expected:
+            raise ValueError(f"{setup}: invalid {k}: {saved.get(k)}")
+    rev = saved.get("revision")
+    if not isinstance(rev, str) or not re.fullmatch("[a-f0-9]{40}", rev):
+        raise ValueError(f"{setup}: invalid revision {rev}")
+    if not _mapping(versions) or not _mapping(settings):
+        raise ValueError(f"{setup}: expected versions and settings")
+    for source, keys in ((saved, PROVENANCE), (versions, PACKAGES)):
+        for k in keys:
+            if not isinstance(v := source.get(k), str) or not v.strip():
+                raise ValueError(f"{setup}: invalid {k}: {v}")
+    for src in SOURCES:
+        if not any(k.startswith(src) if src.endswith("/") else k == src
+                   for k in settings):
+            raise ValueError(f"{setup}: missing {src}")
+    for k, v in settings.items():
+        if not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v):
+            raise ValueError(f"{setup}: invalid hash for {k}: {v}")
     failures: list[str] = []
     for task in TASKS:
         for device in ("cpu", "cuda:0"):
@@ -142,45 +181,68 @@ def check(case: Path, output: Path, capture: bool) -> None:
             try:
                 if not (case / "assets" / task).is_dir():
                     raise ValueError(f"missing assets for {task}")
-                with import_module("h5py").File(demo, "r") as recording:
-                    episode = recording["data/demo_0"]
+                with h5.File(demo, "r") as recording:
+                    link = recording.visititems_links(_external)
+                    if ref := link or recording.visititems(_external):
+                        raise ValueError(f"external HDF5 reference: {ref}")
+                    data = recording["data"]
+                    if not isinstance(data, h5.Group):
+                        raise ValueError("/data must be a group")
+                    if "cabinet" in TASKS[task]:
+                        paths = json.loads(data.attrs["ASSETS_INSTANCE_PATHS"])
+                        cabinet = PureWindowsPath(paths["cabinet"])
+                        if cabinet.parts[-2:] != ("Cabinet", CABINET):
+                            raise ValueError(f"expected cabinet {CABINET}")
+                    first = next(iter(data), None)
+                    if first != "demo_0":
+                        raise ValueError(f"episode 0 must be demo_0: {first}")
+                    episode = data[first]
                     attrs = episode.attrs
                     mode = attrs.get("device")
-                    if "_in_progress" in attrs or mode != device:
+                    finished = "_in_progress" not in attrs
+                    if not finished or type(mode) is not str or mode != device:
                         raise ValueError(f"need finished {device}, got {mode}")
-                    if attrs.get("success") != 1:
+                    if attrs.get("success") is not np.True_:
                         raise ValueError(f"need successful episode 0: {demo}")
-                    steps, width = episode["actions"].shape
-                if not steps or width != 14:
-                    raise ValueError(f"need YAM actions, got {steps}x{width}")
+                    shape = getattr(episode["actions"], "shape", None)
+                if not shape or not shape[0] or shape[1:] != (14,):
+                    raise ValueError(f"need YAM actions, got {shape}")
+                paths = [folder / str(i) for i in range(1, 6)]
                 if capture:
-                    for i in range(1, 6):
-                        replay(case, task, device, demo, folder / str(i))
-                runs = [
-                    trace(folder / str(i), task, steps) for i in range(1, 6)
-                ]
+                    for dest in paths:
+                        replay(case, task, device, demo, dest)
+                runs = [trace(dest, task, shape[0]) for dest in paths]
                 limits = freeze(runs)
+                for dest in paths:
+                    check_end(dest)
                 path = folder / "tolerances.npy"
                 if capture:
                     np.save(path, limits)
                     replay(case, task, device, demo, folder / "6")
                 elif not np.array_equal(limits, np.load(path)):
                     raise ValueError(f"{path}: tolerances differ")
-                control = trace(folder / "6", task, steps)
+                control = trace(folder / "6", task, shape[0])
                 check_control(runs[0], control, limits)
-            except (OSError, ValueError, KeyError, TypeError) as error:
+                check_end(folder / "6")
+            except EOFError as error:
+                failures.append(f"{task} {device}: tolerances: {error}")
+            except CAPTURE_ERRORS as error:
                 failures.append(f"{task} {device}: {error}")
-    if capture and (
-        inputs != hashes(case, "fixtures", "assets") or saved != provenance()
-    ):
-        failures.append("inputs or setup changed during replay")
+    if capture:
+        try:
+            current = hashes(case, "fixtures", "assets")
+            for old, new in ((inputs, current), (saved, provenance())):
+                if old != new:
+                    failures.append(f"changed: {difference(old, new)}")
+        except CAPTURE_ERRORS as error:
+            failures.append(f"after replay: {error}")
     evidence = hashes(baseline, "setup.json", *TASKS)
     manifest = baseline / "manifest.json"
     record = {"inputs": inputs, "results": evidence, "failures": failures}
     if capture:
         manifest.write_text(json.dumps(record, indent=2))
-    elif json.loads(manifest.read_bytes()) != record:
-        failures.append(f"hashes differ or capture failed: {manifest}")
+    elif (stored := json.loads(manifest.read_bytes())) != record:
+        failures.append(f"{manifest}: {difference(stored, record)}")
     if failures:
         raise ValueError("\n".join(failures))
 
@@ -205,8 +267,7 @@ def main() -> None:
         sys.stdout.write(f"{output}\n")
         check(case, output, args.capture)
         (output / "passed.txt").write_text("YAM action replay baseline\n")
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError,
-            subprocess.CalledProcessError) as error:
+    except CAPTURE_ERRORS as error:
         if output.is_dir():
             (output / "inconclusive.txt").write_text(f"{error}\n")
         sys.exit(f"inconclusive: {error}")

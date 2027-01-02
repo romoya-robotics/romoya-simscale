@@ -384,8 +384,9 @@ uv run scripts/replay_data.py --task PutPotOnCooktop-v0 --dataset_file "$DEMO" \
 Use a clean baseline checkout and a case directory outside it. For each [task ID](#task-asset-roles), put the instance folders under `$CASE/assets/<task-id>/<category>/`.
 Use the two-drawer cabinet `two_drawer_cabinet_000000` for charger.
 Put one successful recording per mode in `$CASE/fixtures/<task-id>/` as `cpu.hdf5` and `cuda:0.hdf5`.
-On each test copy, set the `/data/demo_0` attributes `device` and `success` from the recording log.
-Require the matching device and a true success flag. Keep the original unchanged.
+Keep each recording self-contained. External HDF5 links, external storage and virtual datasets can leave inputs outside the recorded hashes.
+Make sure `demo_0` is the first episode in HDF5 group order. On each test copy, set the `/data/demo_0` attributes `device` and `success` from the recording log.
+Use `cpu` or `cuda:0` for `device` and a true boolean for `success`. Keep the original unchanged.
 
 ```bash
 uv run --locked scripts/check_openarm.py yam "$CASE" --capture
@@ -396,7 +397,7 @@ It saves five traces, freezes [R14 tolerances](docs/designs/openarm/prd.md#actio
 Diagnostics include each articulation's joint positions and each object's XYZ and XYZW pose after every action.
 
 Keep every run under `$CASE/output/`. After a pass, copy the printed directory to a new `$CASE/baseline/`.
-Run `uv run --locked scripts/check_openarm.py yam "$CASE"` to verify hashes and repeat the comparisons offline.
+Use the same hardware and software as capture. Run `uv run --locked scripts/check_openarm.py yam "$CASE"` to verify hashes and repeat the comparisons offline.
 An inconclusive result exits nonzero and blocks release. This check covers baseline action replay only.
 
 ### 4.3 Annotate Demos for Data Generation

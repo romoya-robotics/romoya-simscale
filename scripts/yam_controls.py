@@ -7,19 +7,15 @@ from numpy.typing import NDArray
 
 type Trace = NDArray[np.float64]
 
+ARM = [(f"joint {i} rad", 0.01) for i in range(1, 7)] + [
+    ("finger 1 m", 0.001), ("finger 2 m", 0.001)
+]
 MEASUREMENTS = [
-    (f"{side} joint {i + 1} rad", 0.01)
-    if i < 6
-    else (f"{side} finger {i - 5} m", 0.001)
-    for side in ("left", "right")
-    for i in range(8)
+    (f"{side} {key}", cap) for side in ("left", "right") for key, cap in ARM
 ] + [
-    ("object 1 position m", 0.002),
-    ("object 1 rotation rad", 0.01),
-    ("object 2 position m", 0.002),
-    ("object 2 rotation rad", 0.01),
-    ("drawer 1 m", 0.002),
-    ("drawer 2 m", 0.002),
+    ("object 1 position m", 0.002), ("object 1 rotation rad", 0.01),
+    ("object 2 position m", 0.002), ("object 2 rotation rad", 0.01),
+    ("drawer 1 m", 0.002), ("drawer 2 m", 0.002),
 ]
 
 
@@ -40,9 +36,8 @@ def _errors(a: Trace, b: Trace) -> Trace:
     delta = np.abs(a - b)
     fields = [delta[:, :16]]
     for start in (16, 23):
-        xyz = slice(start, start + 3)
         quat = slice(start + 3, start + 7)
-        fields.append(np.linalg.norm(delta[:, xyz], axis=1))
+        fields.append(np.linalg.norm(delta[:, start : start + 3], axis=1))
         fields.append(_rotation_rad(a[:, quat], b[:, quat]))
     success = a[:, -1]
     mismatch = (success != b[:, -1]) | ~np.isin(success, [0, 1])
@@ -56,11 +51,8 @@ def _check(errors: Trace, limits: Trace) -> None:
     failures = np.argwhere(~(errors <= limits))
     if failures.size:
         step, index = map(int, failures[0])
-        field = (
-            "success"
-            if index == errors.shape[1] - 1
-            else MEASUREMENTS[index][0]
-        )
+        last = errors.shape[1] - 1
+        field = "success" if index == last else MEASUREMENTS[index][0]
         raise ValueError(
             f"inconclusive at step {step}: {field} difference "
             f"{errors[step, index]}, limit {limits[step, index]}"
