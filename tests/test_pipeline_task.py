@@ -1,0 +1,66 @@
+from pathlib import Path
+
+import pytest
+
+from simscale.configs.pipeline_task import load_task
+from simscale.envs.conditions import TaskProgress
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    scene = tmp_path / "scene.usd"
+    scene.touch()
+    path = tmp_path / "task.yaml"
+    data = Path("tests/pipeline_task.yaml").read_text()
+    path.write_text(data.replace("SCENE", str(scene)))
+    return path
+
+def test_independent_stages_and_resets(path: Path) -> None:
+    task = load_task(path)
+    assert task.start_poses[0].orientation_xyzw == (1, 0, 0, 0)
+    progress = TaskProgress(task)
+    high, low = {"cup.z_m": 2.0, "box.x_m": 0.0}, {"cup.z_m": 1.0}
+    for slot in (0, 1):
+        assert progress.step(slot, 0, high) == (False, (False, None, None))
+        assert progress.step(slot, 0, {}) == (False, (False, None, None))
+        assert progress.step(slot, 1, high) == (False, (True, None, None))
+    progress.reset(0)
+    assert progress.step(1, 2, high)[0]
+    assert progress.step(1, 3, low) == (True, (False, None, None))
+    for step, state in enumerate((high, low, high, high, high)):
+        assert progress.step(0, step, state)[0] == (step == 4)
+    progress.reset(0)
+    assert not progress.step(0, 0, high)[0]
+
+@pytest.mark.parametrize("operator, completion", [("sequence", 3), ("all", 1)])
+def test_active_steps(path: Path, operator: str, completion: int) -> None:
+    path.write_text(path.read_text().replace("sequence", operator))
+    progress = TaskProgress(load_task(path))
+    poses = {"cup.z_m": 2.0, "box.x_m": 1.0}
+    assert not progress.step(0, 0, poses)[0]
+    poses["box.x_m"] = 0
+    with pytest.raises(ValueError):
+        progress.step(0, 2, poses)
+    for step in range(1, completion + 1):
+        assert progress.step(0, step, poses)[0] == (step == completion)
+
+@pytest.mark.parametrize(("old", "new"), [
+    *[("2]", f"{n}]") for n in ("true", "2.0", "0", "-1")],
+    ("cup.z_m", "other.z_m"), ("cup.z_m", "cup.speed"),
+    ("[1, 0, 0]", "[-1, 0, 0]"), ("min_yaw_rad: 0", "min_yaw_rad: .nan"),
+    ("[cup, box]", "[cup, cup]"), (", end_signal: *hold", ""),
+    ("name: lift", "name: lift\nname: drop"),
+    ("right", "left"), ("operator: gt", "operator: other")])
+def test_invalid_task(path: Path, old: str, new: str) -> None:
+    path.write_text(path.read_text().replace(old, new))
+    with pytest.raises(ValueError):
+        load_task(path)
+
+def test_success_and_subtask_holds_are_independent(path: Path) -> None:
+    path.write_text(path.read_text().replace(
+        "    - {operator: lt, operands: [box.x_m, 1]}\n", ""))
+    progress = TaskProgress(load_task(path))
+    state = {"cup.z_m": 2}
+    assert progress.step(0, 0, state) == (False, (False, None, None))
+    assert not progress.step(0, 1, state)[0]
+    assert progress.step(0, 2, state)[0]

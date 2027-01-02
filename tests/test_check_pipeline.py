@@ -168,3 +168,11 @@ def test_preview_with_special_characters_in_paths(
     path.write_text(json.dumps([case("quoted", 42, str(root))]))
     result = run_check(path)
     assert result.returncode == 0, result.stderr
+
+
+def test_task_requires_an_absolute_task_path(tmp_path: Path) -> None:
+    path = tmp_path / "case.json"
+    path.write_text(json.dumps([case("cup", 42, str(tmp_path))]))
+    result = run_check(path, "task")
+    assert result.returncode == 2
+    assert "recording.task" in result.stderr

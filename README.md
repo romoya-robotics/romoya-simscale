@@ -295,7 +295,7 @@ uv run --locked scripts/pipeline.py start prepare reset /absolute/path/to/job.js
 ```
 
 Use the [recording and job JSON fields](docs/designs/pipeline-integration/design.md#data-types) and absolute paths.
-The task YAML must name the exported USD file in `scene_path`.
+Supply a [pipeline task](#define-a-pipeline-task).
 Choose a new output directory for each recording or job.
 
 For jobs only, set `simscale_commit` to the full output of `git rev-parse HEAD`.
@@ -313,6 +313,48 @@ With no time left, the command only verifies saved hashes.
 
 The command exits nonzero with the cause and log path, including when validation passes and execution is unavailable.
 It does not reserve a GPU, start Isaac Sim, or mark a request as started.
+
+#### Define a pipeline task
+
+Set `task` in the recording or job settings to the absolute path of a YAML file.
+
+```yaml
+name: Lift
+scene_path: /absolute/path/to/scene.usd
+objects: [cup, box]
+instruction: Lift the cup and hold it above 1 m for two steps.
+start_poses:
+  - object_name: cup
+    min_position_m: [0, 0, 0.8]
+    max_position_m: [0.1, 0, 0.8]
+    min_yaw_rad: 0
+    max_yaw_rad: 0.2
+success:
+  operator: held
+  operands: [{operator: gt, operands: [cup.z_m, 1]}, 2]
+subtasks:
+  - {arm: left, object_name: cup}
+  - {arm: right, object_name: box}
+```
+
+Export a Z-up scene in meters. Each object must be a direct, transformable child of the default prim.
+Use unique names with letters, digits, and underscores. Start each name with a letter or underscore.
+List each starting object once. The seed selects a position in the scene frame and a yaw offset about Z.
+Yaw applies to the exported orientation or an optional unit `orientation_wxyz` in the range.
+Use `start_poses: []` to keep every pose. The loader leaves the USD file unchanged.
+
+Give both `left` and `right` at least one subtask. List each arm's subtasks in order. Only the last subtask on each arm can omit `end_signal`.
+Use the same condition format for `success` and each `end_signal`.
+Signals are independent. Annotation uses their order to track the current subtask on each arm.
+
+- `gt` and `lt` compare an object's `x_m`, `y_m`, or `z_m` to a number of meters.
+- `all` requires every child condition on the same step.
+- `held` requires a condition for a positive integer number of consecutive steps.
+- `sequence` starts each stage on the step the previous stage succeeds. A new hold counts that step. Completion lasts until that environment resets.
+
+To check the initial poses and print success and signals in YAML order, add `recording.task` to each [preview case](#check-the-evaluation-preview).
+Run `uv run --locked scripts/check_pipeline.py task /absolute/path/to/cases.json` on an NVIDIA GPU.
+This check starts Isaac Sim headlessly in hybrid mode. It does not step physics.
 
 ### 4.1 Teleoperation in Simulation
 
@@ -643,7 +685,7 @@ Give the evaluator a Python function that loads your policy. The evaluator suppl
 #### Check the evaluation preview
 
 Run this from the repository root with `UV_PROJECT_ENVIRONMENT` set to an absolute path outside the checkout.
-The [pipeline runner](docs/designs/pipeline-integration/design.md#verification) currently supports only `standalone`.
+Use the [pipeline runner](docs/designs/pipeline-integration/design.md#verification) with `standalone` for this preview.
 It checks each pot and cooktop path for the three bundled pairs on both `--devices cpu` and `--devices 0`.
 It does not start Isaac Sim or run the policy.
 
