@@ -12,19 +12,20 @@ Pass a request below and the absolute recording or job JSON path. Reject mismatc
 | --- | --- |
 | `record` | Start CloudXR and the selected view. Isolate attempts so **Scale** returns only the current save. |
 | `start prepare reset` | Require HDF5 demonstrations. On the first GPU, return all body poses for ten distinct seeds before randomization. |
-| `start prepare annotate` | After the caller verifies [R12](prd.md#generation), annotate with the job's asset root. Stop if no demonstration passes R13. |
+| `start prepare annotate` | After the caller verifies [R12](prd.md#generation), reserve the first GPU. Render HDF5-only demonstrations, apply R9 to all demonstrations, then annotate valid ones. Stop if none pass R13. |
 | `start trials 10` | Only for N > 10. Release GPUs and pause timing for caller verification, estimates, and explicit approval. |
 | `start production N` | The caller requests production after annotation and any required approval. Publish N selected episodes in both formats. |
 
-For stopped jobs, replace only `start` with `resume`, as in `resume production 20`.
-On the first reset, validate inputs, reserve the first GPU, then persist the job and SHA-256 hashes by path for the task, scene, demonstrations, and resolved assets.
-On later requests, reject changes to the job or input contents before writing. Resume only the original phase and operation or target. Keep standalone commands unchanged.
+For `start`, reserve the required GPUs, then atomically record the phase and operation or target in `job_path/journal.json` before dispatch.
+The first reset includes the job and SHA-256 hashes by path for the task, scene, demonstrations, and resolved assets in that write.
+On later requests, reject changed jobs or inputs before writing. Keep standalone commands unchanged.
+After a failure, retry with `start` if the journal lacks that request. For a stopped request in the journal, replace only `start` with `resume`, as in `resume production 20`.
 
 ### Selection
 
 Modules below are relative to `simscale/` unless under `scripts/`.
 `pipeline/episodes.py` applies [R9](prd.md#episodes) before choices or selection.
-Reuse LeRobot frames. For HDF5 alone, restore each scene, randomization, and pre-action state across files in one launch without physics steps.
+Reuse supplied LeRobot frames. Render HDF5-only inputs in one launch across files. Restore each scene, randomization, and pre-action state without physics steps.
 
 Identify generated episodes by job, phase, assignment, and environment slot. Reject repeated IDs.
 `pipeline/selection.py` excludes demonstration hashes and, in production, selected trial hashes.
@@ -86,9 +87,9 @@ Store job records in `job_path` and phase directories under `output_path`. Publi
 | Job JSON | `job_id`, `job_path`, `output_path`, `asset_root`, `caller_commit`, `simscale_commit`, `settings` object. |
 | Settings | `task` path, `robot`, `demonstrations` list of objects with `hdf5` and optional `lerobot` paths, positive `target`, `compute_mode`, ordered `gpus` list of `[host, index]` pairs, required `generators_per_gpu` (caller supplies 1 by default), `envs_per_generator`, `seed`, numeric `time_limit_h`. Optional `randomization` maps R15 parameters to objects with either `min` and `max` or a `values` list in capability units. |
 | Recording result | `output_path/result.json` contains `choice` and `saved_paths`. **Scale** lists only its save. |
-| Preparation | `prepare/reset.json` lists `seed`, `body_path`, `position_m`, and `quaternion_xyzw` per body and reset. Use the job's `asset_root` and verify resolved assets against the job snapshot. Require `prepare/annotated.hdf5` with only R13 successes before generation. Verify its saved hash on reuse. |
+| Preparation | `prepare/reset.json` lists `seed`, `body_path`, `position_m`, and `quaternion_xyzw` per body and reset. Use the job's `asset_root` and verify resolved assets against the job snapshot. Store rendered LeRobot datasets in `prepare/lerobot/<index>/` by zero-based demonstration index. Require `prepare/annotated.hdf5` with only R13 successes before generation. Reuse renders and annotations only after verifying their journaled hashes. |
 | Episode | R7 frames and R10 reports. Measure pad gaps from both fingers in meters. Include the last interval in `duration_s`. Hash applied actions as little-endian float32 rows by step in robot action order. |
-| Job journal | Original job, input and annotation hashes, numeric `remaining_s`, `next_seed`, `phase`, `operation` or `phase_target`, and `assignments` list. |
+| Job journal | Original job, SHA-256 hashes by path for inputs, completed renders, and annotations, numeric `remaining_s`, `next_seed`, `phase`, `operation` or `phase_target`, and `assignments` list. |
 | Assignment | Unique `assignment_id`, `host`, `gpu_index`, `generator_index`, `seed`, `share` (attempt count up to `envs_per_generator`). Advance `next_seed` by `envs_per_generator` per assignment across phases and resumes. Require `0 <= seed <= 2**31 - share`. |
 | Phase files | Per-attempt `start.json` stores assignment ID, slot, host, GPU index and UUID. `run.json` includes these starts, R19 metadata and R20 failures. Trials and production store selected IDs and hashes in `selection.json`. `accepted.json` contains that selection and full report. |
 
@@ -104,21 +105,21 @@ Store job records in `job_path` and phase directories under `output_path`. Publi
 ## Work items
 
 Build on OpenArm, [Quest](../quest-teleoperation/prd.md), and capability support.
-Submit [one PR per item](../../agents/workflow.md) with tests. Update affected docs and capabilities.
+Submit [one PR per item](../../agents/workflow.md) with focused tests. Update affected docs and capabilities. Run the full applicable suites at W17 through W19.
 W1 privately lists numbered PRs for R27 gaps, dependencies, and evidence. Each layout check requires all applicable fixes first.
 
 | Item | Change | Requirements | Depends on |
 | --- | --- | --- | --- |
 | W1 | Map reference files privately. Add the public runner `scripts/check_pipeline.py`. | R24, R27 | None |
-| W2 | Extend capabilities for layouts and sharing. Validate requests before startup. | R1, R2, R11 | W1 |
+| W2 | Validate requests and GPU layouts in `scripts/pipeline.py`. Add job locking, snapshots, and the journal. | R1, R2, R11 | W1 |
 | W3 | Load YAML scenes in `envs/tasks` and evaluate conditions in `envs/task_terms.py`. | R3, R4 | W2 |
 | W4 | Capture synchronized frames and hash actions. | R7, R10 | W3 |
 | W5 | Batch state replay and validate episodes. | R8, R9 | W4 |
 | W6 | Connect controllers in `teleoperation` and handle choices in `pipeline/record.py`. | R5, R6 | W5 |
-| W7 | Use `pipeline/prepare.py` for resets and per-arm Mimic annotation. | R12, R13 | W6 |
-| W8 | Sample jointly in `domain_randomization` and enforce limits. | R15 | W7 |
-| W9 | Declare SciPy directly. Select episodes and compute demand. | R16, R17 | W8 |
-| W10 | Set up GPU reservations, launcher, and worker cleanup. | R18, R20 | W9 |
+| W7 | Set up GPU reservations, sharing checks, launcher, and worker cleanup. | R2, R18, R20 | W6 |
+| W8 | Integrate resets, rendering, and per-arm Mimic annotation in `pipeline/prepare.py`. Journal output hashes. | R8, R12, R13 | W7 |
+| W9 | Sample jointly in `domain_randomization` and enforce limits. | R15 | W8 |
+| W10 | Declare SciPy directly. Select episodes and compute demand. | R16, R17 | W9 |
 | W11 | Journal assignments. Schedule Mimic batches in `pipeline/worker.py` on one GPU. | R17, R19 | W10 |
 | W12 | Enforce time budgets and monitor heartbeats. | R18, R20 | W11 |
 | W13 | Publish paired outputs and recover stopped jobs. | R16, R21 | W12 |
@@ -141,11 +142,11 @@ Check each ID's full [criteria](prd.md#requirements). Test pure logic offline wi
 | R1, R2 | `startup` | `start` and `resume` reject missing inputs and mismatches together before launch. Failures exit nonzero with cause and log path. |
 | R3, R4 | `task` | Only start poses change. Holds require consecutive steps. Resets stay local. |
 | R5, R6 | `record` | OpenArm responds at 40 Hz in hybrid mode. Invalid attempts allow only Redo or Cancel. Earlier saves survive. |
-| R7-R10 | `episodes` | Untrimmed frames match actions and times. Reject shifted or corrupt data. Exclude quarantine. |
+| R7-R10 | `episodes` | Interrupt `prepare annotate` during rendering. On resume, render only unfinished inputs. Reuse supplied frames. Untrimmed frames match actions and times. Reject shifted or corrupt data. Exclude quarantine. |
 | R11-R13 | `prepare` | Reject fixed enabled parameters for N > 1 before reset. Reject phase mismatches, unknown or negative separation, and missing transitions. Accept zero separation. |
 | R14-R16 | `generate` | Require ten verified trials and approval only for N > 10. Both formats contain N distinct successes with required variation. |
-| R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Simulate a busy GPU after 12 seconds of recovery. Charge only elapsed time. Preserve outputs, assignments, and seeds. The caller sends 1 generator per GPU by default. Sharing requires matching capability and host evidence. |
+| R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Simulate a busy GPU after 12 seconds of recovery. Charge only elapsed time. Preserve outputs, assignments, and seeds. Retry `start` after initial contention. The caller sends 1 generator per GPU by default. Sharing requires matching capability and host evidence. |
 | R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at attempt start. Stall publication with zero demand. Stop at prepaid expiry. Charge all active time and lose at most ten unused seconds per crash. With zero budget, repair accepted and failed reports without GPU work. Test the five-minute silence limit separately. |
 | R22, R23 | `scale` | Resume both tasks with both inputs. In both repeats, 16 environments beat one in valid hours per hour and two identical busy hosts beat one in elapsed time. |
-| R24-R26 | `standalone` | Preserve supported workflows. Count failures and timeouts. Quest replay matches bitwise. Handle error stays within 1 mm. Reject stale or incomplete reports. |
+| R24-R26 | `standalone` | Preserve supported workflows. Count failures and timeouts. Replay the pot task's Quest actions bit for bit. Handle error stays within 1 mm. Reject stale or incomplete reports. |
 | R27, R28 | `release` | Recheck applicable R1-R26 and reference workflows on each layout reached before advancing or releasing. Require environment gain in stage one and host gain in stage three. Release requires full coverage without private dependencies. |
