@@ -1,4 +1,4 @@
-"""Check standalone evaluation previews without starting Isaac Sim."""
+"""Check pipeline task scenes or standalone evaluation previews."""
 
 import argparse
 import json
@@ -6,11 +6,19 @@ import re
 import shlex
 import subprocess
 import sys
+import traceback
 from dataclasses import dataclass
+from importlib import import_module
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Never
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from simscale.configs.pipeline_task import TaskSpec, load_task
+from simscale.envs.conditions import TaskProgress
 
 type Json = list[object] | dict[str, object] | str | int | float | None
 
@@ -20,6 +28,7 @@ class Case:
     name: str
     seed: int
     asset_root: str
+    task: TaskSpec | None
 
     def __post_init__(self) -> None:
         if not self.name.strip() or not self.name.isprintable():
@@ -47,14 +56,21 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def parse_case(entry: object) -> Case:
+def parse_case(entry: object, suite: str) -> Case:
+    task = None
+    if suite == "task":
+        match entry:
+            case {"recording": {"task": str() as f}} if Path(f).is_absolute():
+                task = load_task(Path(f))
+            case _:
+                raise ValueError(f"need absolute recording.task in {entry!r}")
     match entry:
         case {
             "name": str() as name,
             "recording": {"seed": int() as seed},
             "job": {"asset_root": str() as root},
         }:
-            return Case(name, seed, root)
+            return Case(name, seed, root, task)
         case _:
             raise ValueError(
                 "expected string name, integer recording.seed and string "
@@ -62,7 +78,7 @@ def parse_case(entry: object) -> Case:
             )
 
 
-def read_cases(path: Path) -> list[Case]:
+def read_cases(path: Path, suite: str) -> list[Case]:
     if not path.is_absolute():
         raise ValueError("expected an absolute case file path")
     data: Json = json.loads(
@@ -75,7 +91,7 @@ def read_cases(path: Path) -> list[Case]:
     cases: dict[str, Case] = {}
     for index, entry in enumerate(data, 1):
         try:
-            case = parse_case(entry)
+            case = parse_case(entry, suite)
         except ValueError as error:
             raise ValueError(f"case {index}: {error}") from error
         if case.name in cases:
@@ -133,15 +149,66 @@ def check_preview(case: Case, device: str) -> None:
         raise ValueError(f"unexpected preview output: {extra!r}")
 
 
+def check_tasks(cases: list[Case]) -> None:
+    launch = import_module("simscale.envs.launcher")
+    parser = argparse.ArgumentParser()
+    launch.add_simulation_args(parser)
+    app = launch.launch_app(parser.parse_args(["--headless", "--device=cpu"]))
+    label = "task setup"
+    try:
+        scene = import_module("simscale.envs.tasks.pipeline_scene")
+        evaluate = import_module("simscale.envs.task_terms").evaluate_task
+        gf, usd, geo = map(import_module, ("pxr.Gf", "pxr.Usd", "pxr.UsdGeom"))
+        for case in cases:
+            label, task = case.name, case.task
+            assert task is not None
+            source = usd.Stage.Open(str(task.scene_path))
+            stage = scene.load_scene(task, case.seed)
+            root, before = stage.GetDefaultPrim(), source.GetDefaultPrim()
+            time = stage.GetStartTimeCode()
+            world = geo.XformCache(time).GetLocalToWorldTransform
+            edits = stage.GetSessionLayer().GetPrimAtPath(root.GetPath())
+            changed = set(edits.nameChildren.keys()) if edits else set[str]()
+            starts = {p.object_name: p for p in task.start_poses}
+            if source.GetRootLayer().dirty:
+                raise ValueError(f"modified source: {task.scene_path}")
+            if changed != starts.keys():
+                raise ValueError(f"edits {changed} != {set(starts)}")
+            positions_m: dict[str, tuple[float, ...]] = {}
+            for name in task.objects:
+                pose = world(root.GetChild(name))
+                xyz_m = positions_m[name] = tuple(pose.ExtractTranslation())
+                if p := starts.get(name):
+                    axes = zip(p.min_position_m, p.max_position_m, xyz_m,
+                               strict=True)
+                    if any(not a - 1e-9 <= v <= b + 1e-9 for a, b, v in axes):
+                        raise ValueError(f"out of range: {name} {xyz_m} m")
+                elif not gf.IsClose(pose, world(before.GetChild(name)), 1e-9):
+                    raise ValueError(f"unexpected pose change: {name}")
+            success, signals = evaluate(TaskProgress(task), 0, 0, positions_m)
+            sys.stdout.write(f"{case.name}: {success=} {signals=}\n")
+        sys.stdout.flush()
+    except BaseException:
+        sys.stderr.write(f"{label} failed\n")
+        traceback.print_exc()
+        sys.stderr.flush()
+        app.close(exit_code=1)
+        raise
+    app.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=["standalone"])
+    parser.add_argument("suite", choices=["standalone", "task"])
     parser.add_argument("case", type=Path, help="absolute JSON case file path")
     args = parser.parse_args()
     try:
-        cases = read_cases(args.case)
+        cases = read_cases(args.case, args.suite)
     except (OSError, ValueError, RecursionError) as error:
         parser.error(f"{args.case}: {error}")
+    if args.suite == "task":
+        check_tasks(cases)
+        return
     for case in cases:
         for device in ("cpu", "0"):
             try:

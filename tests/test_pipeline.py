@@ -8,6 +8,7 @@ from importlib import import_module
 from pathlib import Path
 
 import pytest
+import yaml
 
 RESET = "start prepare reset"
 FILES = ("assets/cups/red/red.usd", "scene.usd", "frames/video.mp4")
@@ -27,7 +28,9 @@ def job(tmp_path: Path) -> Path:
     for name in FILES:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(name.encode())
-    (tmp_path / "task.yaml").write_text(f"scene_path: {tmp_path}/scene.usd\n")
+    task = Path("tests/pipeline_task.yaml").read_text()
+    scene = yaml.safe_dump(f"{tmp_path}/scene.usd", default_style='"').strip()
+    (tmp_path / "task.yaml").write_text(task.replace("SCENE", scene))
     demo, frames = f"{tmp_path}/demo.hdf5", f"{tmp_path}/frames"
     with import_module("h5py").File(demo, "w") as file:
         attrs = file.create_group("data").attrs
@@ -145,3 +148,9 @@ def test_lock_and_output_ownership(job: Path, tmp_path: Path) -> None:
     assert "owner_id" in run(job)
     out.rename(tmp_path / "moved")
     assert "unavailable" not in run(job) and not out.exists()
+
+def test_invalid_task_stops_before_journaling(job: Path) -> None:
+    task = job.parent / "task.yaml"
+    task.write_text(task.read_text().replace("cup.z_m", "unknown.z_m"))
+    assert "unknown" in run(job)
+    assert not (job.parent / "job").exists()

@@ -1,5 +1,7 @@
 """Reusable Isaac Lab manager terms for manipulation tasks."""
 
+from collections.abc import Mapping, Sequence
+
 from isaaclab.envs import mdp
 from isaaclab.managers import (
     EventTermCfg,
@@ -10,10 +12,23 @@ from isaaclab.managers import (
 from isaaclab.utils import configclass
 
 from simscale.configs import pose_range_for
+from simscale.envs.conditions import Result, TaskProgress
 from simscale.utils.task_logic import (
     check_obj_below_table,
     compute_sparse_success_reward,
 )
+
+
+def evaluate_task(
+    progress: TaskProgress, env_id: int, step_id: int,
+    positions_m: Mapping[str, Sequence[float]],
+) -> Result:
+    """Evaluate success and signals from environment-frame positions."""
+    return progress.step(env_id, step_id, {
+        f"{name}.{axis}_m": value
+        for name in progress.task.objects
+        for axis, value in zip("xyz", positions_m[name], strict=True)
+    })
 
 
 def object_pose_reset(task: str, name: str) -> EventTermCfg:

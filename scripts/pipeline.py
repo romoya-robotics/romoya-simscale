@@ -15,14 +15,15 @@ from typing import Annotated
 from uuid import uuid4
 
 import pydantic as pd
-import yaml
-from check_pipeline import reject_constant, unique_fields
 from pydantic import AfterValidator, BeforeValidator, Field, TypeAdapter
 from pydantic import ValidatorFunctionWrapHandler as Handler
 from pydantic.dataclasses import dataclass
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from check_pipeline import reject_constant, unique_fields
+
+from simscale.configs.pipeline_task import load_task
 from simscale.datasets.metadata import read_asset_paths
 from simscale.evaluation.files import read_text, regular_opener
 
@@ -52,7 +53,7 @@ def absolute(raw: str | Path, check: Handler, info: pd.ValidationInfo) -> Path:
             info.context.add(info.field_name, path, errors)
         return path
     except (OSError, RuntimeError, LookupError, TypeError, AttributeError,
-            OverflowError, yaml.YAMLError) as e:
+            OverflowError) as e:
         raise ValueError("\n".join((*errors, f"{raw}: {e}"))) from e
 
 def checkout(commit: str) -> str:
@@ -120,8 +121,7 @@ class Inputs:
         if field in ("task", "hdf5"):
             self.collect(path)
             if field == "task":
-                data = yaml.safe_load(read_text(path))
-                self.collect(source.validate_python(data["scene_path"]))
+                self.collect(source.validate_python(load_task(path).scene_path))
             else:
                 root = self.paths.get("asset_root")
                 assets = read_asset_paths(path, root)

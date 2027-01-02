@@ -168,3 +168,13 @@ def test_preview_with_special_characters_in_paths(
     path.write_text(json.dumps([case("quoted", 42, str(root))]))
     result = run_check(path)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("task", [{}, {"task": "relative.yaml"}])
+def test_task_path(tmp_path: Path, task: dict[str, str]) -> None:
+    path = tmp_path / "case.json"
+    entry = case("cup", 42, str(tmp_path))
+    path.write_text(json.dumps([{**entry, "recording": {"seed": 42, **task}}]))
+    result = run_check(path, "task")
+    assert result.returncode == 2 and "recording.task" in result.stderr
+    assert task.get("task", "") in result.stderr

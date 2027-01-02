@@ -186,6 +186,25 @@ class Property:
 
 
 @dataclass(frozen=True)
+class StateField:
+    name: str
+    unit: str = "m"
+    type: str = "number"
+    shape: tuple[()] = ()
+    frame: str = "environment"
+    robots: str = "*"
+    tasks: str = "pipeline"
+    objects: str = "declared"
+
+
+@dataclass(frozen=True)
+class ConditionOperator:
+    name: str
+    operands: Names
+    result: str = "boolean"
+
+
+@dataclass(frozen=True)
 class Capabilities:
     tasks: Mapping[str, Names] = field(default_factory=dict[str, Names])
     robots: Names = ()
@@ -202,8 +221,16 @@ class Capabilities:
     compute_modes: tuple[ComputeMode, ...] = field(
         init=False, default=tuple(ComputeMode)
     )
-    state_fields: tuple[()] = field(init=False, default=())
-    operators: tuple[()] = field(init=False, default=())
+    state_fields: tuple[StateField, ...] = field(init=False, default=tuple(
+        StateField(f"{{object}}.{axis}_m") for axis in "xyz"
+    ))
+    operators: tuple[ConditionOperator, ...] = field(init=False, default=(
+        ConditionOperator("gt", ("field_m", "number_m")),
+        ConditionOperator("lt", ("field_m", "number_m")),
+        ConditionOperator("all", ("one_or_more_conditions",)),
+        ConditionOperator("held", ("condition", "positive_integer")),
+        ConditionOperator("sequence", ("one_or_more_conditions",)),
+    ))
 
 
 def _record_fields(record: object) -> dict[str, object]:
