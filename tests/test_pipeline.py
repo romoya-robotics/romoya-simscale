@@ -1,9 +1,9 @@
 import fcntl
-import hashlib
 import json
 import os
 import subprocess
 import sys
+from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 
@@ -25,9 +25,8 @@ def run(path: Path, command: str = RESET) -> str:
 @pytest.fixture
 def job(tmp_path: Path) -> Path:
     for name in FILES:
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(name.encode())
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(name.encode())
     (tmp_path / "task.yaml").write_text(f"scene_path: {tmp_path}/scene.usd\n")
     demo, frames = f"{tmp_path}/demo.hdf5", f"{tmp_path}/frames"
     with import_module("h5py").File(demo, "w") as file:
@@ -43,8 +42,7 @@ def job(tmp_path: Path) -> Path:
             "demonstrations": [{"hdf5": demo, "lerobot": frames}],
             "compute_mode": "hybrid", "gpus": [["localhost", 0]],
             "generators_per_gpu": 1, "envs_per_generator": 16,
-            "seed": 2**31 - 1, "time_limit_h": 1,
-        }}))
+            "seed": 2**31 - 1, "time_limit_h": 1}}))
     return path
 
 @pytest.mark.parametrize("verb", ["start", "resume"])
@@ -73,11 +71,13 @@ def test_startup_errors_together(job: Path, verb: str) -> None:
 def test_valid_requests(job: Path) -> None:
     data = json.loads(job.read_text())
     assert "controller" in run(job, "record extra")
-    data["settings"]["target"] = 12
+    data["settings"].update(target=12, randomization={"x": {"values": [1, 2]}})
     job.write_text(json.dumps(data))
-    for step in ("prepare reset", "prepare annotate", "trials 10",
-                 "production 12"):
-        assert "unavailable" in run(job, f"start {step}")
+    steps = ("prepare reset", "prepare annotate", "trials 10", "production 12")
+    assert all("unavailable" in run(job, f"start {step}") for step in steps)
+    data["settings"].update(target=1, randomization={"x": {"values": [1]}})
+    job.write_text(json.dumps(data))
+    assert "job mismatch" in run(job)
     job.write_text(json.dumps({
         "asset_root": data["asset_root"], "task": data["settings"]["task"],
         "robot": "arm", "controller": "pad", "view": "local", "seed": 0,
@@ -92,10 +92,9 @@ def test_journal_and_input_changes(job: Path, tmp_path: Path) -> None:
     assert old["next_seed"] == 2**31 - 1 and 0 < old["remaining_s"] <= 3600
     assert old["starts"] == old["decisions"] == []
     assert old["owner_id"] == (tmp_path / "out/owner_id").read_text().strip()
-    assert old["input_hashes"] == {
-        str(p): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in (tmp_path / n for n in (*FILES, "task.yaml", "demo.hdf5"))
-    }
+    paths = (tmp_path / n for n in (*FILES, "task.yaml", "demo.hdf5"))
+    assert old["input_hashes"] == {str(p): sha256(p.read_bytes()).hexdigest()
+                                   for p in paths}
     for invalid in ("prepare reset 10", "prepare 10", "trials 10",
                     "trials 12", "production 12"):
         assert "unavailable" not in run(job, f"start {invalid}")
