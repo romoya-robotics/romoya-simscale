@@ -13,10 +13,8 @@ h5 = import_module("h5py")
 
 
 def audit(case: Path, error: str = "") -> None:
-    result = subprocess.run(
-        [sys.executable, "scripts/check_openarm.py", "yam", case],
-        text=True, capture_output=True, check=False,
-    )
+    cmd = [sys.executable, "scripts/check_openarm.py", "yam", case]
+    result = subprocess.run(cmd, text=True, capture_output=True, check=False)
     assert bool(result.returncode) == bool(error), result.stderr
     assert error in result.stderr.replace(str(case), "$CASE")
     assert "Traceback" not in result.stderr
@@ -27,11 +25,9 @@ def capture(root: Path, mp: pytest.MonkeyPatch, fault: str = "") -> None:
     runner = import_module("check_openarm")
     order: list[tuple[str, str]] = []
     arms = ("left_arm", "right_arm")
-    tasks = {
-        "PutPotOnCooktop-v0": ("pot", "cooktop"),
-        "HangMugOnTree-v0": ("mug", "mug_tree"),
-        "PutChargerInDrawer-v0": ("charger", "cabinet"),
-    }
+    tasks = {"PutPotOnCooktop-v0": ("pot", "cooktop"),
+             "HangMugOnTree-v0": ("mug", "mug_tree"),
+             "PutChargerInDrawer-v0": ("charger", "cabinet")}
     keys = [f"joint{i}" for i in range(1, 7)] + ["left_finger", "right_finger"]
     fields = ("root_pose", "root_velocity", "joint_position", "joint_velocity")
     cabinet = json.dumps({"cabinet": "Cabinet/two_drawer_cabinet_000000"})
@@ -70,10 +66,8 @@ def capture(root: Path, mp: pytest.MonkeyPatch, fault: str = "") -> None:
         failed = control and fault == "drift"
         joints["left_arm"]["left_finger"] = 2e-6 if failed else 0.
         initial = {k: dict.fromkeys(fields, 0) for k in (*arms, *roles)}
-        row = {
-            "frame": 0, "success": True, "joint_position": joints,
-            "root_pose": dict.fromkeys(roles, [0] * 6 + [1]),
-        }
+        row = {"frame": 0, "success": True, "joint_position": joints,
+               "root_pose": dict.fromkeys(roles, [0] * 6 + [1])}
         top = json.dumps({"initial_errors": initial})
         (dest / "episode_000000.jsonl").write_text(f"{top}\n{json.dumps(row)}")
         end = f"[INFO] Episode 0 final task success: [{not failed}]\n"
@@ -82,12 +76,10 @@ def capture(root: Path, mp: pytest.MonkeyPatch, fault: str = "") -> None:
     def provenance() -> dict[str, object]:
         if fault == "drift" and order:
             raise ValueError("dirty checkout")
-        return {
-            **runner.SETTINGS, "revision": "a" * 40, "cpu": "cpu",
-            "gpu": "gpu", "gpu_uuid": "uuid", "driver": "driver",
-            "versions": {"isaacsim": "6", "isaaclab": "3", "torch": "2"},
-            "settings": runner.hashes(Path(), *runner.SOURCES),
-        }
+        return dict(runner.SETTINGS, revision="a" * 40, cpu="cpu", gpu="gpu",
+                    gpu_uuid="uuid", driver="driver",
+                    versions={"isaacsim": "6", "isaaclab": "3", "torch": "2"},
+                    settings=runner.hashes(Path(), *runner.SOURCES))
 
     mp.setattr(runner, "provenance", provenance)
     mp.setattr(sys, "argv", ["check", "yam", str(root), "--capture"])
@@ -101,6 +93,9 @@ def test_bad_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for path in (Path.cwd(), tmp_path):
         audit(path, "$CASE")
     assert not list(tmp_path.iterdir())
+    deny = patch.object(Path, "iterdir", side_effect=PermissionError("denied"))
+    with deny, pytest.raises(SystemExit, match="denied"):
+        capture(tmp_path / "unreadable", monkeypatch)
     with pytest.raises(SystemExit, match=r"new\.usd"):
         capture(tmp_path / "changed", monkeypatch, "assets")
     with pytest.raises(SystemExit, match=r"step 0.*left finger"):
@@ -114,8 +109,9 @@ def test_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     capture(tmp_path, monkeypatch)
     next((tmp_path / "output").iterdir()).rename(tmp_path / "baseline")
     audit(tmp_path)
-    control = tmp_path / "baseline/PutChargerInDrawer-v0/cpu/6"
-    trace = control / "episode_000000.jsonl"
+    cpu = tmp_path / "baseline/PutChargerInDrawer-v0/cpu"
+    trace = cpu / "6/episode_000000.jsonl"
+    meta, limits = tmp_path / "baseline/setup.json", cpu / "tolerances.npy"
 
     def shift(key: bytes) -> bytes:
         return trace.read_bytes().replace(key + b"0", key + b"1")
@@ -128,16 +124,19 @@ def test_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (tmp_path / "assets/PutPotOnCooktop-v0/model.usd", b"x", "model.usd"),
         (trace, trace.read_bytes().splitlines()[0], "1 frames, got 0"),
         (trace, shift(b'root_pose": '), "initial left_arm"),
-        (control / "replay.log", b"task success: [False]", "episode end"),
-        (control.parent / "tolerances.npy", b"", "tolerances"),
-        (tmp_path / "baseline/setup.json", b"[]", "setup"),
-        (tmp_path / "baseline/setup.json", b"{}", "setup"),
+        (cpu / "5" / trace.name, shift(b'upper_drawer": '), "drawer 2"),
+        (cpu / "5/replay.log", b"task success: [False]", "episode end"),
+        (cpu / "6/replay.log", b"task success: [False]", "episode end"),
+        (limits, b"", "tolerances"),
+        (limits, limits.read_bytes().replace(b"<f8", b",f8"), "tolerances"),
+        (meta, b"[]", "setup"), (meta, b"{}", "setup"),
+        (meta, meta.read_bytes().replace(b'"uuid"', b'"x"'), "results: setup"),
     ]:
         original = file.read_bytes()
         file.write_bytes(body)
         audit(tmp_path, reason)
         file.write_bytes(original)
-    assert len(list((tmp_path / "output").iterdir())) == 12
+    assert len(list((tmp_path / "output").iterdir())) == 16
     path = tmp_path / "fixtures/PutChargerInDrawer-v0/cpu.hdf5"
     original = path.read_bytes()
     for kind in ("cabinet", "success", "actions", "episode", "mode", "busy",

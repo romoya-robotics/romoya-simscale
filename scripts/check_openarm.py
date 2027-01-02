@@ -8,6 +8,7 @@ import subprocess
 import sys
 from importlib import import_module
 from importlib.metadata import version
+from io import BytesIO
 from pathlib import Path, PureWindowsPath
 from typing import TypeGuard
 from uuid import uuid4
@@ -36,15 +37,17 @@ TASKS = {
 
 def hashes(root: Path, *folders: str) -> dict[str, str]:
     result: dict[str, str] = {}
-    for folder in folders:
-        base = root / folder
-        for path in (base, *sorted(base.rglob("*"))):
-            if path.is_symlink():
-                raise ValueError(f"replace symlink {path} with a local copy")
-            if path.is_file() and path.suffix != ".pyc":
-                with path.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                result[str(path.relative_to(root))] = digest
+    pending = [root / folder for folder in reversed(folders)]
+    while pending:
+        path = pending.pop()
+        if path.is_symlink():
+            raise ValueError(f"replace symlink {path} with a local copy")
+        if path.is_dir():
+            pending.extend(sorted(path.iterdir(), reverse=True))
+        elif path.is_file() and path.suffix != ".pyc":
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            result[str(path.relative_to(root))] = digest
     return result
 
 
@@ -193,8 +196,7 @@ def check(case: Path, output: Path, capture: bool) -> None:
                         cabinet = PureWindowsPath(paths["cabinet"])
                         if cabinet.parts[-2:] != ("Cabinet", CABINET):
                             raise ValueError(f"expected cabinet {CABINET}")
-                    first = next(iter(data), None)
-                    if first != "demo_0":
+                    if (first := next(iter(data), None)) != "demo_0":
                         raise ValueError(f"episode 0 must be demo_0: {first}")
                     episode = data[first]
                     attrs = episode.attrs
@@ -216,16 +218,16 @@ def check(case: Path, output: Path, capture: bool) -> None:
                 for dest in paths:
                     check_end(dest)
                 path = folder / "tolerances.npy"
+                buffer = BytesIO()
+                np.save(buffer, limits)
                 if capture:
-                    np.save(path, limits)
+                    path.write_bytes(buffer.getvalue())
                     replay(case, task, device, demo, folder / "6")
-                elif not np.array_equal(limits, np.load(path)):
+                elif path.read_bytes() != buffer.getvalue():
                     raise ValueError(f"{path}: tolerances differ")
                 control = trace(folder / "6", task, shape[0])
                 check_control(runs[0], control, limits)
                 check_end(folder / "6")
-            except EOFError as error:
-                failures.append(f"{task} {device}: tolerances: {error}")
             except CAPTURE_ERRORS as error:
                 failures.append(f"{task} {device}: {error}")
     if capture:

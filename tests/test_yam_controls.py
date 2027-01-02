@@ -65,5 +65,5 @@ def test_missing_or_failed_baselines() -> None:
         with pytest.raises(ValueError):
             freeze(runs)
     run[-1, -1] = 0
-    with pytest.raises(ValueError, match="success"):
+    with pytest.raises(ValueError, match="step 2: final success is false"):
         freeze([run] * 5)

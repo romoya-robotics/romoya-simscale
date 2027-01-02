@@ -1,5 +1,3 @@
-"""Check the repeatability of YAM action replay before changing revisions."""
-
 from itertools import combinations
 
 import numpy as np
@@ -41,11 +39,10 @@ def _errors(a: Trace, b: Trace) -> Trace:
         fields.append(_rotation_rad(a[:, quat], b[:, quat]))
     success = a[:, -1]
     mismatch = (success != b[:, -1]) | ~np.isin(success, [0, 1])
-    mismatch[-1] |= success[-1] != 1
     return np.column_stack([*fields, delta[:, 30:-1], mismatch])
 
 
-def _check(errors: Trace, limits: Trace) -> None:
+def _check(first: Trace, errors: Trace, limits: Trace) -> None:
     if limits.shape != errors.shape:
         raise ValueError(f"expected limits {errors.shape}, got {limits.shape}")
     failures = np.argwhere(~(errors <= limits))
@@ -57,6 +54,8 @@ def _check(errors: Trace, limits: Trace) -> None:
             f"inconclusive at step {step}: {field} difference "
             f"{errors[step, index]}, limit {limits[step, index]}"
         )
+    if first[-1, -1] != 1:
+        raise ValueError(f"step {len(first) - 1}: final success is false")
 
 
 def freeze(runs: list[Trace]) -> Trace:
@@ -64,10 +63,10 @@ def freeze(runs: list[Trace]) -> Trace:
         raise ValueError(f"expected five baseline replays, got {len(runs)}")
     span = np.maximum.reduce([_errors(a, b) for a, b in combinations(runs, 2)])
     limits = [limit for _, limit in MEASUREMENTS[: span.shape[1] - 1]]
-    _check(span, np.broadcast_to([*limits, 0], span.shape))
+    _check(runs[0], span, np.broadcast_to([*limits, 0], span.shape))
     span[:, :-1] = np.maximum(span[:, :-1], 1e-6)
     return span
 
 
 def check_control(first: Trace, control: Trace, tolerances: Trace) -> None:
-    _check(_errors(first, control), tolerances)
+    _check(first, _errors(first, control), tolerances)
