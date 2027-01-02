@@ -209,5 +209,5 @@ def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
             cli.main()
         assert "other@head" in capsys.readouterr().err
     run(s, row, other=dict(other, changed=True), error="other@head")
-    run(s, row, other=dict(other, paths=["typo"]), error="typo")
+    run(s, row, other=dict(other, paths=["typo"]), error=r"scope\.json.*typo")
     run(s, case(s, observations={}, **client), error=".")

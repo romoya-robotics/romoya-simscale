@@ -236,7 +236,7 @@ def check(scope: Record, rows: list[object], revisions: dict[str, str],
     cases = unique([(text(r.get("id")), r) for r in map(record, rows)])
     canonical((scope, cases))
     for key, entry in scope.items():
-        name = text(key)
+        name = f"scope.json: {text(key)}"
         try:
             plan = record(entry)
             paths = set(map(text, array(plan.pop("paths"))))
@@ -311,10 +311,10 @@ def main() -> None:
     path = cases.parent / "scope.json"
     try:
         decode = json.JSONDecoder(object_pairs_hook=unique).decode
-        scope = record(decode(path.read_text()))
-        require(bool(scope), "Empty scope")
+        require(bool(scope := record(decode(path.read_text()))), "Empty scope")
         path = cases
         rows = array(decode(path.read_text()))
+        path = None
         head = git("rev-parse", "HEAD")
         base = git("merge-base", "origin/main", head)
         refs = {"head": head, "base": base, "first": FIRST}
@@ -330,7 +330,7 @@ def main() -> None:
         sys.stdout.write(canonical({k: v[0] for k, v in pins.items()}) + "\n")
     except (OSError, KeyError, ValueError, RecursionError,
             subprocess.CalledProcessError) as error:
-        parser.error(f"{path}: {error}")
+        parser.error(f"{path}: {error}" if path else str(error))
 
 
 if __name__ == "__main__":
