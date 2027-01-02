@@ -96,7 +96,7 @@ Submit [one PR per item](../../agents/workflow.md) with tests. Record the first 
 | W5 | Validate pose, joint, and gain settings. | R6, R8 | W4 |
 | W6 | Add appearance rules and deferred checks. | R6, R8 | W5 |
 | W7 | Test the independent reader against a temporary export in CI. | R7, R9 | W6 |
-| W8 to W12 | Connect and compare one stage per PR in table order. Update the README in each PR. | R3, R8, R9, R10 | W7, then prior stage |
+| W8 to W12 | Connect and compare one stage per PR in table order. Update the README in each PR. | R3, R6, R8, R9, R10 | W7, then prior stage |
 | W13 | Commit compact JSON within the 500-line limit. Enable CI comparison. Document fields, rules, path, and task and robot updates in the README. | R1, R2, R9 | W12 |
 
 ## Verification
