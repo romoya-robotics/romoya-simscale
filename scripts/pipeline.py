@@ -101,12 +101,15 @@ def directory(path: Path, *errors: str, create: bool = False) -> None:
 
 class Inputs:
     def __init__(self) -> None:
-        self.data: dict[str, object] = {}
         self.valid = {("prepare", str(o)): Start(Phase.PREPARE, o) for o in Op}
         self.paths: dict[str, Path] = {}
         self.files: dict[Path, int] = {}
         self.folders: dict[Path, int] = {}
         self.log = Path(gettempdir()).resolve() / f"{uuid4().hex}.log"
+
+    def load(self, path: Path) -> dict[str, object]:
+        self.data = read_json(path, dict[str, object])
+        return self.data
 
     def marker(self, a: tuple[str, ...]) -> Start:
         if len(a) == 3 and a[0] in {"start", "resume"} and a[1:] in self.valid:
@@ -232,17 +235,14 @@ def sync(path: Path) -> None:
     finally:
         os.close(fd)
 
-def read_json(path: Path, inputs: Inputs | None = None) -> dict[str, object]:
+def read_json[T](path: Path, schema: type[T]) -> T:
     try:
         raw = read_text(source.validate_python(path))
-    except OSError as error:
-        raise ValueError(str(error)) from error
-    data = json.loads(raw, object_pairs_hook=unique_fields,
-                      parse_constant=reject_constant)
-    parsed = TypeAdapter(dict[str, object]).validate_python(data)
-    if inputs:
-        inputs.data = parsed
-    return parsed
+        data = json.loads(raw, object_pairs_hook=unique_fields,
+                          parse_constant=reject_constant)
+        return TypeAdapter(schema).validate_python(data)
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}") from error
 
 def claim(output: Path, journal: Journal) -> None:
     if not journal.commands and not output.exists():
@@ -269,7 +269,7 @@ def coordinate(job: Job, inputs: Inputs, cmd: Command, step: Start) -> None:
     initial = cmd.argv[1:4] == ("start", "prepare", "reset")
     if (fresh := not path.exists()) and not initial:
         raise ValueError("need start prepare reset")
-    owner = uuid4().hex if fresh else read_json(path)["owner_id"]
+    owner = uuid4().hex if fresh else read_json(path, Journal).owner_id
     directory(job.job_path, create=True)
     with open(job.job_path / "job.lock", "a", opener=regular_opener) as lock:
         try:
@@ -277,16 +277,16 @@ def coordinate(job: Job, inputs: Inputs, cmd: Command, step: Start) -> None:
         except BlockingIOError as error:
             raise ValueError(f"busy job lock: {lock.name}") from error
         spec = canonical(inputs.data)
-        if canonical(read_json(Path(cmd.argv[-1]))) != spec:
+        if canonical(read_json(Path(cmd.argv[-1]), dict[str, object])) != spec:
             raise ValueError(f"changed job: {cmd.argv[-1]}")
         if path.exists():
-            journal = TypeAdapter(Journal).validate_python(read_json(path))
+            journal = read_json(path, Journal)
             if owner != journal.owner_id or canonical(journal.job) != spec:
                 raise ValueError(f"owner_id or job mismatch: {path}")
             if not set(journal.starts).issubset(inputs.valid.values()):
                 raise ValueError(f"invalid starts: {journal.starts}")
         else:
-            if not fresh or not isinstance(owner, str):
+            if not fresh:
                 raise ValueError(f"missing journal: {path}")
             journal = Journal(owner, inputs.data, job.settings.time_limit_h
                               * 3600, job.settings.seed, (), (), (), {}, {})
@@ -326,7 +326,7 @@ def run(inputs: Inputs, argv: tuple[str, ...]) -> None:
     if Path.cwd() != Path(__file__).resolve().parents[1]:
         raise ValueError(f"expected checkout root, got {Path.cwd()}")
     cli, src = argv[1:-1], Path(argv[-1])
-    load = BeforeValidator(lambda p: read_json(p, inputs))
+    load = BeforeValidator(inputs.load)
     if cli and cli[0] == "record":
         record = TypeAdapter(tuple[Annotated[Recording, load], tuple[()]])
         record.validate_python((src, cli[1:]), context=inputs)

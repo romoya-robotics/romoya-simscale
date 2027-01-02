@@ -56,9 +56,9 @@ def test_startup_errors_together(job: Path, verb: str) -> None:
                     time_limit_h=0, target=True, seed=2**31)
     job.write_text(json.dumps(data))
     error = run(job, f"{verb} prepare bogus")
-    for k in ("gpus", "generators_per_gpu", "simscale_commit", "seed", "task",
-                "job_id", "time_limit_h", "target", "bogus", "overlaps input",
-                "job_path", "output_path", "too_long", "greater_than_equal"):
+    for k in (".gpus", ".generators_per_gpu", ".seed", "task", ".time_limit_h",
+              ".simscale_commit", "job_id", ".target", "bogus", ".output_path",
+              "overlaps input", ".job_path", "too_long", "greater_than_equal"):
         assert k in error
     settings.update(target=10, task="README.md", randomization={
         "x": {"values": [1, 1]}, "size": {"min": 0, "max": 0}})
