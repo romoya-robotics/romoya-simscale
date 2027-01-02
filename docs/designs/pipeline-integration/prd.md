@@ -4,7 +4,7 @@
 
 A success count alone cannot tell operators which trajectories are valid and unique.
 Let operators turn one [Quest 3](../quest-teleoperation/prd.md) demonstration into N distinct, valid [OpenArm](../openarm/prd.md) trajectories.
-Let operators reach 5,000 hours with manually launched single-GPU jobs, automated multi-GPU jobs, or both.
+Collect 5,000 hours of unique, accepted OpenArm production data with manually launched single-GPU jobs, automated multi-GPU jobs, or both.
 
 ## Scope
 
