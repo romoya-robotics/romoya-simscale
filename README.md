@@ -847,7 +847,9 @@ For independent starts, include each command, seed, and outcome in the log. Use 
 Use a separate event for each reset, sampling step, or independent startup. Verify each target that uses the parameter on at least two such occasions. Only the final value in effect counts toward variation. Log fixed updates even without a draw. For disabled sampling, verify zero draws and updates twice per target. Give each unused draw its own event with no update. Explain it in that event’s `unused` field in `expected`.
 When one draw feeds several targets or writes, record it with the first update.
 Further writes from one draw count as the same observation. For each additional application, create a separate event. Set `draws` to zero and `shared_from` to that first event’s key in `expected`. Record the actual updates for each target.
-For no update, give zero updates and an empty update list. Set the expected `value` or use `same_as` to reference an event with a known value or update.
+For no update, expect zero updates and record an empty update list. Give the initial or restored `value` in `expected`.
+When a previous update remains in effect, reference it instead with `"same_as": "scene/30"`, for example.
+Review these references against the schedule. The checker treats event names as labels and cannot infer their order.
 
 ## 5. Tasks
 

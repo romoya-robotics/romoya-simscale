@@ -8,7 +8,7 @@ import pytest
 from scripts import check_capabilities as cli
 
 REVS = {"head": "a", "base": "b", "first": "c"}
-PATH = "scripts/replay_data.py"
+PATH = "\r"
 EVAL = ["evaluation", "task", "arm", "gpu"]
 PAD = ["teleoperation", "task", "arm", "hybrid", "pad"]
 SCHEMA = {"layout": ["a", "b"], "action_order": ["yaw"],
@@ -182,7 +182,7 @@ def test_preview(mode: str) -> None:
 
 
 def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    lock = '[[package]]\nname="isaaclab"\nversion="3"\nsource={git="repo#abc"}'
+    lock = '[[package]]\nname="isaaclab"\nversion="3"\nsource={git="repo#x"}'
     s = dict(BASE, kind="condition", combination=PAD, condition="x",
              expected={"x": 1})
     client = {"client": "pad", "client_command": "simulate"}
@@ -193,14 +193,14 @@ def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     (tmp_path / "scope.json").write_text(json.dumps(scope))
     (tmp_path / "cases.json").write_text(json.dumps([row]))
 
-    def git(cmd: str, *args: str) -> str:
-        if cmd == "show":
-            return lock.replace("abc", args[0][:1]) if upgrade else lock
+    def git(cmd: list[str]) -> bytes:
+        if cmd[1] == "show":
+            return lock.replace("x", cmd[2][0] if upgrade else "x").encode()
         refs = {"rev-parse": "a", "merge-base": "b", "cat-file": "commit"}
-        return refs.get(cmd, PATH)
+        return refs.get(cmd[1], PATH + "\0").encode()
 
     args = ["check", str(tmp_path / "cases.json")]
-    with patch.object(cli, "git", git), patch("sys.argv", args):
+    with patch.object(cli, "check_output", git), patch("sys.argv", args):
         upgrade = False
         cli.main()
         assert "d" * 40 in json.loads(capsys.readouterr().out)

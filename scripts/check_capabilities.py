@@ -3,12 +3,12 @@
 import argparse
 import json
 import re
-import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from subprocess import CalledProcessError, check_output
 
 from simscale.configs.capabilities import Combination, ComputeMode, Stage
 
@@ -239,12 +239,13 @@ def check(scope: Record, rows: list[object], revisions: dict[str, str],
         name = f"scope.json: {text(key)}"
         try:
             plan = record(entry)
-            paths = set(map(text, array(plan.pop("paths"))))
-            missing = paths - files - changed
-            require(not missing, f"Unknown files: {missing}")
+            paths = array(plan.pop("paths"))
+            for p in paths:
+                require(isinstance(p, str) and p != "" and
+                        (p in files or p in changed), f"Unknown file: {p!r}")
             marked = plan.pop("changed")
             require(type(marked) is bool, f"Invalid changed: {marked}")
-            if not (upgrade or marked or paths & changed):
+            if not upgrade and not marked and changed.isdisjoint(paths):
                 continue
             kind = Kind(plan["kind"])
             stage, task, robot, mode, *client = map(
@@ -300,8 +301,8 @@ def locks(contents: str) -> tuple[dict[str, list[object]], list[object]]:
     return versions, [p for p in packages if p["name"].startswith(SIMULATOR)]
 
 
-def git(*args: str) -> str:
-    return subprocess.check_output(["git", *args], text=True).rstrip("\n")
+def git(*a: str) -> str:
+    return check_output(["git", *a]).decode(errors="surrogateescape").rstrip()
 
 
 def main() -> None:
@@ -312,8 +313,7 @@ def main() -> None:
     try:
         decode = json.JSONDecoder(object_pairs_hook=unique).decode
         require(bool(scope := record(decode(path.read_text()))), "Empty scope")
-        path = cases
-        rows = array(decode(path.read_text()))
+        rows = array(decode((path := cases).read_text()))
         path = None
         head = git("rev-parse", "HEAD")
         base = git("merge-base", "origin/main", head)
@@ -329,7 +329,7 @@ def main() -> None:
             pins[rev] = locks(git("show", f"{rev}:uv.lock"))
         sys.stdout.write(canonical({k: v[0] for k, v in pins.items()}) + "\n")
     except (OSError, KeyError, ValueError, RecursionError,
-            subprocess.CalledProcessError) as error:
+            CalledProcessError) as error:
         parser.error(f"{path}: {error}" if path else str(error))
 
 
