@@ -37,9 +37,11 @@ def case(s: cli.Record, role: str = "head", /, **result: object) -> cli.Record:
     ("command", "other"), ("inputs", {"batch": 2}), ("seed", 1), ("exit", 1),
     ("exit", False), ("episodes", 0), ("schema", dict(SCHEMA, fields={})),
     ("schema", dict(SCHEMA, action_order=["roll"])), ("names", ["other"]),
+    ("alias", "in"), ("alias", "out"),
+    ("output", "a/."), ("output", "a/"), ("output", "a/b/.."),
     ("options", ["--other"]), ("defaults", {"seed": 1}), ("output", "../a"),
 ])
-def test_comparison(role: str, key: str, bad: object) -> None:
+def test_comparison(tmp_path: Path, role: str, key: str, bad: object) -> None:
     s = dict(BASE, kind="compatibility", combination=["replay", *EVAL[1:]])
     rows = {r: case(s, r) for r in REVS}
     rows["base"] = case(s, "base", schema=dict(SCHEMA, layout=["b", "a"]))
@@ -47,6 +49,12 @@ def test_comparison(role: str, key: str, bad: object) -> None:
     if key in ("case", "result"):
         parent, field = (rows, role) if key == "case" else (rows[role], key)
         del parent[field]
+    elif key == "alias":
+        out = tmp_path / role
+        out.mkdir()
+        link = (tmp_path if bad == "in" else out) / "link"
+        link.symlink_to(out if bad == "in" else tmp_path)
+        rows[role] = case(s, role, output_dir=str(out), output=str(link / "a"))
     elif key == "revision":
         rows[role][key] = bad
     else:
@@ -150,6 +158,7 @@ def test_exclusion(mode: str) -> None:
     ("support", {"schema": dict(SCHEMA, fields={"x": ["int", [-1], "m"]})}),
     ("support", {"schema": dict(SCHEMA, fields={"": ["int", [1], "m"]})}),
     ("support", {"reused_from": "prior", "justification": "identical"}),
+    ("support", {"output": "."}), ("support", {"output": "a\0b"}),
     ("support", {"exit": 0}), ("support", {"seed": -1}),
     ("support", {"seed": 0.5}), ("support", {"seed": 2**31}),
     ("support", {"client": "other"}), ("restriction", {"client": "other"}),
@@ -170,15 +179,14 @@ def test_controller(kind: str, bad: cli.Record) -> None:
 
 
 @pytest.mark.parametrize("mode", ["dry-run", "resume-complete"])
-def test_preview(mode: str) -> None:
+@pytest.mark.parametrize("change", [{}, {"episodes": 1}, {"workers": 1},
+                                    {"pairs": [None]}, {"inputs": {}}])
+def test_preview(mode: str, change: cli.Record) -> None:
     s = dict(BASE, kind="compatibility", mode=mode)
     data = {"workers": 0, "pairs": ["a", "b"], "inputs": {"saved": ["b", "a"]}}
-    bad: list[cli.Record] = [{}, {"episodes": 1}, {"workers": 1},
-                             {"pairs": [None]}, {"inputs": {}}]
-    for change in bad:
-        rows = [case(s, r, **(data | change)) for r in ("head", "base")]
-        valid = not change or ("inputs" in change and mode == "dry-run")
-        run(dict(s, baselines=["base"]), *rows, error=None if valid else ".")
+    rows = [case(s, r, **(data | change)) for r in ("head", "base")]
+    valid = not change or ("inputs" in change and mode == "dry-run")
+    run(dict(s, baselines=["base"]), *rows, error=None if valid else ".")
 
 
 def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

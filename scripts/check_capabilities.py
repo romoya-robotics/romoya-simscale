@@ -7,6 +7,7 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
+from os.path import abspath, realpath
 from pathlib import Path
 from subprocess import CalledProcessError, check_output
 
@@ -86,14 +87,12 @@ def observations(plan: Record, result: Record) -> None:
         require("choices" not in plan, "Both range and choices supplied")
         require(low <= high and (disabled or (low == high) == fixed),
                 f"Invalid range: {plan['range']}")
-
         def allowed(value: object) -> bool:
             return low <= number(value) <= high
     else:
         choices = set(map(sample, array(plan["choices"])))
         require(disabled or (bool(choices) and
                 (len(choices) == 1) == fixed), f"Invalid choices: {choices}")
-
         def allowed(value: object) -> bool:
             return sample(value) in choices
 
@@ -167,11 +166,10 @@ class RunOutcome:
         seed = result["seed"]
         require(seed is None or (type(seed) is int and
                 (negative or 0 <= seed < 2**31)), f"Invalid seed: {seed}")
-        status = result["exit"]
         if client := self.combination.controller:
             text(result["client_command"])
             require(result["client"] == client, f"Client: {result['client']}")
-        if not client or status is not None:
+        if (status := result["exit"]) is not None or not client:
             live = client and kind in (Kind.support, Kind.compatibility)
             require(not live and type(status) is int and
                     (negative or status == 0), f"Exit status: {status}")
@@ -196,7 +194,10 @@ class RunOutcome:
                 require(saved == pairs, f"{saved=} != {pairs}")
         else:
             episodes = result["episodes"]
-            text(result["output"])
+            path = text(result["output"])
+            has_name = path.rpartition("/")[2] not in ("", ".", "..")
+            require("\0" not in path and (fmt != "hdf5" or has_name),
+                    f"Invalid output: {path!r}")
             require(type(episodes) is int and episodes > 0, f"{episodes=}")
             require(not client or fmt == "hdf5", f"Bad format: {fmt}")
             schema = result["schema"] = record(result["schema"])
@@ -232,7 +233,8 @@ def compare(head: Record, base: Record) -> None:
 def check(scope: Record, rows: list[object], revisions: dict[str, str],
           changed: set[str], upgrade: bool, files: set[str]) -> set[str]:
     reused: set[str] = set()
-    used: dict[Path, str] = {}
+    recorded: dict[Path, str] = {}
+    local: dict[Path, str] = {}
     cases = unique([(text(r.get("id")), r) for r in map(record, rows)])
     canonical((scope, cases))
     for key, entry in scope.items():
@@ -247,12 +249,12 @@ def check(scope: Record, rows: list[object], revisions: dict[str, str],
             require(type(marked) is bool, f"Invalid changed: {marked}")
             if not upgrade and not marked and changed.isdisjoint(paths):
                 continue
-            kind = Kind(plan["kind"])
             stage, task, robot, mode, *client = map(
                 text, array(plan["combination"], 4, 5))
             combo = Combination(Stage(stage), task, robot, ComputeMode(mode),
                                 client[0] if client else None)
             roles = ["head"]
+            kind = Kind(plan["kind"])
             if kind == Kind.compatibility:
                 bases = array(plan.pop("baselines", ["base", "first"]), 1, 2)
                 roles.extend(map(Baseline, bases))
@@ -273,20 +275,25 @@ def check(scope: Record, rows: list[object], revisions: dict[str, str],
                             f"Invalid reuse revision: {rev}")
                     text(result["justification"])
                     reused.add(rev)
-                if kind == Kind.compatibility:
-                    out = Path(text(result["output_dir"])).resolve()
-                    run = name if role == "head" else f"{key}@{rev}"
-                    f = (out / text(result.get("output", "."))).resolve()
-                    root = "output" not in result or plan["format"] != "hdf5"
+                if kind != Kind.compatibility:
+                    continue
+                directory = text(result["output_dir"])
+                artifact = text(result.get("output", "."))
+                run = name if role == "head" else f"{key}@{rev}"
+                root = "output" not in result or plan["format"] != "hdf5"
+                for norm, used in ((abspath, recorded), (realpath, local)):
+                    out = Path(norm(directory))
+                    f = Path(norm(out / artifact))
                     require(bool(f.relative_to(out).parts) or root, f"Bad {f}")
                     require(used.setdefault(out, run) == run, f"Reused {out}")
-                    if role != "head":
-                        compare(runs["head"].result, result)
+                if role != "head":
+                    compare(runs["head"].result, result)
         except (KeyError, ValueError) as error:
             prefix = "missing " if isinstance(error, KeyError) else ""
             raise ValueError(f"{name}: {prefix}{error}") from error
-    for out in used:
-        require(used.keys().isdisjoint(out.parents), f"Nested output: {out}")
+    for used in (recorded, local):
+        for out in used:
+            require(used.keys().isdisjoint(out.parents), f"Nested: {out}")
     require(not cases, f"Unexpected cases: {list(cases)}")
     return reused
 
