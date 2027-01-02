@@ -174,9 +174,7 @@ def test_preview_with_special_characters_in_paths(
 def test_task_path(tmp_path: Path, task: dict[str, str]) -> None:
     path = tmp_path / "case.json"
     entry = case("cup", 42, str(tmp_path))
-    entry["recording"] = {"seed": 42, **task}
-    path.write_text(json.dumps([entry]))
+    path.write_text(json.dumps([{**entry, "recording": {"seed": 42, **task}}]))
     result = run_check(path, "task")
-    assert result.returncode == 2
-    assert "recording.task" in result.stderr
+    assert result.returncode == 2 and "recording.task" in result.stderr
     assert task.get("task", "") in result.stderr

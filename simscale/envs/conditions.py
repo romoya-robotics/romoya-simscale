@@ -35,21 +35,19 @@ class TaskProgress:
                 if not isfinite(x):
                     raise ValueError(f"nonfinite {field}: {x}")
                 return x > bound if node.operator == spec.Op.GT else x < bound
-            index = counts.get(path, 0)
+            idx = counts.get(path, 0)
             if isinstance(node, spec.Held):
                 child, steps = node.operands
-                counts[path] = index + 1 if evaluate(child, (*path, 0)) else 0
+                counts[path] = idx + 1 if evaluate(child, (*path, 0)) else 0
                 return counts[path] >= steps
+            parts = node.operands
             if node.operator == spec.Op.ALL:
-                results = [evaluate(child, (*path, i))
-                           for i, child in enumerate(node.operands)]
-                return all(results)
-            while index < len(node.operands):
-                if not evaluate(node.operands[index], (*path, index)):
-                    break
-                index += 1
-            counts[path] = index
-            return index == len(node.operands)
+                checks = [evaluate(c, (*path, j)) for j, c in enumerate(parts)]
+                return all(checks)
+            while idx < len(parts) and evaluate(parts[idx], (*path, idx)):
+                idx += 1
+            counts[path] = idx
+            return idx == len(parts)
 
         signals = tuple(
             evaluate(s.end_signal, (i,)) if s.end_signal else None

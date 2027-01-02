@@ -322,7 +322,7 @@ Set `task` in the recording or job settings to the absolute path of a YAML file.
 name: Lift
 scene_path: /absolute/path/to/scene.usd
 objects: [cup, box]
-instruction: Lift the cup and hold it above 1 m for two steps.
+instruction: Lift the cup and keep its prim origin above 1 m for two steps.
 start_poses:
   - object_name: cup
     min_position_m: [0, 0, 0.8]
@@ -352,12 +352,16 @@ The checker evaluates each signal independently.
 In the [exported capability records](simscale/configs/capabilities.py), `tasks: pipeline` covers all YAML pipeline tasks.
 `objects: declared` refers to the names in `objects`.
 
-- `gt` and `lt` compare an object's `x_m`, `y_m`, or `z_m` to a number of meters.
+The fields `x_m`, `y_m`, and `z_m` locate the object's prim origin in meters in the environment frame.
+For the checker's single scene, this is the scene frame.
+
+- `gt` requires a field value above the threshold in meters. `lt` requires a value below it. Equality fails both.
 - `all` takes one or more conditions. All must be true on the same step.
 - `held` requires a condition for a positive integer number of consecutive steps.
 - `sequence` takes one or more stages. Each stage starts on the step the previous stage succeeds. A new hold counts that step. Completion lasts until that environment resets.
 
-To check start positions and unchanged poses, add `recording.task` to each [preview case](#check-the-evaluation-preview).
+Add `recording.task` to each [preview case](#check-the-evaluation-preview).
+The checker compares poses only for names in `objects`. It checks position bounds for objects in `start_poses` and verifies that the other listed objects keep their world transforms.
 Run `uv run --locked scripts/check_pipeline.py task /absolute/path/to/cases.json` on an NVIDIA GPU.
 The check starts Isaac Sim headlessly in hybrid mode. It prints initial success and signals in YAML order without stepping physics.
 

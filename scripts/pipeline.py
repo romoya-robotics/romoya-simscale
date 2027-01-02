@@ -15,12 +15,13 @@ from typing import Annotated
 from uuid import uuid4
 
 import pydantic as pd
-from check_pipeline import reject_constant, unique_fields
 from pydantic import AfterValidator, BeforeValidator, Field, TypeAdapter
 from pydantic import ValidatorFunctionWrapHandler as Handler
 from pydantic.dataclasses import dataclass
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from check_pipeline import reject_constant, unique_fields
 
 from simscale.configs.pipeline_task import load_task
 from simscale.datasets.metadata import read_asset_paths

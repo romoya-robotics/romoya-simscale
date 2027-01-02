@@ -14,7 +14,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Never
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from simscale.configs.pipeline_task import TaskSpec, load_task
 from simscale.envs.conditions import TaskProgress
@@ -59,12 +60,10 @@ def parse_case(entry: object, suite: str) -> Case:
     task = None
     if suite == "task":
         match entry:
-            case {"recording": {"task": str() as path}}:
-                if not Path(path).is_absolute():
-                    raise ValueError(f"need absolute recording.task: {path!r}")
-                task = load_task(Path(path))
+            case {"recording": {"task": str() as f}} if Path(f).is_absolute():
+                task = load_task(Path(f))
             case _:
-                raise ValueError(f"need string recording.task in {entry!r}")
+                raise ValueError(f"need absolute recording.task in {entry!r}")
     match entry:
         case {
             "name": str() as name,
@@ -161,35 +160,32 @@ def check_tasks(cases: list[Case]) -> None:
         evaluate = import_module("simscale.envs.task_terms").evaluate_task
         gf, usd, geo = map(import_module, ("pxr.Gf", "pxr.Usd", "pxr.UsdGeom"))
         for case in cases:
-            label = case.name
-            task = case.task
+            label, task = case.name, case.task
             assert task is not None
             source = usd.Stage.Open(str(task.scene_path))
             stage = scene.load_scene(task, case.seed)
-            root = stage.GetDefaultPrim()
-            baseline = source.GetDefaultPrim()
-            cache = geo.XformCache(stage.GetStartTimeCode())
+            root, before = stage.GetDefaultPrim(), source.GetDefaultPrim()
+            time = stage.GetStartTimeCode()
+            world = geo.XformCache(time).GetLocalToWorldTransform
             edits = stage.GetSessionLayer().GetPrimAtPath(root.GetPath())
             changed = set(edits.nameChildren.keys()) if edits else set[str]()
-            expected = {p.object_name for p in task.start_poses}
-            if source.GetRootLayer().dirty or changed != expected:
-                raise ValueError(f"unexpected scene edits: {changed}")
-            positions: dict[str, tuple[float, ...]] = {}
+            starts = {p.object_name: p for p in task.start_poses}
+            if source.GetRootLayer().dirty:
+                raise ValueError(f"modified source: {task.scene_path}")
+            if changed != starts.keys():
+                raise ValueError(f"edits {changed} != {set(starts)}")
+            positions_m: dict[str, tuple[float, ...]] = {}
             for name in task.objects:
-                pose = cache.GetLocalToWorldTransform(root.GetChild(name))
-                if name not in expected:
-                    child = baseline.GetChild(name)
-                    before = cache.GetLocalToWorldTransform(child)
-                    if not gf.IsClose(pose, before, 1e-9):
-                        raise ValueError(f"unexpected pose change: {name}")
-                positions[name] = tuple(pose.ExtractTranslation())
-            for p in task.start_poses:
-                xyz = positions[p.object_name]
-                bounds = zip(xyz, p.min_position_m, p.max_position_m,
-                             strict=True)
-                if any(not a - 1e-9 <= v <= b + 1e-9 for v, a, b in bounds):
-                    raise ValueError(f"out of range: {p.object_name} {xyz}")
-            success, signals = evaluate(TaskProgress(task), 0, 0, positions)
+                pose = world(root.GetChild(name))
+                xyz_m = positions_m[name] = tuple(pose.ExtractTranslation())
+                if p := starts.get(name):
+                    axes = zip(p.min_position_m, p.max_position_m, xyz_m,
+                               strict=True)
+                    if any(not a - 1e-9 <= v <= b + 1e-9 for a, b, v in axes):
+                        raise ValueError(f"out of range: {name} {xyz_m} m")
+                elif not gf.IsClose(pose, world(before.GetChild(name)), 1e-9):
+                    raise ValueError(f"unexpected pose change: {name}")
+            success, signals = evaluate(TaskProgress(task), 0, 0, positions_m)
             sys.stdout.write(f"{case.name}: {success=} {signals=}\n")
         sys.stdout.flush()
     except BaseException:

@@ -1,13 +1,15 @@
 """Validate integrated task YAML before starting the simulator."""
 
 from enum import StrEnum
-from math import degrees, hypot, inf, isclose
+from math import cos, degrees, hypot, inf, isclose, sin
 from pathlib import Path
+from random import Random
 from typing import Annotated, Literal
 
+import numpy as np
 import pydantic as pd
 import yaml
-from pydantic import Field, StrictFloat
+from pydantic import Discriminator, Field, StrictFloat
 from pydantic.dataclasses import dataclass
 
 from simscale.evaluation.files import read_text
@@ -18,6 +20,7 @@ Op = StrEnum("Op", "GT LT HELD SEQUENCE ALL")
 
 type Text = Annotated[str, Field(pattern=r"\S")]
 type Name = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+type Matrix = np.typing.NDArray[np.float64]
 type Position = tuple[StrictFloat, StrictFloat, StrictFloat]
 type Rotation = tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat]
 
@@ -45,6 +48,22 @@ class PoseRange:
                 0 <= b - a < inf for a, b in zip(lo, hi, strict=True)):
             raise ValueError(f"invalid pose range: {self}")
 
+    def sample(self, basis: Matrix, rng: Random) -> Matrix:
+        """Sample a world transform in USD row-vector order."""
+        goal = np.eye(4)
+        bounds = zip(self.min_position_m, self.max_position_m, strict=True)
+        goal[3, :3] = [rng.uniform(*b) for b in bounds]
+        if self.orientation_xyzw:
+            u, scales, _ = np.linalg.svd(basis)
+            stretch = (u * scales) @ u.T
+            *xyz, w = self.orientation_xyzw
+            cross = np.cross(xyz, stretch)
+            basis = stretch + 2 * np.cross(xyz, cross + w * stretch)
+        yaw_rad = rng.uniform(self.min_yaw_rad, self.max_yaw_rad)
+        c, s = cos(yaw_rad), sin(yaw_rad)
+        goal[:3, :3] = basis @ [[c, s, 0], [-s, c, 0], [0, 0, 1]]
+        return goal
+
 @dataclass(frozen=True, config=CONFIG)
 class Compare:
     operator: Literal[Op.GT, Op.LT]
@@ -60,8 +79,7 @@ class Group:
     operator: Literal[Op.SEQUENCE, Op.ALL]
     operands: Annotated[tuple["Condition", ...], Field(min_length=1)]
 
-type Condition = Annotated[Compare | Held | Group,
-                           Field(discriminator="operator")]
+type Condition = Annotated[Compare | Held | Group, Discriminator("operator")]
 
 @dataclass(frozen=True, config=CONFIG)
 class Subtask:
@@ -118,6 +136,8 @@ class TaskLoader(yaml.SafeLoader):
         return node
 
     def construct_object(self, node: yaml.Node, deep: bool = False) -> object:
+        if node.tag == "tag:yaml.org,2002:binary":
+            raise ValueError(f"unexpected {node.tag} at {node.start_mark}")
         try:
             return super().construct_object(node, deep)  # pyright: ignore
         except (LookupError, AttributeError, OverflowError, ValueError) as e:

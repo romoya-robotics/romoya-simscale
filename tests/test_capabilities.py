@@ -66,18 +66,14 @@ def test_version_one_export() -> None:
     assert document.pop("state_fields") == [
         {"name": f"{{object}}.{axis}_m", "unit": "m", "type": "number",
          "shape": [], "frame": "environment", "robots": "*",
-         "tasks": "pipeline", "objects": "declared"}
-        for axis in "xyz"
-    ]
+         "tasks": "pipeline", "objects": "declared"} for axis in "xyz"]
     assert document.pop("operators") == [
         {"name": name, "operands": operands, "result": "boolean"}
         for name, operands in (
             ("gt", ["field_m", "number_m"]), ("lt", ["field_m", "number_m"]),
             ("all", ["one_or_more_conditions"]),
             ("held", ["condition", "positive_integer"]),
-            ("sequence", ["one_or_more_conditions"]),
-        )
-    ]
+            ("sequence", ["one_or_more_conditions"]))]
     assert document == json.loads("""
     {
       "format_version": 1,

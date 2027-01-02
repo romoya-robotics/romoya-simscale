@@ -1,6 +1,5 @@
 """Load an exported task scene with isolated start poses."""
 
-from math import degrees
 from random import Random
 
 import numpy as np
@@ -53,25 +52,15 @@ def load_scene(task: TaskSpec, seed: int) -> Usd.Stage:
             raise ValueError(f"singular transform: {pose.object_name}")
         if determinant < 0 and pose.orientation_xyzw:
             raise ValueError(f"cannot orient mirrored {pose.object_name}")
-        basis = world.ExtractRotationMatrix()
-        bounds = zip(pose.min_position_m, pose.max_position_m, strict=True)
-        position_m = Gf.Vec3d(*(rng.uniform(*b) for b in bounds))
-        if pose.orientation_xyzw:
-            x, y, z, w = pose.orientation_xyzw
-            u, s, _ = np.linalg.svd(np.asarray(basis, dtype=float))
-            stretch = Gf.Matrix3d(((u * s) @ u.T).tolist())
-            basis = stretch * Gf.Matrix3d(Gf.Quatd(w, x, y, z))
-        yaw_rad = rng.uniform(pose.min_yaw_rad, pose.max_yaw_rad)
-        basis *= Gf.Matrix3d(Gf.Rotation(Gf.Vec3d.ZAxis(), degrees(yaw_rad)))
-        goal = Gf.Matrix4d(basis, position_m)
+        basis = np.asarray(world.ExtractRotationMatrix(), dtype=float)
+        goal = Gf.Matrix4d(pose.sample(basis, rng).tolist())
         local = obj.GetLocalTransformation(start)
-        local_target = goal * world.GetInverse() * local
         suffix = "taskStart"
         while prim.HasProperty(f"xformOp:transform:{suffix}"):
             suffix += "_"
         ops: list[UsdGeom.XformOp] = obj.GetOrderedXformOps()  # type: ignore
         offset = obj.AddTransformOp(opSuffix=suffix)
-        offset.Set(local.GetInverse() * local_target)
+        offset.Set(local.GetInverse() * (goal * world.GetInverse() * local))
         obj.SetXformOpOrder([offset, *ops], obj.GetResetXformStack())
         if not Gf.IsClose(obj.ComputeLocalToWorldTransform(start), goal, 1e-9):
             raise ValueError(f"failed to set pose: {pose.object_name}")
