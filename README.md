@@ -614,7 +614,7 @@ Give the evaluator a Python function that loads your policy. The evaluator suppl
 
 Run this from the repository root with `UV_PROJECT_ENVIRONMENT` set to an absolute path outside the checkout.
 The [pipeline runner](docs/designs/pipeline-integration/design.md#verification) currently supports only `standalone`.
-It checks that the evaluator lists exactly the three bundled pot pairs for both `--devices cpu` and `--devices 0`.
+It checks each pot and cooktop path for the three bundled pairs on both `--devices cpu` and `--devices 0`.
 It does not start Isaac Sim or run the policy.
 
 ```bash

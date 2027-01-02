@@ -24,9 +24,11 @@ class Case:
             raise ValueError(f"need a nonblank printable name: {self.name!r}")
         if isinstance(self.seed, bool) or not 0 <= self.seed < 2**31:
             raise ValueError(f"need 0 <= recording.seed < 2**31: {self.seed}")
-        if not Path(self.asset_root).is_absolute() or "\0" in self.asset_root:
+        if not Path(self.asset_root).is_absolute() or re.search(
+            r"[\0\ud800-\udfff]", self.asset_root
+        ):
             raise ValueError(
-                f"expected an absolute job.asset_root: {self.asset_root!r}"
+                f"need an absolute UTF-8 job.asset_root: {self.asset_root!r}"
             )
 
 
@@ -102,9 +104,21 @@ def check_preview(case: Case, device: str) -> None:
         )
     if result.returncode:
         raise ValueError(f"evaluate.py exited with {result.returncode}")
-    observed = re.findall(r"^(\S+): device=(\S+) ", result.stdout, re.M)
-    expected = [(pair, device) for pair in ("000000", "000003", "000004")]
-    if observed != expected:
+    root = Path(case.asset_root).resolve()
+    if (root / "objects").is_dir():
+        root /= "objects"
+    expected: list[str] = []
+    for pair in ("000000", "000003", "000004"):
+        assets = {
+            "pot": str(root / f"Pot_eval/cooking_pot_{pair}"),
+            "cooktop": str(root / f"Cooktop_eval/induction_cooktop_{pair}"),
+        }
+        expected.append(f"{pair}: device={device} assets={assets} output=")
+    observed = re.findall(r"^\S+: device=.*", result.stdout, re.M)
+    if len(observed) != len(expected) or any(
+        not line.startswith(prefix)
+        for line, prefix in zip(observed, expected, strict=True)
+    ):
         raise ValueError(f"expected assignments {expected}, got {observed}")
 
 
@@ -115,7 +129,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         cases = read_cases(args.case)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         parser.error(f"{args.case}: {error}")
     for case in cases:
         for device in ("cpu", "0"):

@@ -72,6 +72,15 @@ def test_invalid_case_file(tmp_path: Path, contents: str, reason: str) -> None:
     assert reason in result.stderr
 
 
+def test_excessive_json_nesting(tmp_path: Path) -> None:
+    path = tmp_path / "nested.json"
+    path.write_text("[" * 30_000 + "]" * 30_000)
+    result = run_check(path)
+    assert result.returncode == 2
+    assert str(path) in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 @pytest.mark.parametrize(
     ("name", "seed", "root", "reason"),
     [
@@ -81,6 +90,7 @@ def test_invalid_case_file(tmp_path: Path, contents: str, reason: str) -> None:
         ("second", -1, "/assets", "seed"),
         ("second", 2**31, "/assets", "seed"),
         ("second", 0, "objects", "asset_root"),
+        ("second", 0, "/\ud800", "asset_root"),
     ],
 )
 def test_validate_all_cases_before_launch(
@@ -90,7 +100,7 @@ def test_validate_all_cases_before_launch(
     first = case("first", 0, str(tmp_path))
     path.write_text(json.dumps([first, case(name, seed, root)]))
     result = run_check(path)
-    assert result.returncode != 0
+    assert result.returncode == 2
     assert reason in result.stderr
     assert "case 2" in result.stderr
     assert "Pot_eval" not in result.stderr
@@ -105,6 +115,12 @@ def test_reject_relative_path_and_unknown_suite(tmp_path: Path) -> None:
     assert "release" in unknown.stderr
 
 
+def make_instance(path: Path) -> None:
+    path.mkdir(parents=True)
+    (path / "asset_size.json").write_text("{}")
+    (path / f"{path.name}.usd").touch()
+
+
 def test_failed_evaluator_and_incomplete_preview(tmp_path: Path) -> None:
     path = tmp_path / "cases.json"
     path.write_text(json.dumps([case("partial", 42, str(tmp_path))]))
@@ -112,12 +128,20 @@ def test_failed_evaluator_and_incomplete_preview(tmp_path: Path) -> None:
     assert missing.returncode == 1
     assert "partial" in missing.stderr
     assert "Pot_eval" in missing.stderr
-    for category in ("Pot_eval", "Cooktop_eval"):
-        instance = tmp_path / category / "instance_000000"
-        instance.mkdir(parents=True)
-        (instance / "asset_size.json").write_text("{}")
-        (instance / "instance_000000.usd").touch()
+    make_instance(tmp_path / "Pot_eval/cooking_pot_000000")
+    make_instance(tmp_path / "Cooktop_eval/induction_cooktop_000000")
     partial = run_check(path)
     assert partial.returncode == 1
     assert "partial" in partial.stderr
     assert "000003" in partial.stderr
+
+
+def test_reject_swapped_assets_with_correct_pair_ids(tmp_path: Path) -> None:
+    path = tmp_path / "cases.json"
+    path.write_text(json.dumps([case("swapped", 42, str(tmp_path))]))
+    for pair in ("000000", "000003", "000004"):
+        make_instance(tmp_path / f"Pot_eval/induction_cooktop_{pair}")
+        make_instance(tmp_path / f"Cooktop_eval/cooking_pot_{pair}")
+    result = run_check(path)
+    assert result.returncode == 1
+    assert "swapped, device=cpu: expected assignments" in result.stderr
