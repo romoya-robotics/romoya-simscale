@@ -1,53 +1,51 @@
 import json
+import sys
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from scripts.check_capabilities import Record, check, locks, simulator_changed
+from scripts import check_capabilities as cli
 
 REVS = {"head": "a", "base": "b", "first": "c"}
 PATH = "scripts/replay_data.py"
-REPLAY = ["replay", "task", "arm", "gpu"]
 EVAL = ["evaluation", "task", "arm", "gpu"]
 PAD = ["teleoperation", "task", "arm", "hybrid", "pad"]
-SCHEMA = {"layout": ["demo"], "action_order": ["yaw"],
+SCHEMA = {"layout": ["a", "b"], "action_order": ["yaw"],
           "fields": {"action": ["float32", [1], "rad"]}}
-RUN: Record = {"command": "replay", "inputs": {}, "seed": 0, "exit": 0,
-               "episodes": 1, "schema": SCHEMA, "names": ["arm"],
-               "options": ["--seed"], "defaults": {"seed": 42}}
+RUN = {"command": "replay", "inputs": {}, "seed": 0, "exit": 0,
+       "names": ["arm"], "options": ["--seed"], "defaults": {"seed": 42}}
+BASE: cli.Record = {"mode": "state", "format": "hdf5",
+                "combination": ["replay", "task", "arm", "gpu"]}
 
 
-def plan(kind: str, **fields: object) -> Record:
-    return {"kind": kind, "mode": "state", "format": "hdf5",
-            "combination": REPLAY} | fields
+def run(s: cli.Record, *cases: cli.Record, error: str | None = None,
+        **extra: object) -> None:
+    scope = {"run": {"changed": False, "paths": [PATH]} | s, **extra}
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        cli.check(scope, list(cases), REVS, {PATH}, False, {PATH})
 
 
-def run(root: Path, scenario: Record, *cases: Record,
-        upgrade: bool = False, **extra: object) -> None:
-    scope = {"run": dict(scenario, changed=False, paths=[PATH]), **extra}
-    (root / "scope.json").write_text(json.dumps(scope))
-    path = root / "cases.json"
-    path.write_text(json.dumps(cases))
-    check(path, REVS, set() if upgrade else {PATH}, upgrade, {PATH})
-
-
-def case(scenario: Record, role: str = "head", /, **result: object) -> Record:
-    return dict(scenario, id=f"run@{role}", revision=REVS[role],
-                result=RUN | {"output": role} | result)
+def case(s: cli.Record, role: str = "head", /, **result: object) -> cli.Record:
+    out = {} if "workers" in result else {"episodes": 1, "schema": SCHEMA}
+    return dict(s, id=f"run@{role}", revision=REVS[role],
+                result=dict(RUN, output=role, output_dir=role) | out | result)
 
 
 @pytest.mark.parametrize("role", ["head", "base", "first"])
 @pytest.mark.parametrize(("key", "bad"), [
-    ("case", None), ("result", None), ("revision", "old"), ("output", None),
-    ("command", "other"), ("inputs", {"batch": 2}), ("seed", 1),
+    ("case", None), ("result", None), ("revision", "old"), ("output_dir", ""),
+    ("command", "other"), ("inputs", {"batch": 2}), ("seed", 1), ("exit", 1),
     ("exit", False), ("episodes", 0), ("schema", dict(SCHEMA, fields={})),
     ("schema", dict(SCHEMA, action_order=["roll"])), ("names", ["other"]),
     ("options", ["--other"]), ("defaults", {"seed": 1}),
 ])
-def test_comparison(tmp_path: Path, role: str, key: str, bad: object) -> None:
-    s = plan("compatibility")
+def test_comparison(role: str, key: str, bad: object) -> None:
+    s = dict(BASE, kind="compatibility")
     rows = {r: case(s, r) for r in REVS}
-    run(tmp_path, s, *rows.values())
+    rows["base"] = case(s, "base", schema=dict(SCHEMA, layout=["b", "a"]))
+    run(s, *rows.values())
     if key == "case":
         del rows[role]
     elif key == "result":
@@ -55,121 +53,164 @@ def test_comparison(tmp_path: Path, role: str, key: str, bad: object) -> None:
     elif key == "revision":
         rows[role][key] = bad
     else:
-        if key == "output":
-            bad = "tmp/../base" if role == "head" else "tmp/../head"
-        rows[role] = case(s, role, **{key: bad})
-    with pytest.raises(ValueError, match="run@"):
-        run(tmp_path, s, *rows.values())
+        path = Path.cwd() / "tmp/.." / ("base" if role == "head" else "head")
+        value = str(path) if key == "output_dir" else bad
+        rows[role] = case(s, role, **{key: value})
+    run(s, *rows.values(), error="run@" if role == "head" else f"run@{role}")
 
 
 @pytest.mark.parametrize(("key", "bad"), [
     ("missing", None), ("extra", None), ("draws", []), ("draws", [300, 300]),
     ("updates", []), ("updates", [300, 300]), ("value", 700), ("draws", [700]),
-    ("both", 299), ("both", 400), ("cycle", None), ("single", None),
-    ("unused", None),
+    ("both", 299), ("both", 1201), ("both", 400), ("cycle", None),
+    ("unused", None), ("same_as", None), ("target", None), ("shared", None),
 ])
-def test_property(tmp_path: Path, key: str, bad: object) -> None:
-    sample = {"draws": 1, "updates": 1}
-    idle: Record = {"draws": 0, "updates": 0, "same_as": "scene/30"}
+def test_property(key: str, bad: object) -> None:
+    sample: cli.Record = {"draws": 1, "updates": 1}
+    idle: cli.Record = {"draws": 0, "updates": 0, "same_as": "scene/30"}
     expected = {"scene/30": sample, "scene/60": sample, "scene/31": idle}
-    s = plan("property", property="intensity", setting="variable", reset=False,
-             timing="interval", range=[300, 1200], expected=expected)
-    events: dict[str, Record] = {
+    s = dict(BASE, kind="property", property="intensity", setting="variable",
+             reset=False, timing="step", range=[300, 1200], expected=expected)
+    events: dict[str, cli.Record] = {
         "scene/30": {"draws": [300], "updates": [300], "value": 300},
         "scene/31": {"draws": [], "updates": [], "value": 300},
         "scene/60": {"draws": [400], "updates": [400], "value": 400},
     }
     row = case(s, observations=events)
-    run(tmp_path, s, row, upgrade=True)
+    run(s, row)
     if key == "missing":
         del events["scene/31"]
-    elif key == "single":
-        del expected["scene/60"], events["scene/60"]
+    elif key == "target":
+        for mapping in (expected, events):
+            mapping["scene/arm/60"] = mapping.pop("scene/60")
+    elif key in ("same_as", "shared"):
+        idle["updates"] = 1
+        events["scene/31"]["updates"] = [300]
+        if key == "shared":
+            idle["shared_from"] = idle.pop("same_as")
+            run(s, row)
+            events["scene/31"].update(value=400, updates=[400])
     elif key == "unused":
-        del idle["same_as"]
-        idle.update(draws=1, value=300)
+        idle.update(draws=1, unused="restored")
         events["scene/31"]["draws"] = [300]
-    elif key in ("cycle", "extra"):
+        run(s, row)
+        del idle["unused"]
+    elif key == "cycle":
+        idle["same_as"] = "scene/31"
+    elif key == "extra":
         events["scene/32"] = events["scene/31"]
-        if key == "cycle":
-            idle["same_as"] = "scene/32"
-            expected["scene/32"] = dict(idle, same_as="scene/31")
     elif key == "both":
         events["scene/30"].update(draws=[bad], updates=[bad], value=bad)
         events["scene/31"]["value"] = bad
     else:
         events["scene/30"][key] = bad
-    with pytest.raises(ValueError):
-        run(tmp_path, s, row, upgrade=True)
+    run(s, row, error="expected" if bad in ([], [300, 300]) else ".")
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_fixed_or_disabled(tmp_path: Path, enabled: bool) -> None:
-    keys = ("arm/1", "arm/2")
-    counts = {"draws": 0, "updates": int(enabled), "value": 0}
-    s = plan("property", property="offset_rad", reset=True, timing="reset",
-             setting="fixed" if enabled else "disabled", choices=[0],
-             expected=dict.fromkeys(keys, counts))
-    seen: Record = {"draws": [], "updates": [0] * enabled, "value": 0.0}
-    row = case(s, observations=dict.fromkeys(keys, seen))
-    run(tmp_path, s, row)
+@pytest.mark.parametrize(("v", "eq"), [(0, 0.0), ([0, 1], [0.0, 1.0])])
+def test_choices(enabled: bool, v: object, eq: object) -> None:
+    counts = {"draws": 0, "updates": int(enabled), "value": v}
+    seen: cli.Record = {"draws": [], "updates": [v] * enabled, "value": eq}
+    expected, events = {"a/1": counts}, {"a/1": seen}
+    s = dict(BASE, kind="property", property="xyz", reset=True, timing="reset",
+             setting="fixed" if enabled else "disabled", choices=[v],
+             expected=expected)
+    row = case(s, observations=events)
+    run(s, row, error="Too few")
+    expected["a/2"], events["a/2"] = counts, seen
+    run(s, row)
     seen["value"] = False
-    with pytest.raises(ValueError):
-        run(tmp_path, s, row)
+    run(s, row, error=".")
+    counts["updates"] = 1
+    seen.update(updates=[v], value=v)
+    if enabled:
+        counts["draws"], seen["draws"] = 2, [v, v]
+        run(s, row, error=".")
+        s.update(setting="variable", choices=[v, eq, 2])
+        counts["draws"], seen["draws"] = 1, [v]
+        events["a/2"] = {"draws": [eq], "updates": [eq], "value": eq}
+    run(s, case(s, observations=events), error=".")
 
 
-def test_exclusion(tmp_path: Path) -> None:
-    s = plan("exclusion")
-    rows = [case(s, r, reason="CPU only", citation="replay.py:10")
-            for r in ("head", "base")]
-    run(tmp_path, s, *rows)
-    for invalid in (rows[:1], rows * 2):
-        with pytest.raises(ValueError):
-            run(tmp_path, s, *invalid)
+@pytest.mark.parametrize("mode", ["state", "dry-run", "resume-complete"])
+def test_exclusion(mode: str) -> None:
+    s = dict(BASE, kind="exclusion", combination=EVAL, mode=mode)
+    rows = [case(s, r, reason="CPU", citation="a:1") for r in ("head", "base")]
+    run(s, *rows)
+    run(dict(s, combination=["short"]), error="short")
+    run(dict(s, new=True), dict(rows[0], new=True))
+    run(s, rows[0], error="run@base")
+    run(s, *rows, case(s, "first"), error="Unexpected cases")
+    run(s, *rows, *rows, error="Duplicate key: run@head")
+    limit = dict(s, kind="restriction")
+    run(limit, dict(rows[0], **limit), error="affected")
 
 
 @pytest.mark.parametrize(("kind", "bad"), [
+    ("support", {"schema": dict(SCHEMA, layout=[None])}),
+    ("support", {"schema": dict(SCHEMA, action_order=[False])}),
+    ("support", {"schema": dict(SCHEMA, fields={"x": ["int", [-1], "m"]})}),
+    ("support", {"schema": dict(SCHEMA, fields={"": ["int", [1], "m"]})}),
+    ("support", {"reused_from": "prior", "justification": "identical"}),
+    ("support", {"exit": 0}), ("support", {"seed": -1}),
+    ("support", {"seed": 0.5}), ("support", {"seed": 2**31}),
     ("support", {"client": "other"}), ("restriction", {"client": "other"}),
     ("restriction", {"exit": 0}), ("restriction", {"failure": ""}),
 ])
-def test_controller(tmp_path: Path, kind: str, bad: Record) -> None:
-    s = plan(kind, combination=PAD)
-    result = {"client": "pad", "client_command": "simulate", "failure": "gain",
-              "reason": "gain", "exit": None if kind == "support" else 1}
-    run(tmp_path, s, case(s, **result))
-    with pytest.raises(ValueError):
-        run(tmp_path, s, case(s, **(result | bad)))
+def test_controller(kind: str, bad: cli.Record) -> None:
+    s = dict(BASE, kind=kind, combination=PAD, affected="gain")
+    data = {"client": "pad", "client_command": "simulate", "failure": "gain",
+            "reason": "gain", "exit": None if kind == "support" else 1}
+    run(s, case(s, **data))
+    if kind == "restriction":
+        run(s, case(s, **dict(data, exit=None, seed=-1)))
+        run(s, case(s, **dict(data, exit=0, failed_check="no episode")))
+    else:
+        for invalid in (dict(s, format="csv"), dict(s, mode="dry-run")):
+            run(invalid, case(invalid, **data), error=".")
+    run(s, case(s, **(data | bad)), error="other" if "client" in bad else ".")
 
 
 @pytest.mark.parametrize("mode", ["dry-run", "resume-complete"])
-def test_preview(tmp_path: Path, mode: str) -> None:
-    s = plan("compatibility", mode=mode, combination=EVAL)
-    scope = dict(s, baselines=["base"])
-    result = {"workers": 0, "pairs": ["a"], "inputs": {"saved": ["a"]}}
-    faults: list[Record] = [{}, {"workers": 1}, {"pairs": [None]},
-                            {"inputs": {}}]
-    for bad in faults:
-        rows = [case(s, r, **(result | bad)) for r in ("head", "base")]
-        if not bad or ("inputs" in bad and mode == "dry-run"):
-            run(tmp_path, scope, *rows)
-        else:
-            with pytest.raises(ValueError):
-                run(tmp_path, scope, *rows)
+def test_preview(mode: str) -> None:
+    s = dict(BASE, kind="compatibility", mode=mode, combination=EVAL)
+    data = {"workers": 0, "pairs": ["a", "b"], "inputs": {"saved": ["b", "a"]}}
+    bad: list[cli.Record] = [{}, {"episodes": 1}, {"workers": 1},
+                         {"pairs": [None]}, {"inputs": {}}]
+    for change in bad:
+        rows = [case(s, r, **(data | change)) for r in ("head", "base")]
+        valid = not change or ("inputs" in change and mode == "dry-run")
+        run(dict(s, baselines=["base"]), *rows, error=None if valid else ".")
 
 
-def test_lock_change(tmp_path: Path) -> None:
+def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     lock = '[[package]]\nname="isaaclab"\nversion="3"\nsource={git="repo#abc"}'
-    before = locks(lock)
-    assert simulator_changed(locks(lock.replace("abc", "def")), before)
-    assert not simulator_changed(before, before)
-    s = plan("condition", condition="yaw", expected={"unit": "rad"})
-    row = case(s, observations={"unit": "rad"}, reused_from="prior",
+    s = dict(BASE, kind="condition", combination=PAD, condition="x",
+             expected={"x": 1})
+    client = {"client": "pad", "client_command": "simulate"}
+    row = case(s, observations={"x": 1}, reused_from="d" * 40, **client,
                justification="Same claim, inputs, code and lock")
-    other = dict(s, changed=False, paths=[])
-    run(tmp_path, s, row, other=other)
-    with pytest.raises(ValueError, match="other@head"):
-        run(tmp_path, s, row, other=other, upgrade=True)
-    with pytest.raises(ValueError, match="typo"):
-        run(tmp_path, s, row, other=dict(other, paths=["typo"]))
-    with pytest.raises(ValueError):
-        run(tmp_path, s, case(s, observations={}))
+    run(other := dict(s, changed=False, paths=[]))
+    scope = {"run": dict(other, paths=[PATH]), "other": other}
+    (tmp_path / "scope.json").write_text(json.dumps(scope))
+    (tmp_path / "cases.json").write_text(json.dumps([row]))
+
+    def git(cmd: str, *args: str) -> str:
+        if cmd == "show":
+            return lock.replace("abc", args[0][:1]) if upgrade else lock
+        refs = {"rev-parse": "a", "merge-base": "b", "cat-file": "commit"}
+        return refs.get(cmd, PATH)
+
+    args = ["check", str(tmp_path / "cases.json")]
+    with patch.object(cli, "git", git), patch.object(sys, "argv", args):
+        upgrade = False
+        cli.main()
+        assert "d" * 40 in json.loads(capsys.readouterr().out)
+        upgrade = True
+        with pytest.raises(SystemExit, match="2"):
+            cli.main()
+        assert "other@head" in capsys.readouterr().err
+    run(s, row, other=dict(other, changed=True), error="other@head")
+    run(s, row, other=dict(other, paths=["typo"]), error="typo")
+    run(s, case(s, observations={}, **client), error=".")

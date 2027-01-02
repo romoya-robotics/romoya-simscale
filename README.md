@@ -819,30 +819,34 @@ Include both input files, the printed versions and Git pins, and supporting logs
 1. Review the scenario list against the [evidence requirements](docs/designs/capability-file/prd.md#evidence-for-combinations). The checker cannot detect omissions from this list.
 2. In `scope.json`, map each scenario ID to its `kind`, `mode`, `format`, and `combination` as `[stage, task, robot, compute_mode]`. Append the controller for teleoperation.
    Set `changed` to true for a changed entry and false otherwise. In `paths`, list exact repository-relative filenames, including shared code and settings.
-   The checker selects marked scenarios and those with changed files. An Isaac Sim or Isaac Lab version or source change selects all scenarios.
-3. In the adjacent `cases.json` array, copy each selected scenario without `changed`, `paths`, or `baselines`.
+   The checker selects marked scenarios and those with changed files. Any change to an Isaac Sim or Isaac Lab package in `uv.lock` selects all scenarios.
+3. In the adjacent `cases.json` array, copy each selected scenario without `changed`, `paths`, or `baselines`. Use `[]` if none apply.
    Add `id` with the suffix `@head`, the full commit SHA under test in `revision`, and a `result` object.
    For each run, record `command`, `inputs`, `seed` (null if unavailable), and `exit` in `result`.
-   Include `client` and `client_command` for teleoperation. Use null for a running follower's exit.
-   For [permitted reuse](docs/designs/capability-file/prd.md#evidence-for-combinations), include the original SHA in `result.reused_from` and the comparison in `result.justification`.
+   Include `client` and `client_command` for teleoperation. Use null for a running follower’s exit. For a focused test that exits, record its exit code.
+   For [permitted reuse](docs/designs/capability-file/prd.md#evidence-for-combinations), fetch the original commit. Give its full SHA in `result.reused_from` and document the comparison in `result.justification`.
 
 | Kind | Additional evidence |
 | --- | --- |
-| `support` | Record completed `episodes`, `output`, and `schema`. In the schema, list file paths in `layout`, map `fields` to `[type, shape, unit]`, and list `action_order`. Use an empty list if no actions apply. Teleoperation requires `hdf5`. |
-| `compatibility` | Include support evidence, lists of `names` and `options`, and a `defaults` map. Use a placeholder for the output path in `command` and record each actual path in `output`. |
-| `exclusion`, `restriction` | Give a `reason` and either a code `citation` or a failed run with `failure`. Repeat exclusions at `@base` unless a name is new (`new: true`). |
+| `support` | Record completed `episodes`, `output`, and `schema`. In the schema, list file paths in `layout`, map field names in `fields` to `[type, shape, unit]`, and list action names in `action_order`. List nonnegative integer dimensions per step. Omit the variable episode length. Use `action_order: []` if no actions apply. Teleoperation requires `hdf5`. |
+| `compatibility` | Include support evidence, lists of `names` and `options`, and a `defaults` map. Use a placeholder in `command` and give each run’s output directory in `output_dir`. For completed episodes, also give the artifact path in `output`. |
+| `exclusion`, `restriction` | Give a `reason` and either a code `citation` or a failed run with `failure`. Repeat exclusions at `@base` unless a name is new (`new: true`). If a run exits zero despite a failure, also describe the failed assertion in `result.failed_check`. For restrictions, name the affected input and any applicable property or condition ID in the scenario’s `affected` string. |
 | `condition` | Specify `condition` and `expected` metadata. Record actual `observations` in the result. |
-| `property` | Specify `property`, `setting` (`fixed`, `variable`, or `disabled`), Boolean `reset`, `timing`, and `range` or `choices`. Follow the [sampling schedule](docs/designs/capability-file/prd.md#evidence-for-properties). |
+| `property` | Specify `property`, `setting` (`fixed`, `variable`, or `disabled`), Boolean `reset`, a sampling time label in `timing`, and exactly one of `range` or `choices`. Follow the [sampling schedule](docs/designs/capability-file/prd.md#evidence-for-properties). |
 
+For each new rejection, explain in `result.reason` why the baseline run did not qualify or identify the R8 rule it violates.
 Repeat compatibility runs at the merge base (`@base`) and [W1 baseline](https://github.com/romoya-robotics/romoya-simscale/pull/47) (`@first`). If only one applies, set `baselines` to `["base"]` or `["first"]`.
-For evaluation modes `dry-run` and `resume-complete`, replace episodes and schema with pair IDs in `pairs` and a `workers` count of zero.
-List the same saved pair IDs in `inputs.saved` for a completed resume.
+Use separate output directories for head and baseline runs across all scenarios. Two baselines may share a directory only for the same scenario and original revision. Document any reuse.
+For successful evaluation previews (`dry-run` and `resume-complete`), replace episodes and schema with pair IDs in `pairs` and a `workers` count of zero. If present, `episodes` must also be zero.
+List the same saved pair IDs in `inputs.saved` in any order for a completed resume.
 
-Key property observations by `target/event`.
+Key property observations by `target/event`. Use exactly one slash. Give each target a distinct name. Each event has zero or one draw and zero or one update.
 For example, pair `"scene/30": {"draws": 1, "updates": 1}` in `expected` with `"scene/30": {"draws": [380], "updates": [380], "value": 380}` in `result.observations`.
 Convert samples and readbacks to the same units and precision first. For gain scales, divide measured stiffness by nominal stiffness.
-For independent starts, include each command, seed, and outcome in the log. Use distinct events such as `scene/run1/50` and `scene/run2/50`.
-Record fixed updates even without a draw. Explain unused draws in `unused`.
+For independent starts, include each command, seed, and outcome in the log. Use distinct events such as `scene/run1:50` and `scene/run2:50`.
+Use a separate event for each reset, sampling step, or independent startup. Verify each target that uses the parameter on at least two such occasions. Only the final value in effect counts toward variation. Log fixed updates even without a draw. For disabled sampling, verify zero draws and updates twice per target. Give each unused draw its own event with no update. Explain it in that event’s `unused` field in `expected`.
+When one draw feeds several targets or writes, record it with the first update.
+Further writes from one draw count as the same observation. For each additional application, create a separate event. Set `draws` to zero and `shared_from` to that first event’s key in `expected`. Record the actual updates for each target.
 For no update, give zero updates and an empty update list. Set the expected `value` or use `same_as` to reference an event with a known value or update.
 
 ## 5. Tasks
