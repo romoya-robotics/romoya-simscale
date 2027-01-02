@@ -148,7 +148,9 @@ def _portable_asset_path(recorded_path: str) -> str:
     return f"{category}/{instance}"
 
 
-def read_asset_paths(dataset_file, assets_root_path=None) -> dict[str, str]:
+def read_asset_paths(
+    dataset_file: str | Path, assets_root_path: str | Path | None = None
+) -> dict[str, str]:
     """Read role-to-instance paths from the HDF5 data group.
 
     With an asset root, rebase each recorded path using its final category and

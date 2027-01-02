@@ -22,6 +22,7 @@ dependencies = [
     "draccus",
     "av",
     "portal",
+    "pydantic>=2",
     "PyYAML",
     "h5py",
     "huggingface-hub>=1",
@@ -54,6 +55,7 @@ ci = [
     "lerobot",
     "portal",
     "pyarrow",
+    "pydantic>=2",
     "PyYAML",
     "torch",
 ]
