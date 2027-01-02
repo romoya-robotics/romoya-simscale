@@ -284,6 +284,28 @@ For teleoperation and the throughput benchmark, pass `--asset NAME=PATH` once fo
 
 Replay, annotation, and generation read the object names and instance paths from the input HDF5 file. Pass `--assets_root_path "$TASK_DIR/objects"` so the script can find those instances locally.
 
+### Check an integrated job offline
+
+Set `UV_PROJECT_ENVIRONMENT` to an absolute path outside the pinned checkout.
+Run these checks from its root. Use `record` for a recording request and `start prepare reset` for a new job.
+
+```bash
+uv run --locked scripts/pipeline.py record /absolute/path/to/recording.json
+uv run --locked scripts/pipeline.py start prepare reset /absolute/path/to/job.json
+```
+
+Use the [recording and job JSON fields](docs/designs/pipeline-integration/design.md#data-types) and absolute paths.
+Set `simscale_commit` to the full output of `git rev-parse HEAD`.
+The task YAML must name the exported USD file in `scene_path`.
+Select one GPU, one generator, and `hybrid` or `gpu` mode.
+
+Keep job and output directories separate from each other and outside the input folders. Leave the output directory absent.
+The first reset saves `job_path/journal.json`, claims the output directory, and hashes the task, scene, demonstrations, and recorded asset folders.
+Retry with `start` and unchanged inputs. Only a request marked as started can use `resume`.
+
+This command checks requests only. It exits nonzero with the cause and log path, including when validation passes and execution is unavailable.
+It does not reserve a GPU, start Isaac Sim, or mark a request as started.
+
 ### 4.1 Teleoperation in Simulation
 
 Use either **JoyLo** or [**YAM Leader**](https://i2rt.com/products/yam-leader) to control the simulated arms. Both connect to the same simulation follower.
