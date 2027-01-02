@@ -170,8 +170,7 @@ class RunOutcome:
         status = result["exit"]
         if client := self.combination.controller:
             text(result["client_command"])
-            actual = result["client"]
-            require(actual == client, f"Client: {actual} != {client}")
+            require(result["client"] == client, f"Client: {result['client']}")
         if not client or status is not None:
             live = client and kind in (Kind.support, Kind.compatibility)
             require(not live and type(status) is int and
@@ -233,7 +232,7 @@ def compare(head: Record, base: Record) -> None:
 def check(scope: Record, rows: list[object], revisions: dict[str, str],
           changed: set[str], upgrade: bool, files: set[str]) -> set[str]:
     reused: set[str] = set()
-    dirs: dict[Path, str] = {}
+    used: dict[Path, str] = {}
     cases = unique([(text(r.get("id")), r) for r in map(record, rows)])
     canonical((scope, cases))
     for key, entry in scope.items():
@@ -263,13 +262,12 @@ def check(scope: Record, rows: list[object], revisions: dict[str, str],
                 name = f"{key}@{role}"
                 case = record(cases.pop(name))
                 result = record(case.pop("result"))
-                rev = revisions[role]
-                expected = dict(plan, id=name, revision=rev)
+                expected = dict(plan, id=name, revision=revisions[role])
                 if canonical(case) != canonical(expected):
                     raise ValueError(f"Expected {expected}, got {case}")
                 runs[role] = RunOutcome(kind, combo, plan, result)
+                rev = text(result.get("reused_from", revisions[role]))
                 if "reused_from" in result:
-                    rev = text(result["reused_from"])
                     require(bool(re.fullmatch("[0-9a-f]{40}", rev)),
                             f"Invalid reuse revision: {rev}")
                     text(result["justification"])
@@ -277,12 +275,17 @@ def check(scope: Record, rows: list[object], revisions: dict[str, str],
                 if kind == Kind.compatibility:
                     out = Path(text(result["output_dir"])).resolve()
                     run = name if role == "head" else f"{key}@{rev}"
-                    require(dirs.setdefault(out, run) == run, f"Reused {out}")
+                    f = (out / text(result.get("output", "."))).resolve()
+                    root = "output" not in result or plan["format"] != "hdf5"
+                    require(bool(f.relative_to(out).parts) or root, f"Bad {f}")
+                    require(used.setdefault(out, run) == run, f"Reused {out}")
                     if role != "head":
                         compare(runs["head"].result, result)
         except (KeyError, ValueError) as error:
             prefix = "missing " if isinstance(error, KeyError) else ""
             raise ValueError(f"{name}: {prefix}{error}") from error
+    for out in used:
+        require(used.keys().isdisjoint(out.parents), f"Nested output: {out}")
     require(not cases, f"Unexpected cases: {list(cases)}")
     return reused
 

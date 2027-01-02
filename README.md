@@ -829,14 +829,14 @@ Include both input files, the printed versions and Git pins, and supporting logs
 | Kind | Additional evidence |
 | --- | --- |
 | `support` | Record completed `episodes`, `output`, and `schema`. In the schema, list file paths in `layout`, map field names in `fields` to `[type, shape, unit]`, and list action names in `action_order`. List nonnegative integer dimensions per step. Omit the variable episode length. Use `action_order: []` if no actions apply. Teleoperation requires `hdf5`. |
-| `compatibility` | Include support evidence, lists of `names` and `options`, and a `defaults` map. Use a placeholder in `command` and give each run’s output directory in `output_dir`. For completed episodes, also give the artifact path in `output`. |
+| `compatibility` | Include support evidence, lists of `names` and `options`, and a `defaults` map. Use a placeholder in `command` and give each run’s output directory in `output_dir`. For completed episodes, give the artifact path in `output`, relative to `output_dir` or absolute. Use `.` for a dataset at the directory root. For `hdf5`, name the file inside the directory. |
 | `exclusion`, `restriction` | Give a `reason` and either a code `citation` or a failed run with `failure`. Repeat exclusions at `@base` unless a name is new (`new: true`). If a run exits zero despite a failure, also describe the failed assertion in `result.failed_check`. For restrictions, name the affected input and any applicable property or condition ID in the scenario’s `affected` string. |
 | `condition` | Specify `condition` and `expected` metadata. Record actual `observations` in the result. |
 | `property` | Specify `property`, `setting` (`fixed`, `variable`, or `disabled`), Boolean `reset`, a sampling time label in `timing`, and exactly one of `range` or `choices`. Follow the [sampling schedule](docs/designs/capability-file/prd.md#evidence-for-properties). |
 
 For each new rejection, explain in `result.reason` why the baseline run did not qualify or identify the R8 rule it violates.
 Repeat compatibility runs at the merge base (`@base`) and [W1 baseline](https://github.com/romoya-robotics/romoya-simscale/pull/47) (`@first`). If only one applies, set `baselines` to `["base"]` or `["first"]`.
-Use separate output directories for head and baseline runs across all scenarios. Two baselines may share a directory only for the same scenario and original revision. Document any reuse.
+Use separate output directories for head and baseline runs across all scenarios. Do not nest one run directory inside another. Two baselines may share a directory only for the same scenario and original revision. Document any reuse.
 For successful evaluation previews (`dry-run` and `resume-complete`), replace episodes and schema with pair IDs in `pairs` and a `workers` count of zero. If present, `episodes` must also be zero.
 List the same saved pair IDs in `inputs.saved` in any order for a completed resume.
 

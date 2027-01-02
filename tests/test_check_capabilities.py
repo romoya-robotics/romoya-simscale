@@ -1,5 +1,4 @@
 import json
-import sys
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -14,10 +13,9 @@ EVAL = ["evaluation", "task", "arm", "gpu"]
 PAD = ["teleoperation", "task", "arm", "hybrid", "pad"]
 SCHEMA = {"layout": ["a", "b"], "action_order": ["yaw"],
           "fields": {"action": ["float32", [1], "rad"]}}
-RUN = {"command": "replay", "inputs": {}, "seed": 0, "exit": 0,
+RUN = {"command": "replay", "inputs": {}, "seed": 0, "exit": 0, "output": "a",
        "names": ["arm"], "options": ["--seed"], "defaults": {"seed": 42}}
-BASE: cli.Record = {"mode": "state", "format": "hdf5",
-                "combination": ["replay", "task", "arm", "gpu"]}
+BASE: cli.Record = {"mode": "state", "format": "hdf5", "combination": EVAL}
 
 
 def run(s: cli.Record, *cases: cli.Record, error: str | None = None,
@@ -30,7 +28,7 @@ def run(s: cli.Record, *cases: cli.Record, error: str | None = None,
 def case(s: cli.Record, role: str = "head", /, **result: object) -> cli.Record:
     out = {} if "workers" in result else {"episodes": 1, "schema": SCHEMA}
     return dict(s, id=f"run@{role}", revision=REVS[role],
-                result=dict(RUN, output=role, output_dir=role) | out | result)
+                result=dict(RUN, output_dir=role) | out | result)
 
 
 @pytest.mark.parametrize("role", ["head", "base", "first"])
@@ -39,17 +37,16 @@ def case(s: cli.Record, role: str = "head", /, **result: object) -> cli.Record:
     ("command", "other"), ("inputs", {"batch": 2}), ("seed", 1), ("exit", 1),
     ("exit", False), ("episodes", 0), ("schema", dict(SCHEMA, fields={})),
     ("schema", dict(SCHEMA, action_order=["roll"])), ("names", ["other"]),
-    ("options", ["--other"]), ("defaults", {"seed": 1}),
+    ("options", ["--other"]), ("defaults", {"seed": 1}), ("output", "../a"),
 ])
 def test_comparison(role: str, key: str, bad: object) -> None:
-    s = dict(BASE, kind="compatibility")
+    s = dict(BASE, kind="compatibility", combination=["replay", *EVAL[1:]])
     rows = {r: case(s, r) for r in REVS}
     rows["base"] = case(s, "base", schema=dict(SCHEMA, layout=["b", "a"]))
     run(s, *rows.values())
-    if key == "case":
-        del rows[role]
-    elif key == "result":
-        del rows[role][key]
+    if key in ("case", "result"):
+        parent, field = (rows, role) if key == "case" else (rows[role], key)
+        del parent[field]
     elif key == "revision":
         rows[role][key] = bad
     else:
@@ -135,7 +132,7 @@ def test_choices(enabled: bool, v: object, eq: object) -> None:
 
 @pytest.mark.parametrize("mode", ["state", "dry-run", "resume-complete"])
 def test_exclusion(mode: str) -> None:
-    s = dict(BASE, kind="exclusion", combination=EVAL, mode=mode)
+    s = dict(BASE, kind="exclusion", mode=mode)
     rows = [case(s, r, reason="CPU", citation="a:1") for r in ("head", "base")]
     run(s, *rows)
     run(dict(s, combination=["short"]), error="short")
@@ -174,10 +171,10 @@ def test_controller(kind: str, bad: cli.Record) -> None:
 
 @pytest.mark.parametrize("mode", ["dry-run", "resume-complete"])
 def test_preview(mode: str) -> None:
-    s = dict(BASE, kind="compatibility", mode=mode, combination=EVAL)
+    s = dict(BASE, kind="compatibility", mode=mode)
     data = {"workers": 0, "pairs": ["a", "b"], "inputs": {"saved": ["b", "a"]}}
     bad: list[cli.Record] = [{}, {"episodes": 1}, {"workers": 1},
-                         {"pairs": [None]}, {"inputs": {}}]
+                             {"pairs": [None]}, {"inputs": {}}]
     for change in bad:
         rows = [case(s, r, **(data | change)) for r in ("head", "base")]
         valid = not change or ("inputs" in change and mode == "dry-run")
@@ -203,7 +200,7 @@ def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         return refs.get(cmd, PATH)
 
     args = ["check", str(tmp_path / "cases.json")]
-    with patch.object(cli, "git", git), patch.object(sys, "argv", args):
+    with patch.object(cli, "git", git), patch("sys.argv", args):
         upgrade = False
         cli.main()
         assert "d" * 40 in json.loads(capsys.readouterr().out)
