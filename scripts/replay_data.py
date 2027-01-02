@@ -540,6 +540,16 @@ def main():
                         )
                     trace_stream.write(json.dumps({
                         "frame": step_count,
+                        "joint_position": {
+                            name: dict(zip(task_env.scene[name].joint_names,
+                                           state["joint_position"][0].tolist(), strict=True))
+                            for name, state in actual_state["articulation"].items()
+                        },
+                        "root_pose": {
+                            name: state["root_pose"][0].tolist()
+                            for kind in ("articulation", "rigid_object")
+                            for name, state in actual_state.get(kind, {}).items()
+                        },
                         "success": bool(info["success"][0]),
                         "reward": float(reward[0]),
                         "errors": state_errors(actual_state, expected_state),
