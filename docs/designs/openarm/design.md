@@ -44,7 +44,7 @@ Hold for 25 physics steps of 1 ms. Each uses live, unquantized angles `q` and ve
 ### Capture and resume
 
 Pair each command with its pre-action measurements. State replay restores every scene. Action replay restores once and exports live readings and outcome.
-Export `[trim_start:length - trim_end]` in order, casting without rescaling. Reject empty slices. Apply [dataset checks](prd.md#dataset-checks-for-r9-and-r14-through-r17) including full video decoding.
+Require `trim_start + trim_end < length`. Export `[trim_start:length - trim_end]`, casting without rescaling. Apply [dataset checks](prd.md#dataset-checks-for-r9-and-r14-through-r17). Decode every video.
 
 Validate even finished runs before launch or writes. Reject unverifiable resumes. Ignore only display and logging preferences.
 For legacy replay and evaluation, recheck original evidence and all additions every time.
