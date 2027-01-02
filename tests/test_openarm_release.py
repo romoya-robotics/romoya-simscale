@@ -69,11 +69,12 @@ def test_release_reports_every_mismatch(tmp_path: Path) -> None:
         (ENTRY, ENTRY + '"https://secret@example.org"=1', "unexpected"),
         *(('"robot.usdc"', json.dumps(path), "canonical") for path in (
             "../a", "/a", "./a", "C:a", " ", ".", "a\\b", "a\tb", "a//b",
+            "a-//b", "c.//d",
         )),
         (ENTRY, 'a={"//secret@x"=1,"//secret@x"=2}', "Duplicate.*line 1"),
         (ENTRY, '["//secret@x"]\n["//secret@x/a"]', "(?s)canonical.*conflict"),
         (SOURCE, SOURCE + "/https%3A%2F%2Fsecret%40a.local", "source"),
-        (ENTRY, "", "at least one"),
+        (ENTRY, "", rf"(?s)at least one.*robot[.]usdc.*{DIGEST}"),
         (ENTRY, ENTRY + ENTRY.replace("usdc", "usdc/a"), "conflicts with"),
         (ENTRY, ENTRY + "metadata = {rev=1}", "remove unexpected field"),
         (SOURCE, SOURCE + " x", "spaces"),
@@ -118,8 +119,6 @@ def test_bad_manifest(tmp_path: Path, old: str, new: str, error: str) -> None:
     assert "secret" not in message
     if old == '"robot.usdc"' and error == "canonical":
         assert repr(json.loads(new)) in message and "drive" in message
-    if not new and old == ENTRY:
-        assert "robot.usdc" in message and DIGEST in message
     if error == "approved_sha256":
         assert "rights holder" in message and DIGEST in message
         assert "Get the file" not in message
@@ -155,7 +154,8 @@ def test_release_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert proc.returncode == code, proc.stderr
         assert b"Traceback" not in proc.stderr
         if code == 0 or b"release.toml" in proc.stderr:
-            assert os.fsencode(output) in proc.stdout
+            [directory] = proc.stdout.splitlines()
+            assert Path(os.fsdecode(directory)).parent == output
         return proc.stderr.decode()
 
     assert "external case" in run(2, "release", case / ("x" * 256))
@@ -169,8 +169,7 @@ def test_release_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     output.touch()
     assert "writable" in run(1, "release", case)
     output.unlink()
-    model = files / "robot.usdc"
-    model.write_bytes(b"approved")
+    (files / "robot.usdc").write_bytes(b"approved")
     source = "https://example.xn--p1ai/release"
     (files.parent / "release.toml").write_text(ENTRY.replace(SOURCE, source))
     (case / "baseline").symlink_to(files)
@@ -178,7 +177,7 @@ def test_release_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run(0, "release", case)
     [passed] = output.glob("*/passed.txt")
     assert passed.read_text() == "OpenArm release\n"
-    model.unlink()
+    (files / "robot.usdc").unlink()
     (files / os.fsdecode(b"bad\xff\n")).touch()
     error = run(1, "release", case)
     [report] = output.glob("*/failed.txt")

@@ -300,7 +300,8 @@ def main() -> None:
         except OSError as report_error:
             sys.exit(f"{status}: {error}\nCannot save report: {report_error}")
         sys.exit(f"{status}: {error}")
-    sys.stdout.write(f"{label} passed\n")
+    if args.suite == "yam":
+        sys.stdout.write(f"{label} passed\n")
 
 
 if __name__ == "__main__":

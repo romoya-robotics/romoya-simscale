@@ -221,7 +221,9 @@ OpenArm simulation and public files are pending. YAM needs no OpenArm files.
 
 1. Set `CASE` to a directory outside the checkout. Put the trusted manifest in `$CASE/fixtures/release.toml`.
 2. Put the complete staged release or clean installation in `$CASE/fixtures/openarm/`. Include files from the repo and downloads. Use regular files and preserve relative paths.
-3. Run `uv run --locked scripts/check_openarm.py release "$CASE"`. A nonzero exit blocks release. Read errors on stderr. If the runner prints an output directory, look there for the report.
+3. Run `uv run --locked scripts/check_openarm.py release "$CASE"`. A nonzero exit blocks release. Read errors on stderr.
+
+Once the runner creates the report directory, it prints only that path to stdout. Look there for `passed.txt` or `failed.txt`.
 
 Use one TOML table per file, including models, meshes, calibration, code, and reference data.
 Quote each full relative path so TOML treats dots as part of the filename. Use printable, nonblank paths with `/` separators.

@@ -40,7 +40,7 @@ def _table(value: object) -> TypeGuard[dict[str, object]]:
 def _describe(value: object) -> str:
     if value is None:
         return "missing"
-    if isinstance(value, str) and re.search(r"(?<!\w)//", value):
+    if isinstance(value, str) and re.search(r"(^|[\s:])//|//[^/]*@", value):
         return "URL (redacted)"
     if isinstance(value, (dict, list)):
         return "table" if isinstance(value, dict) else "array"
