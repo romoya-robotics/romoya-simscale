@@ -45,6 +45,7 @@ Use the first GPU for preparation and the first `min(demand, GPU count)` for gen
 Spread attempts across GPUs, then generators, then environments. Start only assigned generators. Cap concurrent attempts at demand and recompute after each batch.
 
 Administrators authorize a fixed launcher using `systemd-run --pipe` locally or via SSH.
+This setup keeps descendants in the service's control group even when they start new sessions and leave the worker's process group.
 Run unprivileged system services per job for the coordinator and per physical GPU UUID for `pipeline/supervisor.py`.
 Require exclusive unit creation, delegated worker subgroups, and empty control groups before reuse.
 Run the solver as a cancellable coordinator child so monitoring continues. Configure systemd to kill descendants on main process exit. Confirm prior services stopped before resume.
@@ -53,8 +54,9 @@ Reserve all required GPUs before committing assignments and seed advances togeth
 Reuse assigned generators. Stop idle generators and release unused GPUs after cleanup.
 Workers record attempt starts durably. Only starts establish GPU activity.
 
-The coordinator debits active wall time once across phases and resumes. Prepay at most ten seconds on disk and refund unused time on clean exit.
-An independent systemd watchdog monitors the coordinator's main loop through selection and publication, even without GPU workers. Enforce the remaining runtime separately from the five-minute heartbeat limit.
+The coordinator charges active wall time once across phases and resumes. Keep at most ten seconds prepaid on disk. Refund unused time on clean exit.
+An independent systemd watchdog stops the coordinator at the prepaid deadline, even during selection or publication without GPU workers.
+Extend that monotonic deadline only after persisting the additional debit. Never exceed the remaining budget.
 Supervisors request renewals over standard streams before starting work and before expiry.
 Freeze only workers at local monotonic request time plus the returned prepaid balance. Unfreeze only on a current, unexpired renewal.
 Stop all job processes on failure, unexpected disconnect, budget exhaustion, or five minutes of coordinator or worker silence.
@@ -77,7 +79,7 @@ Store job records in `job_path` and phase directories under `output_path`. Publi
 | Task YAML | R3 fields. Convert WXYZ to XYZW at load. Track counters and completion per environment. Start successors fresh on their predecessor's success step. |
 | Recording JSON | `asset_root`, `task` path, `robot`, `controller`, `view`, `seed`, `output_path`. |
 | Job JSON | `job_id`, `job_path`, `output_path`, `asset_root`, `caller_commit`, `simscale_commit`, `settings` object. |
-| Settings | `task` path, `robot`, `demonstrations` list of objects with `hdf5` and optional `lerobot` paths, positive `target`, `compute_mode`, ordered `gpus` list of `[host, index]` pairs, `generators_per_gpu`, `envs_per_generator`, `seed`, numeric `time_limit_h`. Optional `randomization` maps R15 parameters to objects with either `min` and `max` or a `values` list in capability units. |
+| Settings | `task` path, `robot`, `demonstrations` list of objects with `hdf5` and optional `lerobot` paths, positive `target`, `compute_mode`, ordered `gpus` list of `[host, index]` pairs, required `generators_per_gpu` (caller supplies 1 by default), `envs_per_generator`, `seed`, numeric `time_limit_h`. Optional `randomization` maps R15 parameters to objects with either `min` and `max` or a `values` list in capability units. |
 | Recording result | `output_path/result.json` contains `choice` and `saved_paths`. **Scale** lists only its save. |
 | Preparation | `prepare/reset.json` lists `seed`, `body_path`, `position_m`, and `quaternion_xyzw` per body and reset. Use the job's `asset_root` and verify resolved assets against the job snapshot. Require `prepare/annotated.hdf5` with only R13 successes before generation. Verify its saved hash on reuse. |
 | Episode | R7 frames and R10 reports. Measure pad gaps from both fingers in meters. Include the last interval in `duration_s`. Hash applied actions as little-endian float32 rows by step in robot action order. |
@@ -90,7 +92,7 @@ Store job records in `job_path` and phase directories under `output_path`. Publi
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
 | Missing systemd support | No reliable descendant cleanup | Check launcher permissions and control groups before integrated jobs. Reject unsupported hosts. |
-| Busy GPU | R18 contention | Default to one generator per GPU. Fail immediately, name the GPU, and release acquired GPU reservations without changing results. |
+| Busy GPU | R18 contention | Fail immediately, name the GPU, and release acquired GPU reservations without changing results. |
 | Shared storage failure | R21 partial publication | Check cross-host locks and atomic publication before launch. Export only accepted production. |
 | Missing rights | R27 blocks release | Keep the reference pin and map private. Enforce [OpenArm R12 and R13](../openarm/prd.md#requirements). |
 
@@ -137,8 +139,8 @@ Check each ID's full [criteria](prd.md#requirements). Test pure logic offline wi
 | R7-R10 | `episodes` | Untrimmed frames match actions and times. Reject shifted or corrupt data. Exclude quarantine. |
 | R11-R13 | `prepare` | Reject fixed enabled parameters for N > 1 before reset. Reject phase mismatches, unknown or negative separation, and missing transitions. Accept zero separation. |
 | R14-R16 | `generate` | Require ten verified trials and approval only for N > 10. Both formats contain N distinct successes with required variation. |
-| R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Contention preserves the journal. Sharing requires matching capability and host evidence. |
-| R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Verify GPU counts at attempt start and at most ten unused seconds lost per crash. A silent coordinator stops within five minutes even with zero demand. |
+| R17, R18 | `schedule` | Identical parameter values pass trials with distinct actions. The duplicate-hash example needs no new episodes. Contention preserves the journal. The caller sends 1 generator per GPU by default. Sharing requires matching capability and host evidence. |
+| R19-R21 | `recover` | After approval, interrupt production and resume with unchanged N. Reject altered inputs. Preserve trials and count hours once per eligible hash. Count GPUs at attempt start. Stall publication with zero demand. Stop at prepaid expiry. On resume, verify all active time was charged and at most ten unused seconds were lost per crash. Test the five-minute silence limit separately. |
 | R22, R23 | `scale` | Resume both tasks with both inputs. In both repeats, 16 environments beat one in valid hours per hour and two identical busy hosts beat one in elapsed time. |
 | R24-R26 | `standalone` | Preserve supported workflows. Count failures and timeouts. Quest replay matches bitwise. Handle error stays within 1 mm. Reject stale or incomplete reports. |
 | R27, R28 | `release` | Recheck applicable R1-R26 and reference workflows on each layout reached before advancing or releasing. Require environment gain in stage one and host gain in stage three. Release requires full coverage without private dependencies. |
